@@ -1,0 +1,427 @@
+//! Filtering, searching, sorting, and sidebar counts.
+
+use std::collections::BTreeMap;
+
+use crate::bookmark::{Bookmark, Kind};
+
+/// Which slice of the library is on screen.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum View {
+    /// Every bookmark.
+    All,
+    /// Only starred bookmarks.
+    Favorites,
+    /// Bookmark of one kind.
+    Kind(Kind),
+    /// Bookmark carrying a tag.
+    Tag(String),
+}
+
+impl View {
+    /// Heading shown above the feed.
+    pub fn title(&self) -> String {
+        match self {
+            View::All => String::from("All bookmarks"),
+            View::Favorites => String::from("Favorites"),
+            View::Kind(Kind::Manga) => String::from("Manga"),
+            View::Kind(kind) => kind.plural().to_string(),
+            View::Tag(tag) => format!("Tagged #{tag}"),
+        }
+    }
+}
+
+/// Ordering for the visible feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    /// Recently added first.
+    Newest,
+    /// Oldest first.
+    Oldest,
+    /// Alphabetical by title.
+    Title,
+    /// Grouped by kind, then alphabetical.
+    Type,
+}
+
+impl Sort {
+    /// Every sort option, in cycle order.
+    pub const ALL: [Sort; 4] = [Sort::Newest, Sort::Oldest, Sort::Title, Sort::Type];
+
+    /// Label for the sort button.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Sort::Newest => "Newest",
+            Sort::Oldest => "Oldest",
+            Sort::Title => "A–Z",
+            Sort::Type => "Type",
+        }
+    }
+
+    /// The next option when cycling the sort button.
+    pub const fn next(self) -> Self {
+        match self {
+            Sort::Newest => Sort::Oldest,
+            Sort::Oldest => Sort::Title,
+            Sort::Title => Sort::Type,
+            Sort::Type => Sort::Newest,
+        }
+    }
+}
+
+/// All bookmarks matching a view and search query, in the requested order.
+///
+/// The search language supports plain words, `#tag` / `tag:value`,
+/// `site:domain`, `type:kind`, `is:favorite`, and `"exact phrases"`.
+pub fn select<'a>(
+    bookmarks: &'a [Bookmark],
+    view: &View,
+    search: &str,
+    sort: Sort,
+) -> Vec<&'a Bookmark> {
+    let terms = parse_search(search);
+
+    let mut visible: Vec<&Bookmark> = bookmarks
+        .iter()
+        .filter(|bookmark| matches_view(bookmark, view))
+        .filter(|bookmark| matches_search(bookmark, &terms))
+        .collect();
+
+    visible.sort_by(|left, right| match sort {
+        Sort::Newest => right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.id.cmp(&left.id)),
+        Sort::Oldest => left
+            .created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.cmp(&right.id)),
+        Sort::Title => left
+            .title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id)),
+        Sort::Type => kind_rank(left.kind)
+            .cmp(&kind_rank(right.kind))
+            .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+            .then_with(|| left.id.cmp(&right.id)),
+    });
+
+    visible
+}
+
+fn matches_view(bookmark: &Bookmark, view: &View) -> bool {
+    match view {
+        View::All => true,
+        View::Favorites => bookmark.favorite,
+        View::Kind(kind) => bookmark.kind == *kind,
+        View::Tag(tag) => bookmark
+            .tags
+            .iter()
+            .any(|bookmark_tag| bookmark_tag.eq_ignore_ascii_case(tag)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Term {
+    Text(String),
+    Phrase(String),
+    Tag(String),
+    Site(String),
+    Kind(Kind),
+    Favorite,
+    Impossible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lexeme {
+    Word(String),
+    Phrase(String),
+}
+
+fn lex_search(search: &str) -> Vec<Lexeme> {
+    let characters: Vec<char> = search.chars().collect();
+    let mut lexemes = Vec::new();
+    let mut index = 0;
+
+    while index < characters.len() {
+        while index < characters.len() && characters[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= characters.len() {
+            break;
+        }
+
+        if characters[index] == '"' {
+            index += 1;
+            let mut phrase = String::new();
+            while index < characters.len() && characters[index] != '"' {
+                phrase.push(characters[index]);
+                index += 1;
+            }
+            if index < characters.len() {
+                index += 1;
+            }
+            let phrase = phrase.trim().to_lowercase();
+            if !phrase.is_empty() {
+                lexemes.push(Lexeme::Phrase(phrase));
+            }
+            continue;
+        }
+
+        let mut word = String::new();
+        while index < characters.len()
+            && !characters[index].is_whitespace()
+            && characters[index] != '"'
+        {
+            word.push(characters[index]);
+            index += 1;
+        }
+        if !word.is_empty() {
+            lexemes.push(Lexeme::Word(word.to_lowercase()));
+        } else {
+            // Skip a stray quote that did not open a phrase.
+            index += 1;
+        }
+    }
+
+    lexemes
+}
+
+fn parse_kind(value: &str) -> Option<Kind> {
+    match value {
+        "tweet" | "tweets" => Some(Kind::Tweet),
+        "image" | "images" | "photo" | "photos" => Some(Kind::Image),
+        "manga" => Some(Kind::Manga),
+        "video" | "videos" => Some(Kind::Video),
+        "article" | "articles" => Some(Kind::Article),
+        "link" | "links" => Some(Kind::Link),
+        _ => None,
+    }
+}
+
+fn parse_search(search: &str) -> Vec<Term> {
+    lex_search(search)
+        .into_iter()
+        .map(|lexeme| match lexeme {
+            Lexeme::Phrase(phrase) => Term::Phrase(phrase),
+            Lexeme::Word(word) => {
+                if let Some(tag) = word.strip_prefix('#') {
+                    if tag.is_empty() {
+                        Term::Text(word)
+                    } else {
+                        Term::Tag(tag.to_string())
+                    }
+                } else if let Some(tag) = word.strip_prefix("tag:") {
+                    let tag = tag.trim_start_matches('#');
+                    if tag.is_empty() {
+                        Term::Text(word)
+                    } else {
+                        Term::Tag(tag.to_string())
+                    }
+                } else if let Some(site) = word.strip_prefix("site:") {
+                    if site.is_empty() {
+                        Term::Text(word)
+                    } else {
+                        Term::Site(site.trim_start_matches("www.").to_string())
+                    }
+                } else if let Some(kind) = word.strip_prefix("type:") {
+                    parse_kind(kind).map(Term::Kind).unwrap_or(Term::Impossible)
+                } else if let Some(value) = word.strip_prefix("is:") {
+                    match value {
+                        "favorite" | "favourite" | "fav" => Term::Favorite,
+                        _ => Term::Impossible,
+                    }
+                } else {
+                    Term::Text(word)
+                }
+            }
+        })
+        .collect()
+}
+
+fn matches_search(bookmark: &Bookmark, terms: &[Term]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+
+    let haystack = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        bookmark.title,
+        bookmark.description,
+        bookmark.site,
+        bookmark.url,
+        bookmark.author.as_deref().unwrap_or(""),
+        bookmark.handle.as_deref().unwrap_or(""),
+        bookmark.tags.join(" "),
+        bookmark.meta.as_deref().unwrap_or(""),
+        bookmark.stats.as_deref().unwrap_or(""),
+    )
+    .to_lowercase();
+    let normalized = haystack.replace('\n', " ");
+    let host = url_host(&bookmark.url);
+    let site = bookmark.site.to_lowercase();
+
+    terms.iter().all(|term| match term {
+        Term::Text(needle) => haystack.contains(needle),
+        Term::Phrase(phrase) => normalized.contains(phrase),
+        Term::Tag(tag) => bookmark
+            .tags
+            .iter()
+            .any(|bookmark_tag| bookmark_tag.eq_ignore_ascii_case(tag)),
+        Term::Site(value) => {
+            host == *value || host.ends_with(&format!(".{value}")) || site.contains(value.as_str())
+        }
+        Term::Kind(kind) => bookmark.kind == *kind,
+        Term::Favorite => bookmark.favorite,
+        Term::Impossible => false,
+    })
+}
+
+fn url_host(url: &str) -> String {
+    let without_scheme = url.split("://").nth(1).unwrap_or(url);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_lowercase()
+}
+
+fn kind_rank(kind: Kind) -> usize {
+    Kind::ALL
+        .iter()
+        .position(|candidate| *candidate == kind)
+        .unwrap_or(Kind::ALL.len())
+}
+
+/// Tag names with usage counts, most-used first.
+pub fn tag_counts(bookmarks: &[Bookmark]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for bookmark in bookmarks {
+        for tag in &bookmark.tags {
+            *counts.entry(tag.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
+    tags.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Library;
+
+    fn library() -> Library {
+        let mut library = Library::new();
+        let first = library.add_url("https://x.com/jack/status/20").unwrap();
+        library.set_tags(first.id, vec![String::from("history")]);
+        let second = library
+            .add_url("https://example.com/blog/a-quiet-software")
+            .unwrap();
+        library.set_tags(second.id, vec![String::from("design")]);
+        library.toggle_favorite(first.id);
+        library
+    }
+
+    #[test]
+    fn favorites_view_only_returns_starred_bookmarks() {
+        let library = library();
+        let visible = select(&library.bookmarks, &View::Favorites, "", Sort::Newest);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].kind, Kind::Tweet);
+    }
+
+    #[test]
+    fn search_matches_tags_and_multiple_terms() {
+        let library = library();
+        let by_tag = select(&library.bookmarks, &View::All, "#design", Sort::Newest);
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].title, "A Quiet Software");
+
+        let by_words = select(&library.bookmarks, &View::All, "quiet design", Sort::Newest);
+        assert_eq!(by_words.len(), 1);
+    }
+
+    #[test]
+    fn title_sort_is_case_insensitive() {
+        let library = library();
+        let visible = select(&library.bookmarks, &View::All, "", Sort::Title);
+        assert_eq!(visible[0].title, "A Quiet Software");
+        assert_eq!(visible[1].title, "Post by @jack");
+    }
+
+    #[test]
+    fn tag_counts_are_ordered_by_frequency_then_name() {
+        let library = library();
+        let counts = tag_counts(&library.bookmarks);
+        assert_eq!(
+            counts,
+            vec![(String::from("design"), 1), (String::from("history"), 1)]
+        );
+    }
+
+    #[test]
+    fn search_understands_filter_operators() {
+        let library = library();
+        let by_operator = select(&library.bookmarks, &View::All, "tag:design", Sort::Newest);
+        assert_eq!(by_operator.len(), 1);
+        assert_eq!(by_operator[0].title, "A Quiet Software");
+
+        let by_site = select(&library.bookmarks, &View::All, "site:x.com", Sort::Newest);
+        assert_eq!(by_site.len(), 1);
+        assert_eq!(by_site[0].kind, Kind::Tweet);
+
+        let by_kind = select(&library.bookmarks, &View::All, "type:article", Sort::Newest);
+        assert_eq!(by_kind.len(), 1);
+        assert_eq!(by_kind[0].kind, Kind::Article);
+
+        let favorites = select(&library.bookmarks, &View::All, "is:favorite", Sort::Newest);
+        assert_eq!(favorites.len(), 1);
+        assert_eq!(favorites[0].kind, Kind::Tweet);
+
+        let impossible = select(&library.bookmarks, &View::All, "type:unknown", Sort::Newest);
+        assert!(impossible.is_empty());
+    }
+
+    #[test]
+    fn quoted_phrases_match_in_order() {
+        let library = library();
+        let exact = select(
+            &library.bookmarks,
+            &View::All,
+            "\"quiet software\"",
+            Sort::Newest,
+        );
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].title, "A Quiet Software");
+
+        let reversed = select(
+            &library.bookmarks,
+            &View::All,
+            "\"software quiet\"",
+            Sort::Newest,
+        );
+        assert!(reversed.is_empty());
+    }
+
+    #[test]
+    fn operators_combine_with_plain_terms() {
+        let library = library();
+        let combined = select(
+            &library.bookmarks,
+            &View::All,
+            "is:favorite history",
+            Sort::Newest,
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].kind, Kind::Tweet);
+    }
+}

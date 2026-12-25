@@ -1,0 +1,224 @@
+//! Network previews, image loading, and the native image-file picker.
+//!
+//! Everything here runs inside iced tasks; no iced state is touched directly.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use reqwest::Client;
+
+use crate::core::bookmark::{Bookmark, Kind, PreviewData};
+
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) bkmrk/0.1 Safari/537.36";
+const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_IMAGE_EDGE: u32 = 1400;
+const BLUR_MAX_EDGE: u32 = 180;
+
+/// A decoded image ready for iced, with its original dimensions for captions.
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    /// Texture handle passed to the image widget.
+    pub handle: iced::widget::image::Handle,
+    /// Small, heavily blurred copy used to veil restricted cards.
+    pub blurred: iced::widget::image::Handle,
+    /// Original image width in pixels.
+    pub width: u32,
+    /// Original image height in pixels.
+    pub height: u32,
+}
+
+/// Fetch richer metadata for a freshly saved link.
+pub async fn fetch_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
+    match bookmark.kind {
+        Kind::Tweet => fetch_tweet_preview(bookmark).await,
+        _ => fetch_page_preview(bookmark).await,
+    }
+}
+
+async fn fetch_tweet_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
+    let status_id = crate::core::classify::tweet_status_id(&bookmark.url)
+        .ok_or_else(|| String::from("That X link doesn't contain a post id."))?;
+    let endpoint = format!("https://api.fxtwitter.com/status/{status_id}");
+
+    let response = client()
+        .get(endpoint)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(describe_request_error)?;
+    let body = response.text().await.map_err(describe_request_error)?;
+
+    crate::core::preview::parse_tweet_json(&body)
+}
+
+async fn fetch_page_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
+    let response = client()
+        .get(&bookmark.url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .map_err(describe_request_error)?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "The site answered with HTTP {}.",
+            response.status().as_u16()
+        ));
+    }
+
+    let bytes = response.bytes().await.map_err(describe_request_error)?;
+    if bytes.is_empty() {
+        return Err(String::from("The site returned an empty page."));
+    }
+    let html = String::from_utf8_lossy(&bytes);
+    let preview = crate::core::preview::parse_page_preview(&html, &bookmark.url);
+
+    if let Some(title) = &preview.title {
+        let lower = title.to_lowercase();
+        if lower.contains("browser verification")
+            || lower.contains("checking your browser")
+            || lower.contains("just a moment")
+            || lower.contains("attention required")
+        {
+            return Err(String::from("The site blocked the preview request."));
+        }
+    }
+
+    if preview.is_empty() {
+        Err(String::from("No preview metadata was found on that page."))
+    } else {
+        Ok(preview)
+    }
+}
+
+/// Load a bookmark's local or remote image into an iced texture.
+pub async fn load_image(bookmark: &Bookmark) -> Result<LoadedImage, String> {
+    if let Some(local) = &bookmark.local_image {
+        return load_local_image(Path::new(local));
+    }
+
+    let url = bookmark
+        .image_url
+        .as_deref()
+        .ok_or_else(|| String::from("This bookmark has no image to load."))?;
+
+    let response = client()
+        .get(url)
+        .header(
+            "Accept",
+            "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8",
+        )
+        .send()
+        .await
+        .map_err(describe_request_error)?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "The image server answered with HTTP {}.",
+            response.status().as_u16()
+        ));
+    }
+    if let Some(length) = response.content_length()
+        && length > MAX_IMAGE_BYTES
+    {
+        return Err(String::from("That image is too large to preview."));
+    }
+
+    let bytes = response.bytes().await.map_err(describe_request_error)?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(String::from("That image is too large to preview."));
+    }
+
+    decode_and_resize(&bytes)
+}
+
+fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("Couldn't read the local image: {error}"))?;
+    decode_and_resize(&bytes)
+}
+
+fn decode_and_resize(bytes: &[u8]) -> Result<LoadedImage, String> {
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|_| String::from("That image format couldn't be decoded."))?;
+    let width = decoded.width();
+    let height = decoded.height();
+
+    if width == 0 || height == 0 {
+        return Err(String::from("That image has no pixels."));
+    }
+
+    let resized = if width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE {
+        decoded.resize(
+            MAX_IMAGE_EDGE,
+            MAX_IMAGE_EDGE,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (texture_width, texture_height) = rgba.dimensions();
+    let blurred = blur_handle(&rgba);
+    let handle =
+        iced::widget::image::Handle::from_rgba(texture_width, texture_height, rgba.into_raw());
+
+    Ok(LoadedImage {
+        handle,
+        blurred,
+        width,
+        height,
+    })
+}
+
+fn blur_handle(source: &image::RgbaImage) -> iced::widget::image::Handle {
+    let (width, height) = source.dimensions();
+    let scale = (BLUR_MAX_EDGE as f32 / width.max(height) as f32).min(1.0);
+    let blur_width = ((width as f32 * scale).round() as u32).max(1);
+    let blur_height = ((height as f32 * scale).round() as u32).max(1);
+    let small = image::imageops::resize(
+        source,
+        blur_width,
+        blur_height,
+        image::imageops::FilterType::Triangle,
+    );
+    let blurred = image::imageops::fast_blur(&small, 9.0);
+
+    iced::widget::image::Handle::from_rgba(blurred.width(), blurred.height(), blurred.into_raw())
+}
+
+/// Ask the desktop for an image file.
+pub async fn pick_image_file() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Add an image to your library")
+        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(8))
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("invariant: HTTP client configuration is valid")
+    })
+}
+
+fn describe_request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        String::from("The preview request timed out.")
+    } else if error.is_connect() {
+        String::from("Couldn't reach that site.")
+    } else {
+        format!("Preview request failed: {error}")
+    }
+}

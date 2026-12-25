@@ -1,0 +1,16 @@
+//! Domain types and pure logic for bkmrk.
+//!
+//! This crate knows nothing about iced, networking, or rendering. It owns the
+//! bookmark model, link classification, preview parsing, search, and storage.
+
+pub mod bookmark;
+pub mod classify;
+pub mod preview;
+pub mod query;
+pub mod sample;
+pub mod store;
+
+pub use bookmark::{Bookmark, Kind, PreviewData};
+pub use classify::{AddError, ParsedLink, classify};
+pub use query::{Sort, View, select, tag_counts};
+pub use store::Library;

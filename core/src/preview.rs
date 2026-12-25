@@ -1,0 +1,491 @@
+//! Parse rich previews from X / Twitter JSON and ordinary HTML pages.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use regex::Regex;
+use serde_json::Value;
+use url::Url;
+
+use crate::bookmark::PreviewData;
+
+/// Parse the JSON returned by the public FxTwitter status endpoint.
+pub fn parse_tweet_json(body: &str) -> Result<PreviewData, String> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|_| String::from("X returned an unreadable preview."))?;
+
+    if let Some(code) = root.get("code").and_then(Value::as_u64)
+        && code != 200
+    {
+        let message = root
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("That post is unavailable.");
+        return Err(message.to_string());
+    }
+
+    let tweet = root
+        .get("tweet")
+        .ok_or_else(|| String::from("That post is unavailable."))?;
+    let author = tweet.get("author");
+
+    let author_name = author
+        .and_then(|author| author.get("name"))
+        .and_then(Value::as_str)
+        .map(clean_text)
+        .filter(|name| !name.is_empty());
+    let handle = author
+        .and_then(|author| author.get("screen_name"))
+        .and_then(Value::as_str)
+        .map(|handle| handle.trim_start_matches('@').to_string())
+        .filter(|handle| !handle.is_empty());
+    let text = tweet
+        .get("text")
+        .and_then(Value::as_str)
+        .map(clean_text)
+        .filter(|text| !text.is_empty());
+
+    let title = author_name
+        .clone()
+        .map(|name| format!("Post by {name}"))
+        .or_else(|| handle.as_ref().map(|handle| format!("Post by @{handle}")))
+        .or_else(|| Some(String::from("Post on X")));
+
+    let published_at = tweet
+        .get("created_timestamp")
+        .and_then(Value::as_i64)
+        .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
+        .map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true));
+
+    let preview = PreviewData {
+        title,
+        description: text,
+        site: Some(String::from("X / Twitter")),
+        author: author_name,
+        handle,
+        image_url: tweet_media_image(tweet),
+        published_at,
+        meta: None,
+        stats: tweet_stats(tweet),
+    };
+
+    Ok(preview)
+}
+
+fn tweet_media_image(tweet: &Value) -> Option<String> {
+    let media = tweet.get("media")?;
+
+    if let Some(items) = media.get("all").and_then(Value::as_array) {
+        for item in items {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let candidate = match kind {
+                "photo" => item.get("url").and_then(Value::as_str),
+                "video" | "gif" => item.get("thumbnail_url").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(candidate) = candidate
+                && candidate.starts_with("http")
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+
+    for key in ["photos", "videos"] {
+        if let Some(items) = media.get(key).and_then(Value::as_array) {
+            for item in items {
+                let candidate = item
+                    .get("url")
+                    .or_else(|| item.get("thumbnail_url"))
+                    .and_then(Value::as_str);
+                if let Some(candidate) = candidate
+                    && candidate.starts_with("http")
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn tweet_stats(tweet: &Value) -> Option<String> {
+    let likes = tweet.get("likes").and_then(Value::as_u64).unwrap_or(0);
+    let reposts = tweet.get("retweets").and_then(Value::as_u64).unwrap_or(0);
+    let replies = tweet.get("replies").and_then(Value::as_u64).unwrap_or(0);
+
+    let mut parts = Vec::new();
+    if likes > 0 {
+        parts.push(format!(
+            "{} {}",
+            compact_count(likes),
+            if likes == 1 { "like" } else { "likes" }
+        ));
+    }
+    if reposts > 0 {
+        parts.push(format!(
+            "{} {}",
+            compact_count(reposts),
+            if reposts == 1 { "repost" } else { "reposts" }
+        ));
+    }
+    if replies > 0 {
+        parts.push(format!(
+            "{} {}",
+            compact_count(replies),
+            if replies == 1 { "reply" } else { "replies" }
+        ));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn compact_count(value: u64) -> String {
+    if value >= 1_000_000 {
+        let formatted = format!("{:.1}", value as f64 / 1_000_000.0);
+        format!("{}M", formatted.trim_end_matches('0').trim_end_matches('.'))
+    } else if value >= 1_000 {
+        let formatted = format!("{:.1}", value as f64 / 1_000.0);
+        format!("{}K", formatted.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Extract Open Graph, Twitter Card, and `<title>` metadata from an HTML page.
+pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
+    let head = slice_head(body, 2_000_000);
+    let metas = meta_tags(head);
+
+    let title = first_meta(&metas, &["og:title", "twitter:title"])
+        .or_else(|| title_tag(head))
+        .map(|text| clean_text(&text))
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(&text, 140));
+
+    let description = first_meta(
+        &metas,
+        &["og:description", "twitter:description", "description"],
+    )
+    .map(|text| clean_text(&text))
+    .filter(|text| !text.is_empty())
+    .map(|text| truncate_chars(&text, 260));
+
+    let site = first_meta(&metas, &["og:site_name", "application-name"])
+        .map(|text| clean_text(&text))
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(&text, 48));
+
+    let image_url = first_meta(
+        &metas,
+        &[
+            "og:image",
+            "og:image:secure_url",
+            "og:image:url",
+            "twitter:image",
+            "twitter:image:src",
+        ],
+    )
+    .and_then(|raw| resolve_url(base_url, &raw));
+
+    let published_at = first_meta(
+        &metas,
+        &[
+            "article:published_time",
+            "og:published_time",
+            "date",
+            "datepublished",
+        ],
+    )
+    .map(|text| clean_text(&text))
+    .filter(|text| !text.is_empty())
+    .map(|text| truncate_chars(&text, 48));
+
+    PreviewData {
+        title,
+        description,
+        site,
+        author: None,
+        handle: None,
+        image_url,
+        published_at,
+        meta: None,
+        stats: None,
+    }
+}
+
+fn meta_tags(html: &str) -> HashMap<String, String> {
+    static META_TAG: OnceLock<Regex> = OnceLock::new();
+    static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
+    let meta_tag = META_TAG.get_or_init(|| {
+        Regex::new(r"(?is)<meta\b[^>]*>").expect("invariant: meta tag regex is valid")
+    });
+    let attribute = ATTRIBUTE.get_or_init(|| {
+        Regex::new(r#"(?is)([a-z_:][-a-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
+            .expect("invariant: attribute regex is valid")
+    });
+
+    let mut map = HashMap::new();
+
+    for tag in meta_tag.find_iter(html) {
+        let mut key = None;
+        let mut content = None;
+
+        for capture in attribute.captures_iter(tag.as_str()) {
+            let Some(name) = capture.get(1) else {
+                continue;
+            };
+            let value = capture
+                .get(2)
+                .or_else(|| capture.get(3))
+                .or_else(|| capture.get(4))
+                .map(|value| value.as_str())
+                .unwrap_or("");
+            let name = name.as_str().to_ascii_lowercase();
+            match name.as_str() {
+                "property" | "name" | "itemprop" => {
+                    if key.is_none() {
+                        key = Some(value.to_ascii_lowercase());
+                    }
+                }
+                "content" if content.is_none() => {
+                    content = Some(value.to_string());
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(key), Some(content)) = (key, content)
+            && !key.is_empty()
+        {
+            map.entry(key).or_insert(content);
+        }
+    }
+
+    map
+}
+
+fn title_tag(html: &str) -> Option<String> {
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    let title = TITLE.get_or_init(|| {
+        Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").expect("invariant: title regex is valid")
+    });
+    title
+        .captures(html)
+        .and_then(|captures| captures.get(1))
+        .map(|capture| capture.as_str().to_string())
+}
+
+fn first_meta(map: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| map.get(*key).cloned())
+}
+
+fn resolve_url(base_url: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let base = Url::parse(base_url).ok()?;
+    let resolved = base.join(raw).ok()?;
+    if matches!(resolved.scheme(), "http" | "https") {
+        Some(resolved.to_string())
+    } else {
+        None
+    }
+}
+
+fn clean_text(text: &str) -> String {
+    let decoded = decode_entities(text);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn slice_head(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+
+    let mut output = String::new();
+    for word in text.split_whitespace() {
+        let candidate_len =
+            output.chars().count() + usize::from(!output.is_empty()) + word.chars().count();
+        if candidate_len + 1 > limit {
+            break;
+        }
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+    }
+
+    if output.is_empty() {
+        output = text.chars().take(limit.saturating_sub(1)).collect();
+    }
+    output.push('…');
+    output
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(start) = rest.find('&') {
+        output.push_str(&rest[..start]);
+        let after_ampersand = &rest[start + 1..];
+        let Some(end) = after_ampersand.find(';') else {
+            output.push('&');
+            rest = after_ampersand;
+            continue;
+        };
+        if end > 12 {
+            output.push('&');
+            rest = after_ampersand;
+            continue;
+        }
+        let entity = &after_ampersand[..end];
+        if let Some(decoded) = decode_entity(entity) {
+            output.push_str(&decoded);
+            rest = &after_ampersand[end + 1..];
+        } else {
+            output.push('&');
+            rest = after_ampersand;
+        }
+    }
+
+    output.push_str(rest);
+    output
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    let named = match entity {
+        "amp" => Some("&"),
+        "quot" => Some("\""),
+        "apos" | "#39" => Some("'"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "nbsp" => Some(" "),
+        "mdash" => Some("—"),
+        "ndash" => Some("–"),
+        "hellip" => Some("…"),
+        "rsquo" | "#8217" => Some("’"),
+        "lsquo" | "#8216" => Some("‘"),
+        "rdquo" | "#8221" => Some("”"),
+        "ldquo" | "#8220" => Some("“"),
+        "copy" => Some("©"),
+        _ => None,
+    };
+    if let Some(value) = named {
+        return Some(value.to_string());
+    }
+
+    let encoded = entity.strip_prefix('#')?;
+    let code = if let Some(hex) = encoded
+        .strip_prefix('x')
+        .or_else(|| encoded.strip_prefix('X'))
+    {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        encoded.parse::<u32>().ok()?
+    };
+    char::from_u32(code).map(|character| character.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tweet_json_becomes_an_embed_with_media_and_stats() {
+        let json = r#"{
+            "code": 200,
+            "tweet": {
+                "text": "A quiet studio morning &amp; a new sketch.",
+                "author": {"name": "Mina", "screen_name": "minadraws"},
+                "likes": 12400,
+                "retweets": 1200,
+                "replies": 48,
+                "created_timestamp": 1700000000,
+                "media": {"all": [{"type": "photo", "url": "https://pbs.twimg.com/media/example.jpg"}]}
+            }
+        }"#;
+
+        let preview = parse_tweet_json(json).unwrap();
+        assert_eq!(preview.title.as_deref(), Some("Post by Mina"));
+        assert_eq!(
+            preview.description.as_deref(),
+            Some("A quiet studio morning & a new sketch.")
+        );
+        assert_eq!(preview.handle.as_deref(), Some("minadraws"));
+        assert_eq!(
+            preview.image_url.as_deref(),
+            Some("https://pbs.twimg.com/media/example.jpg")
+        );
+        assert_eq!(
+            preview.stats.as_deref(),
+            Some("12.4K likes · 1.2K reposts · 48 replies")
+        );
+        assert!(preview.published_at.is_some());
+    }
+
+    #[test]
+    fn html_previews_handle_shuffled_attributes_and_relative_images() {
+        let html = r#"
+            <html><head>
+              <title>Fallback title</title>
+              <meta content="A calm essay about tools." name="description">
+              <meta content="/images/hero.png" property="og:image">
+              <meta property="og:title" content="Tools that feel like home">
+            </head></html>
+        "#;
+
+        let preview = parse_page_preview(html, "https://example.com/notes/tools");
+        assert_eq!(preview.title.as_deref(), Some("Tools that feel like home"));
+        assert_eq!(
+            preview.description.as_deref(),
+            Some("A calm essay about tools.")
+        );
+        assert_eq!(
+            preview.image_url.as_deref(),
+            Some("https://example.com/images/hero.png")
+        );
+    }
+
+    #[test]
+    fn text_entities_and_whitespace_are_cleaned() {
+        let html = "<title>  One&nbsp;Piece &#8212; &quot;East Blue&quot;  </title>";
+        let preview = parse_page_preview(html, "https://example.com/");
+        assert_eq!(preview.title.as_deref(), Some("One Piece — \"East Blue\""));
+    }
+
+    #[test]
+    fn metadata_deep_in_the_page_is_still_read() {
+        let mut html = String::from("<html><head><title>Fallback</title>");
+        html.push_str(&" ".repeat(900_000));
+        html.push_str(
+            r#"<meta property="og:title" content="Deep title"><meta property="og:image" content="https://example.com/deep.jpg"></head></html>"#,
+        );
+
+        let preview = parse_page_preview(&html, "https://example.com/watch");
+        assert_eq!(preview.title.as_deref(), Some("Deep title"));
+        assert_eq!(
+            preview.image_url.as_deref(),
+            Some("https://example.com/deep.jpg")
+        );
+    }
+}

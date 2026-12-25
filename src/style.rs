@@ -1,0 +1,740 @@
+//! Palette-derived visual language: surfaces, text tones, and per-kind tinting.
+//!
+//! Every style closure reads the active iced theme, so switching themes updates
+//! the whole interface — including the custom cards and sidebar.
+
+use iced::widget::{button, checkbox, container, scrollable, text_input};
+use iced::{Border, Color, Shadow, Theme, Vector};
+
+use crate::core::bookmark::Kind;
+
+/// Concrete colors derived from the active theme, for use in view code.
+#[derive(Debug, Clone, Copy)]
+pub struct Tones {
+    /// Whether the active theme is dark.
+    pub is_dark: bool,
+    /// Base canvas background.
+    pub bg: Color,
+    /// Sidebar background.
+    pub bg_sidebar: Color,
+    /// Raised panel background.
+    pub bg_panel: Color,
+    /// Text field background.
+    pub bg_field: Color,
+    /// Hover surface.
+    pub bg_hover: Color,
+    /// Tag chip background.
+    pub bg_chip: Color,
+    /// Quiet separator / border.
+    pub border: Color,
+    /// Stronger border.
+    pub border_strong: Color,
+    /// Primary text.
+    pub text: Color,
+    /// Secondary text.
+    pub text_soft: Color,
+    /// Muted text.
+    pub text_muted: Color,
+    /// Very quiet text.
+    pub text_faint: Color,
+    /// Theme primary accent.
+    pub accent: Color,
+    /// Hovered primary accent.
+    pub accent_hover: Color,
+    /// Text placed on the primary accent.
+    pub on_accent: Color,
+    /// Danger color.
+    pub danger: Color,
+    /// Success color.
+    pub success: Color,
+    /// Favorite star color.
+    pub star: Color,
+}
+
+impl Tones {
+    /// Derive a complete tone set from an iced theme.
+    pub fn from_theme(theme: &Theme) -> Self {
+        let palette = theme.palette();
+        let is_dark = palette.is_dark;
+        let bg = palette.background.base.color;
+        let text = palette.background.base.text;
+
+        let accent = palette.primary.base.color;
+        let accent_hover = if is_dark {
+            accent.mix(Color::WHITE, 0.16)
+        } else {
+            accent.mix(Color::BLACK, 0.12)
+        };
+
+        Self {
+            is_dark,
+            bg,
+            bg_sidebar: palette.background.weakest.color,
+            bg_panel: palette.background.weakest.color,
+            bg_field: if is_dark {
+                palette.background.weakest.color
+            } else {
+                palette.background.base.color
+            },
+            bg_hover: palette.background.weak.color,
+            bg_chip: palette.background.weak.color,
+            border: text.mix(bg, 0.82),
+            border_strong: text.mix(bg, 0.68),
+            text,
+            text_soft: text.mix(bg, 0.18),
+            text_muted: text.mix(bg, 0.40),
+            text_faint: text.mix(bg, 0.58),
+            accent,
+            accent_hover,
+            on_accent: palette.primary.base.text,
+            danger: palette.danger.base.color,
+            success: palette.success.base.color,
+            star: palette.warning.base.color,
+        }
+    }
+
+    /// Accent color for a bookmark kind, darkened slightly on light themes.
+    pub fn kind_accent(&self, kind: Kind) -> Color {
+        let base = match kind {
+            Kind::Tweet => Color::from_rgb8(0x58, 0xA8, 0xFF),
+            Kind::Image => Color::from_rgb8(0x5F, 0xD7, 0xAD),
+            Kind::Manga => Color::from_rgb8(0xF3, 0x8F, 0xAB),
+            Kind::Video => Color::from_rgb8(0xF4, 0xB8, 0x4B),
+            Kind::Article => Color::from_rgb8(0xB6, 0x9F, 0xFF),
+            Kind::Link => Color::from_rgb8(0xA1, 0xB4, 0xC9),
+        };
+        if self.is_dark {
+            base
+        } else {
+            base.mix(Color::BLACK, 0.42)
+        }
+    }
+
+    /// Tinted card surface for a bookmark kind.
+    pub fn kind_tint(&self, kind: Kind) -> Color {
+        self.bg_panel.mix(
+            self.kind_accent(kind),
+            if self.is_dark { 0.09 } else { 0.07 },
+        )
+    }
+
+    /// Border tint for a bookmark kind.
+    pub fn kind_border(&self, kind: Kind) -> Color {
+        self.bg_panel.mix(
+            self.kind_accent(kind),
+            if self.is_dark { 0.34 } else { 0.30 },
+        )
+    }
+}
+
+fn shadow(tones: Tones, blur_radius: f32, offset: f32) -> Shadow {
+    Shadow {
+        color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.30 } else { 0.08 }),
+        offset: Vector::new(0.0, offset),
+        blur_radius,
+    }
+}
+
+/// Sidebar surface.
+pub fn sidebar(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_sidebar.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// App background.
+pub fn canvas(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg.into()),
+        text_color: Some(tones.text),
+        ..container::Style::default()
+    }
+}
+
+/// Raised panel used for the add bar, settings sections, and sidebar footer.
+pub fn panel(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_panel.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        shadow: shadow(tones, 14.0, 4.0),
+        ..container::Style::default()
+    }
+}
+
+/// Small floating hint used by collapsed sidebar controls.
+pub fn tooltip(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_panel.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border_strong,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: shadow(tones, 10.0, 3.0),
+        ..container::Style::default()
+    }
+}
+
+/// Tinted, softly bordered card for a kind.
+pub fn card(kind: Kind) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let tones = Tones::from_theme(theme);
+        container::Style {
+            background: Some(tones.kind_tint(kind).into()),
+            text_color: Some(tones.text),
+            border: Border {
+                color: tones.kind_border(kind),
+                width: 1.0,
+                radius: 18.0.into(),
+            },
+            shadow: shadow(tones, 20.0, 8.0),
+            ..container::Style::default()
+        }
+    }
+}
+
+/// Frosted veil layered over a restricted card's blurred preview.
+pub fn restricted_veil(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(
+            tones
+                .bg
+                .scale_alpha(if tones.is_dark { 0.46 } else { 0.60 })
+                .into(),
+        ),
+        text_color: Some(tones.text),
+        border: Border {
+            radius: 18.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Text input styling shared by search, URL, and tags fields.
+pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let tones = Tones::from_theme(theme);
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    let hovered = matches!(status, text_input::Status::Hovered);
+
+    text_input::Style {
+        background: tones.bg_field.into(),
+        border: Border {
+            color: if focused {
+                tones.accent
+            } else if hovered {
+                tones.border_strong
+            } else {
+                tones.border
+            },
+            width: if focused { 1.5 } else { 1.0 },
+            radius: 10.0.into(),
+        },
+        placeholder: tones.text_faint,
+        value: tones.text,
+        selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Search field shell: a full 44px control that wraps the bare input.
+pub fn search_box(open: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let tones = Tones::from_theme(theme);
+        container::Style {
+            background: Some(tones.bg_field.into()),
+            text_color: Some(tones.text),
+            border: Border {
+                color: if open { tones.accent } else { tones.border },
+                width: if open { 1.5 } else { 1.0 },
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        }
+    }
+}
+
+/// Bare text input used inside the composed search field.
+pub fn bare_field(theme: &Theme, _status: text_input::Status) -> text_input::Style {
+    let tones = Tones::from_theme(theme);
+
+    text_input::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: tones.text_muted,
+        value: tones.text,
+        selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Small `/` shortcut key badge in the search field.
+pub fn key_badge(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: None,
+        text_color: Some(tones.text_muted),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Floating search-suggestion panel below the toolbar.
+pub fn dropdown(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_panel.mix(tones.text, 0.035).into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.45 } else { 0.16 }),
+            offset: Vector::new(0.0, 16.0),
+            blur_radius: 40.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Full-width hover row in the suggestion panel.
+pub fn suggestion_row(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    button::Style {
+        background: hot.then(|| tones.bg_hover.into()),
+        text_color: tones.text_soft,
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Nocturnal dim layer behind the Add bookmark dialog.
+pub fn modal_backdrop(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::from_rgba8(0x0b, 0x0c, 0x10, 0.72).into()),
+        ..container::Style::default()
+    }
+}
+
+/// Centered Add bookmark dialog card.
+pub fn modal_dialog(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_panel.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.50 } else { 0.20 }),
+            offset: Vector::new(0.0, 18.0),
+            blur_radius: 48.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// 80px image-upload target inside the Add bookmark dialog.
+pub fn upload_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    button::Style {
+        background: Some(if hot { tones.bg_hover } else { tones.bg_panel }.into()),
+        text_color: tones.text_soft,
+        border: Border {
+            color: if hot {
+                tones.accent.scale_alpha(0.75)
+            } else {
+                tones.border_strong
+            },
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Checkbox styling for the "Add to favorites" option.
+pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let tones = Tones::from_theme(theme);
+    let (is_checked, hot) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+    };
+
+    checkbox::Style {
+        background: if is_checked {
+            tones.accent.into()
+        } else if hot {
+            tones.bg_hover.into()
+        } else {
+            tones.bg_field.into()
+        },
+        icon_color: tones.on_accent,
+        border: Border {
+            color: if is_checked || hot {
+                tones.accent
+            } else {
+                tones.border_strong
+            },
+            width: 1.0,
+            radius: 5.0.into(),
+        },
+        text_color: Some(tones.text_soft),
+    }
+}
+
+/// Primary action filled with the theme accent.
+pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => tones.accent_hover,
+        button::Status::Active => tones.accent,
+        button::Status::Disabled => tones.accent.scale_alpha(0.35),
+    };
+
+    button::Style {
+        background: Some(background.into()),
+        text_color: tones.on_accent,
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Quiet outlined secondary action.
+pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let (background, border) = match status {
+        button::Status::Active => (tones.bg_panel, tones.border_strong),
+        button::Status::Hovered | button::Status::Pressed => (tones.bg_hover, tones.border_strong),
+        button::Status::Disabled => (tones.bg_panel, tones.border),
+    };
+
+    button::Style {
+        background: Some(background.into()),
+        text_color: tones.text_soft,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Invisible button that warms on hover.
+pub fn ghost_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let background = match status {
+        button::Status::Hovered | button::Status::Pressed => Some(tones.bg_hover.into()),
+        _ => None,
+    };
+
+    button::Style {
+        background,
+        text_color: tones.text_soft,
+        border: Border {
+            radius: 9.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Destructive hover for the small remove control.
+pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    button::Style {
+        background: hovered.then(|| tones.danger.scale_alpha(0.14).into()),
+        text_color: if hovered {
+            tones.danger
+        } else {
+            tones.text_muted
+        },
+        border: Border {
+            radius: 9.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Tinted destructive action for library-wide clean-up.
+pub fn danger_action_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    button::Style {
+        background: Some(
+            tones
+                .danger
+                .scale_alpha(if hovered { 0.22 } else { 0.12 })
+                .into(),
+        ),
+        text_color: tones.danger,
+        border: Border {
+            color: tones.danger.scale_alpha(if hovered { 0.8 } else { 0.4 }),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Sidebar navigation row.
+pub fn nav_button(
+    accent: Color,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let tones = Tones::from_theme(theme);
+        let is_hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = if selected {
+            Some(accent.scale_alpha(0.16).into())
+        } else if is_hot {
+            Some(tones.bg_hover.into())
+        } else {
+            None
+        };
+
+        button::Style {
+            background,
+            text_color: if selected {
+                tones.text
+            } else {
+                tones.text_soft
+            },
+            border: Border {
+                color: if selected {
+                    accent.scale_alpha(0.35)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if selected { 1.0 } else { 0.0 },
+                radius: 10.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Tag filter row.
+pub fn tag_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let tones = Tones::from_theme(theme);
+        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if selected {
+                Some(tones.accent.scale_alpha(0.15).into())
+            } else if hot {
+                Some(tones.bg_hover.into())
+            } else {
+                None
+            },
+            text_color: if selected {
+                tones.accent
+            } else {
+                tones.text_muted
+            },
+            border: Border {
+                radius: 8.0.into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Tag chip inside a card.
+pub fn chip_button(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(if hot { tones.bg_hover } else { tones.bg_chip }.into()),
+        text_color: tones.text_soft,
+        border: Border {
+            radius: 7.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Selectable theme card in Settings.
+pub fn theme_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let tones = Tones::from_theme(theme);
+        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = if selected {
+            tones.accent.scale_alpha(0.12)
+        } else if hot {
+            tones.bg_hover
+        } else {
+            tones.bg_panel
+        };
+
+        button::Style {
+            background: Some(background.into()),
+            text_color: tones.text,
+            border: Border {
+                color: if selected {
+                    tones.accent
+                } else if hot {
+                    tones.border_strong
+                } else {
+                    tones.border
+                },
+                width: if selected { 1.5 } else { 1.0 },
+                radius: 12.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Full-width confirmation band in Settings.
+pub fn notice(background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(background.into()),
+        text_color: Some(Tones::from_theme(theme).text),
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Soft pill background for a badge.
+pub fn pill(background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(background.into()),
+        text_color: Some(Tones::from_theme(theme).text),
+        border: Border {
+            radius: 100.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Round avatar or brand tile.
+pub fn round(background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(background.into()),
+        text_color: Some(Tones::from_theme(theme).text),
+        border: Border {
+            radius: 100.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Small preview dot shown on a theme card.
+pub fn swatch(background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(background.into()),
+        text_color: Some(Tones::from_theme(theme).text),
+        border: Border {
+            color: Tones::from_theme(theme).border_strong,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Image placeholder and preview frames.
+pub fn media(background: Color) -> impl Fn(&Theme) -> container::Style {
+    move |theme| container::Style {
+        background: Some(background.into()),
+        text_color: Some(Tones::from_theme(theme).text),
+        border: Border {
+            radius: 12.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Slim embedded vertical scrollbar that reserves a gutter instead of
+/// floating over the content.
+pub fn scroll_direction() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(7.0)
+            .scroller_width(4.0)
+            .spacing(6.0)
+            .padding(2.0),
+    )
+}
+
+/// Scrollable with a slim, unobtrusive rail.
+pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let tones = Tones::from_theme(theme);
+    let mut style = scrollable::default(theme, status);
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: tones.text_muted.scale_alpha(0.5).into(),
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+        },
+    };
+    style.container = container::Style::default();
+    style.vertical_rail = rail;
+    style.horizontal_rail = rail;
+    style.gap = None;
+    style
+}

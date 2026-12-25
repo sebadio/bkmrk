@@ -1,0 +1,174 @@
+//! The bookmark model shared by the library, classifier, and interface.
+
+use serde::{Deserialize, Serialize};
+
+/// The shape a saved link takes when it is unpacked in the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// A post on X / Twitter, rendered as an embed.
+    Tweet,
+    /// A direct image, rendered as a photo tile.
+    Image,
+    /// A manga, comic, or webtoon link.
+    Manga,
+    /// A video link.
+    Video,
+    /// A long-form article or essay.
+    Article,
+    /// Everything else: a plain saved link.
+    Link,
+}
+
+impl Kind {
+    /// Every kind in the order used by filters and the sidebar.
+    pub const ALL: [Kind; 6] = [
+        Kind::Tweet,
+        Kind::Image,
+        Kind::Manga,
+        Kind::Video,
+        Kind::Article,
+        Kind::Link,
+    ];
+
+    /// A short label for a badge.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Kind::Tweet => "Tweet",
+            Kind::Image => "Image",
+            Kind::Manga => "Manga",
+            Kind::Video => "Video",
+            Kind::Article => "Article",
+            Kind::Link => "Link",
+        }
+    }
+
+    /// A plural label for navigation.
+    pub const fn plural(self) -> &'static str {
+        match self {
+            Kind::Tweet => "Tweets",
+            Kind::Image => "Images",
+            Kind::Manga => "Manga",
+            Kind::Video => "Videos",
+            Kind::Article => "Articles",
+            Kind::Link => "Links",
+        }
+    }
+
+    /// A compact monogram used in badges where icons would go.
+    pub const fn monogram(self) -> &'static str {
+        match self {
+            Kind::Tweet => "X",
+            Kind::Image => "IMG",
+            Kind::Manga => "M",
+            Kind::Video => "▶",
+            Kind::Article => "A",
+            Kind::Link => "↗",
+        }
+    }
+
+    /// A stable identifier for URLs and persisted filters.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Kind::Tweet => "tweet",
+            Kind::Image => "image",
+            Kind::Manga => "manga",
+            Kind::Video => "video",
+            Kind::Article => "article",
+            Kind::Link => "link",
+        }
+    }
+}
+
+/// One saved bookmark plus the metadata its card needs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    /// Stable local identifier.
+    pub id: u64,
+    /// The canonical link, or the absolute path for a local image.
+    pub url: String,
+    /// How the bookmark should be presented.
+    pub kind: Kind,
+    /// Card headline.
+    pub title: String,
+    /// Tweet body, article summary, or a short fallback line.
+    pub description: String,
+    /// Human-readable source, such as "WEBTOON" or "GitHub".
+    pub site: String,
+    /// Author or creator, when the source exposes one.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Social handle, without the leading `@`.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// Remote preview image, loaded lazily by the interface.
+    #[serde(default)]
+    pub image_url: Option<String>,
+    /// Local image path for photos added from disk.
+    #[serde(default)]
+    pub local_image: Option<String>,
+    /// Lower-case, de-duplicated tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Starred for later.
+    #[serde(default)]
+    pub favorite: bool,
+    /// RFC 3339 creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 publication timestamp, when known.
+    #[serde(default)]
+    pub published_at: Option<String>,
+    /// Extra short detail, such as a chapter or genre line.
+    #[serde(default)]
+    pub meta: Option<String>,
+    /// Compact engagement or reading-time summary.
+    #[serde(default)]
+    pub stats: Option<String>,
+    /// Whether a metadata fetch has been attempted for this bookmark.
+    #[serde(default)]
+    pub enriched: bool,
+    /// Whether the user supplied a custom title that previews must not overwrite.
+    #[serde(default)]
+    pub title_is_custom: bool,
+    /// Whether this bookmark was planted as part of the starter shelf.
+    #[serde(default)]
+    pub starter: bool,
+}
+
+/// Metadata learned asynchronously about a bookmark.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PreviewData {
+    /// Page or post headline.
+    pub title: Option<String>,
+    /// Post text or page description.
+    pub description: Option<String>,
+    /// Source name, if the preview page exposes one.
+    pub site: Option<String>,
+    /// Author's display name.
+    pub author: Option<String>,
+    /// Author's handle, without `@`.
+    pub handle: Option<String>,
+    /// Preview image URL.
+    pub image_url: Option<String>,
+    /// Publication date as RFC 3339.
+    pub published_at: Option<String>,
+    /// Extra short detail, such as chapter or reading time.
+    pub meta: Option<String>,
+    /// Compact engagement summary.
+    pub stats: Option<String>,
+}
+
+impl PreviewData {
+    /// True when no field carries information.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.description.is_none()
+            && self.site.is_none()
+            && self.author.is_none()
+            && self.handle.is_none()
+            && self.image_url.is_none()
+            && self.published_at.is_none()
+            && self.meta.is_none()
+            && self.stats.is_none()
+    }
+}
