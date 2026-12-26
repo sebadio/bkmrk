@@ -8,7 +8,10 @@ use uuid::Uuid;
 
 use crate::core::bookmark::Kind;
 use crate::core::query::View;
-use crate::{AddForm, App, Message, Notice, URL_INPUT_ID, parse_tags, read_only_message};
+use crate::{
+    AddForm, App, Message, Notice, TAGS_INPUT_ID, URL_INPUT_ID, apply_tag_suggestion, parse_tags,
+    read_only_message,
+};
 use crate::{loader, storage};
 
 #[derive(Debug, Clone)]
@@ -16,6 +19,7 @@ pub(crate) enum AddFormMessage {
     UrlChanged(String),
     TitleChanged(String),
     TagsChanged(String),
+    AddTag(String),
     Open,
     OpenEdit(Uuid),
     Close,
@@ -51,6 +55,15 @@ impl App {
                 }
                 self.clear_notice_for_add_form();
                 Task::none()
+            }
+            AddFormMessage::AddTag(tag) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.tags_input = apply_tag_suggestion(&form.tags_input, &tag);
+                } else {
+                    return Task::none();
+                }
+                self.clear_notice_for_add_form();
+                operation::focus(Id::new(TAGS_INPUT_ID))
             }
             AddFormMessage::Open => {
                 if self.add_form.is_none() {

@@ -95,7 +95,7 @@ The view, search, and sort choice reset when the app restarts; the theme and sid
 - **Link** — paste an `http`/`https` link; scheme-less input works.
 - **Add image from your device** — opens the native file picker and shows the selected filename. Choosing an image clears the Link field; typing a non-empty link clears the selected image. A bookmark uses either a link or a local image, not both.
 - **Title** — optional. Leave blank to use the page title (or the readable filename for a local image). A title you enter is treated as custom and is protected from later preview updates.
-- **Tags** — comma-separated, e.g. `design, reading, to-read`. Tags are trimmed, lower-cased, have a leading `#` removed, turn whitespace into hyphens (`Web Dev` → `web-dev`), drop duplicates, and are limited to **8 per bookmark**.
+- **Tags** — comma-separated, e.g. `design, reading, to-read`. Tags are trimmed, lower-cased, have a leading `#` removed, turn whitespace into hyphens (`Web Dev` → `web-dev`), drop duplicates, and are limited to **8 per bookmark**. Below the field, clickable suggestions show the built-in `+18` tag plus existing library tags ordered by usage; typing after the last comma filters the suggestions, and clicking one adds it without retyping.
 - **Add to favorites** — starts the bookmark starred.
 - **Add bookmark** or `Enter` in the Link, Title, or Tags field submits. **Cancel**, the X button, clicking the dimmed backdrop, or `Esc` closes the modal.
 

@@ -6,13 +6,15 @@ use iced::widget::{
 };
 use iced::{Center, Element, Length, Pixels, Widget};
 
+use crate::core::query::tag_counts;
 use crate::style;
 use crate::update::AddFormMessage;
 use crate::views::{button_content, pad};
 use crate::widgets::{Icon, icon};
 use crate::{
     App, CONTROL_HEIGHT, FIELD_LINE_HEIGHT, FIELD_PADDING_Y, FIELD_TEXT_SIZE, MODAL_WIDTH,
-    URL_INPUT_ID, bold, shorten,
+    TAG_SUGGESTION_LIMIT, TAGS_INPUT_ID, URL_INPUT_ID, active_tag_fragment, bold, shorten,
+    tag_suggestions,
 };
 
 impl App {
@@ -130,9 +132,12 @@ impl App {
         .spacing(6)
         .width(Length::Fill);
 
-        let tags_field = column![
+        let existing_tags = tag_counts(&self.library.bookmarks);
+        let suggestions = tag_suggestions(&form.tags_input, &existing_tags, TAG_SUGGESTION_LIMIT);
+        let mut tags_field = column![
             text("Tags").size(14).font(bold()).color(t.text),
             text_input("design, reading", &form.tags_input)
+                .id(Id::new(TAGS_INPUT_ID))
                 .on_input(AddFormMessage::TagsChanged)
                 .on_submit(AddFormMessage::Submit)
                 .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
@@ -143,6 +148,40 @@ impl App {
         ]
         .spacing(6)
         .width(Length::Fill);
+
+        if !suggestions.is_empty() {
+            let mut chips = row![].spacing(6).width(Length::Fill);
+            for tag in suggestions {
+                chips = chips.push(
+                    button(
+                        row![
+                            icon(Icon::Hash, 10.0, t.text_muted),
+                            text(shorten(&tag, 18)).size(11).color(t.text_soft),
+                        ]
+                        .spacing(3)
+                        .align_y(Center),
+                    )
+                    .on_press(AddFormMessage::AddTag(tag))
+                    .padding([3, 7])
+                    .style(style::chip_button)
+                    .boxed(),
+                );
+            }
+            let hint = if active_tag_fragment(&form.tags_input).is_empty() {
+                "Suggested tags"
+            } else {
+                "Matching tags"
+            };
+            tags_field = tags_field.push(
+                column![
+                    text(hint).size(11).color(t.text_faint),
+                    chips.wrap().vertical_spacing(6),
+                ]
+                .spacing(4)
+                .width(Length::Fill)
+                .boxed(),
+            );
+        }
 
         let favorite = container(
             checkbox(form.favorite)

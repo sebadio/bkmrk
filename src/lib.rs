@@ -50,6 +50,7 @@ pub(crate) const MIN_WINDOW_HEIGHT: f32 = 700.0;
 pub(crate) const IMAGE_PREVIEW_HEIGHT: f32 = 170.0;
 pub(crate) const VIDEO_PREVIEW_HEIGHT: f32 = 152.0;
 pub(crate) const URL_INPUT_ID: &str = "bkmrk-url-input";
+pub(crate) const TAGS_INPUT_ID: &str = "bkmrk-tags-input";
 pub(crate) const SEARCH_INPUT_ID: &str = "bkmrk-search-input";
 pub(crate) const CONTROL_HEIGHT: f32 = 44.0;
 pub(crate) const FIELD_LINE_HEIGHT: f32 = 20.0;
@@ -61,6 +62,10 @@ pub(crate) const DROPDOWN_WIDTH: f32 = 640.0;
 pub(crate) const DROPDOWN_OFFSET: f32 = CONTROL_HEIGHT + 8.0;
 /// Maximum number of image/preview tasks allowed to run at once.
 pub(crate) const ENRICH_CONCURRENCY: usize = 6;
+/// Built-in tag suggestions shown even when the library has no matching tags.
+pub(crate) const DEFAULT_TAG_SUGGESTIONS: &[&str] = &["+18"];
+/// Maximum number of tag suggestion chips shown in the Add/Edit dialog.
+pub(crate) const TAG_SUGGESTION_LIMIT: usize = 6;
 
 /// Start the desktop application.
 pub fn run() -> iced::Result {
@@ -503,6 +508,103 @@ pub(crate) fn parse_tags(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Normalize a tag the same way `Library::set_tags` does before comparing it.
+fn normalize_tag_for_match(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches('#')
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The text after the last comma is the tag currently being typed.
+pub(crate) fn active_tag_fragment(input: &str) -> &str {
+    input.rsplit(',').next().unwrap_or("").trim()
+}
+
+/// Rank tag suggestions from built-in defaults and existing library tags.
+///
+/// Tags already present in the comma-separated input are omitted. When the
+/// active fragment is non-empty, only suggestions containing it are returned.
+pub(crate) fn tag_suggestions(
+    input: &str,
+    existing: &[(String, usize)],
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let selected: Vec<String> = parse_tags(input)
+        .iter()
+        .map(|tag| normalize_tag_for_match(tag))
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    let fragment = normalize_tag_for_match(active_tag_fragment(input));
+    let mut seen: Vec<String> = Vec::new();
+    let mut suggestions: Vec<String> = Vec::new();
+
+    let candidates = DEFAULT_TAG_SUGGESTIONS
+        .iter()
+        .map(|tag| (*tag).to_string())
+        .chain(existing.iter().map(|(tag, _)| tag.clone()));
+
+    for candidate in candidates {
+        let normalized = normalize_tag_for_match(&candidate);
+        if normalized.is_empty()
+            || selected.iter().any(|tag| tag == &normalized)
+            || seen.iter().any(|tag| tag == &normalized)
+        {
+            continue;
+        }
+        if !fragment.is_empty() && !normalized.contains(&fragment) {
+            continue;
+        }
+        seen.push(normalized);
+        suggestions.push(candidate);
+        if suggestions.len() >= limit {
+            break;
+        }
+    }
+
+    suggestions
+}
+
+/// Replace the active tag fragment with a suggestion, deduplicate existing
+/// tags, and leave a trailing separator ready for the next tag.
+pub(crate) fn apply_tag_suggestion(input: &str, suggestion: &str) -> String {
+    let mut parts: Vec<&str> = input.split(',').collect();
+    parts.pop();
+    let mut tags: Vec<String> = Vec::new();
+    for tag in parts {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let normalized = normalize_tag_for_match(tag);
+        if normalized.is_empty()
+            || tags
+                .iter()
+                .any(|existing| normalize_tag_for_match(existing) == normalized)
+        {
+            continue;
+        }
+        tags.push(tag.to_string());
+    }
+
+    let normalized_suggestion = normalize_tag_for_match(suggestion);
+    if !normalized_suggestion.is_empty()
+        && !tags
+            .iter()
+            .any(|existing| normalize_tag_for_match(existing) == normalized_suggestion)
+    {
+        tags.push(suggestion.to_string());
+    }
+
+    format!("{}, ", tags.join(", "))
+}
+
 pub(crate) fn has_restricted_tag(tags: &[String]) -> bool {
     tags.iter()
         .any(|tag| tag.eq_ignore_ascii_case("+18") || tag.eq_ignore_ascii_case("18+"))
@@ -566,6 +668,72 @@ mod tests {
             "example.com/notes/tools"
         );
         assert_eq!(compact_url("/home/me/photo.png"), "local file");
+    }
+
+    #[test]
+    fn tag_suggestions_include_defaults_and_filter_existing_tags() {
+        let existing = vec![
+            (String::from("design"), 5),
+            (String::from("reading"), 3),
+            (String::from("web-dev"), 1),
+        ];
+
+        assert_eq!(
+            tag_suggestions("", &existing, TAG_SUGGESTION_LIMIT),
+            vec![
+                String::from("+18"),
+                String::from("design"),
+                String::from("reading"),
+                String::from("web-dev"),
+            ]
+        );
+        assert_eq!(
+            tag_suggestions("des", &existing, TAG_SUGGESTION_LIMIT),
+            vec![String::from("design")]
+        );
+        assert_eq!(
+            tag_suggestions("design, re", &existing, TAG_SUGGESTION_LIMIT),
+            vec![String::from("reading")]
+        );
+        assert_eq!(
+            tag_suggestions("#Design, ", &existing, TAG_SUGGESTION_LIMIT),
+            vec![
+                String::from("+18"),
+                String::from("reading"),
+                String::from("web-dev"),
+            ]
+        );
+        assert_eq!(
+            tag_suggestions("", &existing, 2),
+            vec![String::from("+18"), String::from("design")]
+        );
+        assert_eq!(
+            tag_suggestions("+18, ", &existing, TAG_SUGGESTION_LIMIT),
+            vec![
+                String::from("design"),
+                String::from("reading"),
+                String::from("web-dev"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tag_suggestions_update_the_active_fragment_and_dedupe() {
+        assert_eq!(apply_tag_suggestion("", "design"), "design, ");
+        assert_eq!(apply_tag_suggestion("de", "design"), "design, ");
+        assert_eq!(
+            apply_tag_suggestion("design, ", "reading"),
+            "design, reading, "
+        );
+        assert_eq!(
+            apply_tag_suggestion("design, re", "reading"),
+            "design, reading, "
+        );
+        assert_eq!(
+            apply_tag_suggestion("design, design, ", "design"),
+            "design, "
+        );
+        assert_eq!(apply_tag_suggestion("  ,  ", "+18"), "+18, ");
     }
 
     #[test]
