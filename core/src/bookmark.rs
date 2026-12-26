@@ -1,6 +1,7 @@
 //! The bookmark model shared by the library, classifier, and interface.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// The shape a saved link takes when it is unpacked in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,8 +85,8 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
     /// Stable local identifier.
-    pub id: u64,
-    /// The canonical link, or the absolute path for a local image.
+    pub id: Uuid,
+    /// The canonical link, or the library-relative media path for a local image.
     pub url: String,
     /// How the bookmark should be presented.
     pub kind: Kind,
@@ -104,9 +105,12 @@ pub struct Bookmark {
     /// Remote preview image, loaded lazily by the interface.
     #[serde(default)]
     pub image_url: Option<String>,
-    /// Local image path for photos added from disk.
+    /// Library-relative media path for photos added from disk.
     #[serde(default)]
     pub local_image: Option<String>,
+    /// Content-addressed cache filename for the remote preview, when cached.
+    #[serde(default)]
+    pub preview_hash: Option<String>,
     /// Lower-case, de-duplicated tags.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -115,6 +119,9 @@ pub struct Bookmark {
     pub favorite: bool,
     /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 last-modified timestamp used for conflict resolution.
+    #[serde(default)]
+    pub updated_at: String,
     /// RFC 3339 publication timestamp, when known.
     #[serde(default)]
     pub published_at: Option<String>,

@@ -8,10 +8,10 @@ Decisions locked in:
 
 ## 1. Dependencies and directory layout
 
-- [ ] Replace `directories` with `dirs`.
-- [ ] Add `uuid` (v4 + serde), `sha2`, and hex encoding support.
-- [ ] Keep `rfd` for both image and library-folder pickers.
-- [ ] Resolve directories as:
+- [x] Replace `directories` with `dirs`.
+- [x] Add `uuid` (v4 + serde), `sha2`, and hex encoding support.
+- [x] Keep `rfd` for both image and library-folder pickers.
+- [x] Resolve directories as:
 
 ```text
 Config:  dirs::config_dir()/bkmrk
@@ -28,109 +28,184 @@ Library: settings.library_path, or dirs::data_dir()/bkmrk by default
     <sha256>.<ext>    local images copied from disk
 ```
 
-- [ ] Do not import the legacy `library.json`; ignore it and leave it untouched.
-- [ ] Add fallback paths if `dirs` returns `None`.
+- [x] Do not import the legacy `library.json`; ignore it and leave it untouched.
+- [x] Add fallback paths if `dirs` returns `None`.
 
 ## 2. Core model changes
 
 In `bkmrk-core`:
 
-- [ ] Change `Bookmark.id` from `u64` to `Uuid`; remove `Library.next_id`.
-- [ ] Add `updated_at` (RFC 3339 with milliseconds) and bump it on every bookmark mutation.
-- [ ] Add `preview_hash: Option<String>` storing the cache filename such as `<sha256>.<ext>`.
-- [ ] Store `local_image` as a library-relative path such as `media/<sha256>.<ext>` instead of an absolute path.
-- [ ] Store `url` for local images as the relative media path too.
-- [ ] Add a pure, deterministic conflict merge function:
-  - [ ] Parse both records.
-  - [ ] Take fields from the record with the newer `updated_at`.
-  - [ ] Tie-break equal timestamps deterministically using canonical serialized content.
-  - [ ] Union tags, deduplicate, and sort them.
-  - [ ] Keep the winning `updated_at` rather than touching the timestamp during merge.
-- [ ] Remove monolithic library save/load from core; move per-item file IO to the app storage layer.
-- [ ] Keep model serialization and merge logic testable in core.
+- [x] Change `Bookmark.id` from `u64` to `Uuid`; remove `Library.next_id`.
+- [x] Add `updated_at` (RFC 3339 with milliseconds) and bump it on every bookmark mutation.
+- [x] Add `preview_hash: Option<String>` storing the cache filename such as `<sha256>.<ext>`.
+- [x] Store `local_image` as a library-relative path such as `media/<sha256>.<ext>` instead of an absolute path.
+- [x] Store `url` for local images as the relative media path too.
+- [x] Add a pure, deterministic conflict merge function:
+  - [x] Parse both records.
+  - [x] Take fields from the record with the newer `updated_at`.
+  - [x] Tie-break equal timestamps deterministically using canonical serialized content.
+  - [x] Union tags, deduplicate, and sort them.
+  - [x] Keep the winning `updated_at` rather than touching the timestamp during merge.
+- [x] Remove monolithic library save/load from core; move per-item file IO to the app storage layer.
+- [x] Keep model serialization and merge logic testable in core.
 
 ## 3. Per-item storage and media
 
 Rewrite `src/storage.rs`:
 
-- [ ] Create a repository around explicit config/cache/library roots so tests can use temporary directories.
-- [ ] Save each bookmark atomically to `items/<uuid>.json`; saving one bookmark only rewrites that file.
-- [ ] Delete only `items/<uuid>.json` when deleting a bookmark; no tombstone and no immediate media deletion.
-- [ ] Import local images by reading bytes, computing SHA-256, detecting the extension, atomically writing `media/<sha256>.<ext>`, and storing the relative path.
-- [ ] Deduplicate content-addressed media for safe Syncthing use.
-- [ ] Seed the starter shelf only when creating a brand-new library (`items/` did not previously exist), so an intentionally emptied library is not re-seeded.
-- [ ] Write starter artwork into `media/` instead of `sample-art/`.
+- [x] Create a repository around explicit config/cache/library roots so tests can use temporary directories.
+- [x] Save each bookmark atomically to `items/<uuid>.json`; saving one bookmark only rewrites that file.
+- [x] Delete only `items/<uuid>.json` when deleting a bookmark; no tombstone and no immediate media deletion.
+- [x] Import local images by reading bytes, computing SHA-256, detecting the extension, atomically writing `media/<sha256>.<ext>`, and storing the relative path.
+- [x] Deduplicate content-addressed media for safe Syncthing use.
+- [x] Seed the starter shelf only when creating a brand-new library (`items/` did not previously exist), so an intentionally emptied library is not re-seeded.
+- [x] Write starter artwork into `media/` instead of `sample-art/`.
 
 ## 4. Cache-aware image loading
 
 Update `src/loader.rs` and the image-loading flow in `src/lib.rs`:
 
-- [ ] Local media: resolve relative to the library root and load directly from `media/`; do not duplicate into cache.
-- [ ] Remote previews:
-  - [ ] If `preview_hash` is set and the cache file exists, read it locally without network access.
-  - [ ] If missing or corrupt, fetch `image_url`, hash raw content, write `cache/<sha256>.<ext>` atomically, and return the hash.
-  - [ ] Persist `preview_hash` only when newly discovered or changed; avoid rewrite when unchanged.
-  - [ ] If there is no `image_url` and no cache file, show the existing unavailable state.
-- [ ] Validate/decode before committing a cache entry.
-- [ ] Source edits clear `preview_hash` and in-memory image state.
-- [ ] Metadata enrichment updates the item JSON and queues the image load when needed.
+- [x] Local media: resolve relative to the library root and load directly from `media/`; do not duplicate into cache.
+- [x] Remote previews:
+  - [x] If `preview_hash` is set and the cache file exists, read it locally without network access.
+  - [x] If missing or corrupt, fetch `image_url`, hash raw content, write `cache/<sha256>.<ext>` atomically, and return the hash.
+  - [x] Persist `preview_hash` only when newly discovered or changed; avoid rewrite when unchanged.
+  - [x] If there is no `image_url` and no cache file, show the existing unavailable state.
+- [x] Validate/decode before committing a cache entry.
+- [x] Source edits clear `preview_hash` and in-memory image state.
+- [x] Metadata enrichment updates the item JSON and queues the image load when needed.
 
 ## 5. Conflict handling
 
 On library load:
 
-- [ ] Scan `items/` for canonical `<uuid>.json` files and Syncthing conflict files matching `*.sync-conflict-*.json`.
-- [ ] Extract and validate the UUID from the portion before `.sync-conflict-`; accept both with and without Syncthing's device suffix.
-- [ ] Group conflicts by UUID and merge deterministically using the core merge function.
-- [ ] If the canonical file is missing but a conflict copy exists, promote/merge the conflict copy rather than losing it.
-- [ ] Atomically write the merged canonical file, then remove all conflict copies.
-- [ ] Surface an error and leave files untouched if reading or writing fails.
+- [x] Scan `items/` for canonical `<uuid>.json` files and Syncthing conflict files matching `*.sync-conflict-*.json`.
+- [x] Extract and validate the UUID from the portion before `.sync-conflict-`; accept both with and without Syncthing's device suffix.
+- [x] Group conflicts by UUID and merge deterministically using the core merge function.
+- [x] If the canonical file is missing but a conflict copy exists, promote/merge the conflict copy rather than losing it.
+- [x] Atomically write the merged canonical file, then remove all conflict copies.
+- [x] Surface an error and leave files untouched if reading or writing fails.
 
 ## 6. Cleanup job
 
 Run cleanup on every app launch after conflicts are merged:
 
-- [ ] Cache: remove files not referenced by any loaded bookmark's `preview_hash`, plus stale temp files.
-- [ ] Media: remove files in `media/` not referenced by any loaded bookmark only if modification time is older than 7 days.
-- [ ] Record `last_cache_cleanup` and `last_media_cleanup` in `state.json`.
-- [ ] Generate and persist `device_id` on first launch.
-- [ ] Report cleanup failures in the sidebar storage notice without preventing startup.
+- [x] Cache: remove files not referenced by any loaded bookmark's `preview_hash`, plus stale temp files.
+- [x] Media: remove files in `media/` not referenced by any loaded bookmark only if modification time is older than 7 days.
+- [x] Record `last_cache_cleanup` and `last_media_cleanup` in `state.json`.
+- [x] Generate and persist `device_id` on first launch.
+- [x] Report cleanup failures in the sidebar storage notice without preventing startup.
 
 ## 7. Changing the library folder
 
 Add a **Library** section in Settings showing the current path and a **Change folder…** button using `rfd`'s folder picker.
 
-- [ ] Reject the current folder or nested/overlapping folders.
-- [ ] If the target has no bookmark items, copy current `items/` and `media/` into it, update `settings.json`, and switch to the target; leave the old folder untouched.
-- [ ] If the target already contains a bkmrk library, show an in-app modal offering:
-  - [ ] **Open existing library** — switch without touching the current library.
-  - [ ] **Move current library here** — merge current items into the target without overwriting existing files, copy missing media, then switch.
-  - [ ] **Cancel**.
-- [ ] Update saved path only after success; report failures in Settings.
-- [ ] On switch, clear in-memory image/preview state, invalidate in-flight requests, validate active view/tag, and queue loading for the new library.
+- [x] Reject the current folder or nested/overlapping folders.
+- [x] If the target has no bookmark items, copy current `items/` and `media/` into it, update `settings.json`, and switch to the target; leave the old folder untouched.
+- [x] If the target already contains a bkmrk library, show an in-app modal offering:
+  - [x] **Open existing library** — switch without touching the current library.
+  - [x] **Move current library here** — merge current items into the target without overwriting existing files, copy missing media, then switch.
+  - [x] **Cancel**.
+- [x] Update saved path only after success; report failures in Settings.
+- [x] On switch, clear in-memory image/preview state, invalidate in-flight requests, validate active view/tag, and queue loading for the new library.
 
 ## 8. App/UI updates
 
-- [ ] Change all `u64` bookmark IDs in `Message` variants, sets, maps, edit state, hover state, and pending-delete state to `Uuid`.
-- [ ] Replace whole-library `persist()` calls with per-bookmark saves/deletes.
-- [ ] Move settings persistence to the config directory and persist `library_path` there.
-- [ ] Update starter-removal messaging: sample media is removed later by cleanup, not immediately.
-- [ ] Ensure **Open** resolves local images through the current library root.
-- [ ] Update `README.md` for the new directory layout, cache behavior, folder switching, conflict merging, cleanup cadence, and single-instance considerations.
+- [x] Change all `u64` bookmark IDs in `Message` variants, sets, maps, edit state, hover state, and pending-delete state to `Uuid`.
+- [x] Replace whole-library `persist()` calls with per-bookmark saves/deletes.
+- [x] Move settings persistence to the config directory and persist `library_path` there.
+- [x] Update starter-removal messaging: sample media is removed later by cleanup, not immediately.
+- [x] Ensure **Open** resolves local images through the current library root.
+- [x] Update `README.md` for the new directory layout, cache behavior, folder switching, conflict merging, cleanup cadence, and single-instance considerations.
 
 ## 9. Tests and verification
 
-- [ ] Core tests for UUID serialization, `updated_at` bumps, relative media paths, newer-record merge, tag union/sorting, and timestamp tie-breaking.
-- [ ] Storage tests using temporary directories for:
-  - [ ] Per-item atomic save/delete.
-  - [ ] Malformed item isolation.
-  - [ ] Conflict parsing/merging including multiple conflict copies and missing canonical files.
-  - [ ] Seeding only on brand-new libraries.
-  - [ ] Content-hash media import and deduplication.
-  - [ ] Cleanup retaining referenced media and young orphaned files while deleting old orphans and unreferenced cache files.
-  - [ ] Folder copy/merge behavior and path rejection.
-- [ ] Update all existing tests and starter fixtures for UUIDs and `updated_at`.
-- [ ] Run `cargo fmt --all -- --check`.
-- [ ] Run `cargo test --workspace`.
-- [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] Run `cargo build`.
+- [x] Core tests for UUID serialization, `updated_at` bumps, relative media paths, newer-record merge, tag union/sorting, and timestamp tie-breaking.
+- [x] Storage tests using temporary directories for:
+  - [x] Per-item atomic save/delete.
+  - [x] Malformed item isolation.
+  - [x] Conflict parsing/merging including multiple conflict copies and missing canonical files.
+  - [x] Seeding only on brand-new libraries.
+  - [x] Content-hash media import and deduplication.
+  - [x] Cleanup retaining referenced media and young orphaned files while deleting old orphans and unreferenced cache files.
+  - [x] Folder copy/merge behavior and path rejection.
+- [x] Update all existing tests and starter fixtures for UUIDs and `updated_at`.
+- [x] Run `cargo fmt --all -- --check`.
+- [x] Run `cargo test --workspace`.
+- [x] Run `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] Run `cargo build`.
+
+## 10. Forward-compatible item schema
+
+- [ ] Add `schema_version` to every bookmark JSON; existing files without it default to version 1 and are saved with the current version.
+- [ ] Preserve unknown top-level JSON fields through load, save, edit, and conflict merge.
+- [ ] In conflict merges, keep the winning record's unknown fields and `schema_version`.
+- [ ] Treat items with a `schema_version` newer than supported as read-only: load and display them with a warning, but block edit, refresh, star, delete, and trash actions.
+- [ ] Add tests for unknown-field round-tripping, defaulting old files to version 1, conflict merges preserving unknown keys, and read-only behavior for newer versions.
+
+## 11. Trash and undo
+
+- [ ] Change deletion to move the item JSON unchanged into a synced `trash/` folder inside the library.
+- [ ] Add a Trash view with item count, restore, delete forever, and empty trash actions.
+- [ ] Show a brief Undo action after moving a bookmark to trash.
+- [ ] Exclude trashed items from feed, search, tags, and counts while retaining them for restore.
+- [ ] Keep media referenced by trashed items protected from cleanup; after permanent deletion, allow the existing 7-day media grace period to apply.
+- [ ] Handle sync conflicts in `trash/` without losing entries.
+- [ ] Update README for the `trash/` layout and recovery behavior.
+
+## 12. Automatic previews switch and manual refresh
+
+- [ ] Add an `auto_previews` setting, defaulting to `true` for existing installations.
+- [ ] Add a Settings switch that disables background metadata enrichment and remote thumbnail/image downloads.
+- [ ] When disabled, still show local images and already-cached previews; do not auto-fetch on add, startup, or source edit.
+- [ ] Add a **Refresh preview** button to the Edit bookmark modal. It should force metadata and preview-image refresh, clear failed/stale preview state, respect read-only items, and preserve custom title, tags, and favorite state.
+- [ ] Keep manual refresh available even when automatic previews are off.
+- [ ] Update loading/error messaging and README.
+
+## 13. Duplicate link warnings
+
+- [ ] Add core duplicate detection using the existing canonical URL normalization, including X/Twitter canonical status URLs.
+- [ ] In add/edit, warn when the canonical URL matches an existing bookmark, show the existing bookmark, and allow the user to confirm before saving.
+- [ ] Exclude the bookmark being edited from matching itself.
+- [ ] Apply the same canonical check during import and CLI.
+- [ ] For CLI, print the existing bookmark and exit without adding by default; provide an override flag for intentional duplicates.
+- [ ] Add tests for normalized, fragment, scheme-less, and X/Twitter duplicate matches.
+
+## 14. Virtualized feed and lazy images
+
+- [ ] Keep all bookmark metadata in memory for search, sort, and sidebar counts.
+- [ ] Virtualize the fixed-height two-column feed so only visible rows plus a small overscan margin are built.
+- [ ] Preserve row positions and scrolling behavior when cards enter/leave the viewport.
+- [ ] Load and decode remote preview images only for visible or near-visible cards; keep placeholders for pending items.
+- [ ] Ensure card interactions, hover state, pending delete, and selection state remain correct with recycled/offscreen widgets.
+- [ ] Add row-window calculation tests and a large-library stress/performance check with several thousand synthetic items.
+
+## 15. `bkmrk add <url>` CLI
+
+- [ ] Dispatch CLI arguments in `src/main.rs` while keeping no-argument launch as the GUI.
+- [ ] Add `bkmrk add <url>` as a headless command that:
+  - resolves the configured library path the same way as the app,
+  - validates, classifies, and canonicalizes the URL,
+  - detects duplicates,
+  - writes the item JSON using the storage layer and current schema version,
+  - prints the resulting bookmark ID/title and returns meaningful exit codes.
+- [ ] Do not fetch previews during CLI add; leave the item for the GUI to enrich on next launch if automatic previews are enabled.
+- [ ] Add CLI integration tests using isolated config/data directories.
+- [ ] Document CLI usage in README and help output.
+
+## 16. Browser bookmarks HTML import and export
+
+- [ ] Add Netscape bookmarks HTML parsing and serialization.
+- [ ] Add Import/Export controls in Settings with file pickers.
+- [ ] Import recursively walks nested bookmark folders and maps folder names to tags, respecting normalization and the 8-tag limit.
+- [ ] Import validates and classifies URLs, preserves titles, skips invalid/unsupported entries, reports duplicates/skips, and shows a summary.
+- [ ] Export all bookmark URLs and titles as Netscape bookmarks HTML using `TAGS` and favorite metadata attributes where supported.
+- [ ] Report local-only image bookmarks that cannot be represented as browser URLs rather than silently dropping them.
+- [ ] Add tests for nested folders, HTML escaping, malformed input, tag limits, duplicate handling, and round-trip export/import.
+- [ ] Document the supported browser HTML subset and limitations.
+
+## 17. Verification and documentation
+
+- [ ] Update README for schema versioning, read-only newer items, trash location, automatic preview setting, refresh preview, duplicate warnings, virtualization, CLI, and import/export.
+- [ ] Run `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build`.
+- [ ] Leave all changes uncommitted.

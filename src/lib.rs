@@ -19,7 +19,7 @@ use iced::advanced::{Layout, Shell, layout, mouse, overlay, renderer};
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::image::Handle;
-use iced::widget::text::LineHeight;
+use iced::widget::text::{Ellipsis, LineHeight, Wrapping};
 use iced::widget::tooltip::Position as TooltipPosition;
 use iced::widget::{
     Id, button, checkbox, column, container, image, mouse_area, opaque, operation, row, scrollable,
@@ -30,6 +30,7 @@ use iced::{
     Subscription, Task, Theme, Vector, Widget, time, window,
 };
 use iced_fonts::{LUCIDE_FONT_BYTES, lucide};
+use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind, PreviewData};
 use crate::core::query::{self, Sort, View, tag_counts};
@@ -37,6 +38,8 @@ use crate::core::store::Library;
 use crate::storage::Settings;
 
 const CARD_HEIGHT: f32 = 396.0;
+const IMAGE_PREVIEW_HEIGHT: f32 = 170.0;
+const VIDEO_PREVIEW_HEIGHT: f32 = 152.0;
 const URL_INPUT_ID: &str = "bkmrk-url-input";
 const SEARCH_INPUT_ID: &str = "bkmrk-search-input";
 const CONTROL_HEIGHT: f32 = 44.0;
@@ -86,6 +89,13 @@ enum ImageSlot {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LibrarySwitchAction {
+    OpenExisting,
+    MoveToEmpty,
+    MergeHere,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     UrlChanged(String),
@@ -98,27 +108,32 @@ enum Message {
     SubmitUrl,
     ClearSearch,
     OpenAddModal,
-    OpenEditModal(u64),
+    OpenEditModal(Uuid),
     CloseAddModal,
     ToggleAddFavorite(bool),
     PickImageFile,
     ImageFilePicked(Option<PathBuf>),
+    PickLibraryFolder,
+    LibraryFolderPicked(Option<PathBuf>),
+    OpenExistingLibrary,
+    MoveLibraryHere,
+    CancelLibrarySwitch,
     SelectView(View),
     CycleSort,
-    ToggleFavorite(u64),
-    Delete(u64),
-    Open(u64),
-    CardHovered(u64),
-    CardUnhovered(u64),
+    ToggleFavorite(Uuid),
+    Delete(Uuid),
+    Open(Uuid),
+    CardHovered(Uuid),
+    CardUnhovered(Uuid),
     PreviewFetched {
-        id: u64,
+        id: Uuid,
         version: u64,
         result: Result<PreviewData, String>,
     },
     ImageLoaded {
-        id: u64,
+        id: Uuid,
         version: u64,
-        result: Result<loader::LoadedImage, String>,
+        result: Result<loader::LoadedBookmarkImage, String>,
     },
     FocusSearch,
     Dismiss,
@@ -143,19 +158,19 @@ struct App {
     tags_input: String,
     add_favorite: bool,
     modal_image: Option<PathBuf>,
-    editing: Option<u64>,
+    editing: Option<Uuid>,
     show_add_modal: bool,
     add_error: Option<String>,
     storage_note: Option<String>,
-    images: HashMap<u64, ImageSlot>,
-    enriching: HashSet<u64>,
-    preview_failed: HashSet<u64>,
+    images: HashMap<Uuid, ImageSlot>,
+    enriching: HashSet<Uuid>,
+    preview_failed: HashSet<Uuid>,
     request_seq: u64,
-    image_versions: HashMap<u64, u64>,
-    preview_versions: HashMap<u64, u64>,
+    image_versions: HashMap<Uuid, u64>,
+    preview_versions: HashMap<Uuid, u64>,
     spinner_phase: usize,
-    hovered_card: Option<u64>,
-    pending_delete: Option<u64>,
+    hovered_card: Option<Uuid>,
+    pending_delete: Option<Uuid>,
     themes: Vec<Theme>,
     theme_index: usize,
     theme: Theme,
@@ -164,23 +179,34 @@ struct App {
     show_settings: bool,
     sidebar_collapsed: bool,
     settings_notice: Option<String>,
+    settings_error: Option<String>,
+    library_switch: Option<PathBuf>,
 }
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        let paths = storage::paths();
-        let (library, mut storage_note) = storage::load_or_seed(&paths);
+        let mut paths = storage::default_paths();
+        let mut startup_notes = Vec::new();
         let settings = match storage::load_settings(&paths) {
             Ok(settings) => settings,
             Err(error) => {
-                let note = format!("Couldn't read saved settings ({error}); using defaults.");
-                storage_note = Some(match storage_note {
-                    Some(existing) => format!("{existing} {note}"),
-                    None => note,
-                });
+                startup_notes.push(format!(
+                    "Couldn't read saved settings ({error}); using defaults."
+                ));
                 Settings::default()
             }
         };
+        if let Some(library_path) = &settings.library_path {
+            paths = paths.with_library(library_path.clone());
+        }
+        let (library, load_note) = storage::load_or_seed(&paths);
+        if let Some(note) = load_note {
+            startup_notes.push(note);
+        }
+        if let Some(note) = storage::run_startup_cleanup(&paths, &library) {
+            startup_notes.push(note);
+        }
+        let storage_note = (!startup_notes.is_empty()).then(|| startup_notes.join(" "));
         let themes = theme::catalog();
         let theme_index = themes
             .iter()
@@ -223,31 +249,13 @@ impl App {
             show_settings: false,
             sidebar_collapsed,
             settings_notice: None,
+            settings_error: None,
+            library_switch: None,
         };
 
         let mut start_tasks: Vec<Task<Message>> =
             vec![font::load(LUCIDE_FONT_BYTES).map(Message::FontLoaded)];
-        let ids: Vec<u64> = app
-            .library
-            .bookmarks
-            .iter()
-            .map(|bookmark| bookmark.id)
-            .collect();
-        for id in ids {
-            let Some(bookmark) = app.library.find(id) else {
-                continue;
-            };
-            let has_image = bookmark.kind == Kind::Image
-                || bookmark.image_url.is_some()
-                || bookmark.local_image.is_some();
-            let needs_preview = !bookmark.enriched && bookmark.kind != Kind::Image;
-            if has_image {
-                start_tasks.push(app.queue_image_load(id));
-            }
-            if needs_preview {
-                start_tasks.push(app.queue_preview(id));
-            }
-        }
+        start_tasks.extend(app.queue_library_loads());
 
         (app, Task::batch(start_tasks))
     }
@@ -318,6 +326,8 @@ impl App {
                 self.show_settings = !self.show_settings;
                 self.search_open = false;
                 self.settings_notice = None;
+                self.settings_error = None;
+                self.library_switch = None;
                 self.pending_delete = None;
                 Task::none()
             }
@@ -351,6 +361,7 @@ impl App {
                 if removed.is_empty() {
                     self.settings_notice = Some(String::from("No sample bookmarks left."));
                 } else {
+                    let mut delete_error = None;
                     for bookmark in &removed {
                         self.images.remove(&bookmark.id);
                         self.enriching.remove(&bookmark.id);
@@ -363,10 +374,19 @@ impl App {
                         if self.hovered_card == Some(bookmark.id) {
                             self.hovered_card = None;
                         }
+                        if let Err(error) =
+                            storage::delete_bookmark(&self.paths.library, bookmark.id)
+                        {
+                            delete_error = Some(error);
+                        }
                     }
                     self.pending_delete = None;
-                    self.persist();
-                    storage::cleanup_seed_art(&self.paths, &self.library);
+                    if let Some(error) = delete_error {
+                        self.storage_note =
+                            Some(format!("Couldn't remove a sample bookmark: {error}"));
+                    } else {
+                        self.storage_note = None;
+                    }
                     let stale_tag =
                         match &self.view {
                             View::Tag(tag) => !self.library.bookmarks.iter().any(|bookmark| {
@@ -383,7 +403,7 @@ impl App {
                         "bookmarks"
                     };
                     self.settings_notice = Some(format!(
-                        "Removed {} sample {noun}. The shelf is yours.",
+                        "Removed {} sample {noun}. Unused sample artwork is removed by a later cleanup, and the shelf is yours.",
                         removed.len()
                     ));
                 }
@@ -409,7 +429,9 @@ impl App {
                 } else if let Some(bookmark) = self.library.find(id).cloned() {
                     self.reset_add_form();
                     self.editing = Some(id);
-                    self.modal_image = bookmark.local_image.as_ref().map(PathBuf::from);
+                    self.modal_image = bookmark.local_image.as_deref().and_then(|relative| {
+                        storage::resolve_local_media(&self.paths.library, relative)
+                    });
                     self.url_input = if bookmark.local_image.is_some() {
                         String::new()
                     } else {
@@ -446,9 +468,50 @@ impl App {
                 Task::none()
             }
             Message::ImageFilePicked(None) => Task::none(),
+            Message::PickLibraryFolder => {
+                Task::perform(loader::pick_library_folder(), Message::LibraryFolderPicked)
+            }
+            Message::LibraryFolderPicked(Some(target)) => {
+                self.settings_notice = None;
+                self.settings_error = None;
+                if let Err(error) = storage::validate_library_target(&self.paths.library, &target) {
+                    self.settings_error = Some(error);
+                    return Task::none();
+                }
+                match storage::target_has_library(&target) {
+                    Ok(true) => self.library_switch = Some(target),
+                    Ok(false) => {
+                        return self.switch_library(target, LibrarySwitchAction::MoveToEmpty);
+                    }
+                    Err(error) => {
+                        self.settings_error =
+                            Some(format!("Couldn't inspect that folder: {error}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::LibraryFolderPicked(None) => Task::none(),
+            Message::OpenExistingLibrary => {
+                if let Some(target) = self.library_switch.take() {
+                    self.switch_library(target, LibrarySwitchAction::OpenExisting)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::MoveLibraryHere => {
+                if let Some(target) = self.library_switch.take() {
+                    self.switch_library(target, LibrarySwitchAction::MergeHere)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CancelLibrarySwitch => {
+                self.library_switch = None;
+                Task::none()
+            }
             Message::ToggleFavorite(id) => {
                 if self.library.toggle_favorite(id).is_some() {
-                    self.persist();
+                    self.persist_bookmark(id);
                 }
                 Task::none()
             }
@@ -477,18 +540,32 @@ impl App {
                     if self.hovered_card == Some(id) {
                         self.hovered_card = None;
                     }
-                    self.persist();
+                    if let Err(error) = storage::delete_bookmark(&self.paths.library, id) {
+                        self.storage_note = Some(format!("Couldn't delete that bookmark: {error}"));
+                    } else {
+                        self.storage_note = None;
+                    }
                 } else {
                     self.pending_delete = Some(id);
                 }
                 Task::none()
             }
             Message::Open(id) => {
-                if let Some(bookmark) = self.library.find(id) {
-                    let target = bookmark
-                        .local_image
-                        .clone()
-                        .unwrap_or_else(|| bookmark.url.clone());
+                if let Some(bookmark) = self.library.find(id).cloned() {
+                    let target = match &bookmark.local_image {
+                        Some(relative) => {
+                            match storage::resolve_local_media(&self.paths.library, relative) {
+                                Some(path) => path,
+                                None => {
+                                    self.add_error = Some(String::from(
+                                        "That local image path isn't inside the library media folder.",
+                                    ));
+                                    return Task::none();
+                                }
+                            }
+                        }
+                        None => PathBuf::from(bookmark.url),
+                    };
                     if let Err(error) = open::that(&target) {
                         self.add_error = Some(format!("Couldn't open that bookmark: {error}"));
                     }
@@ -509,13 +586,13 @@ impl App {
                     Ok(preview) => {
                         self.library.apply_preview(id, preview);
                         self.preview_failed.remove(&id);
-                        self.persist();
+                        self.persist_bookmark(id);
                         self.queue_image_load(id)
                     }
                     Err(_) => {
                         self.library.mark_previewed(id);
                         self.preview_failed.insert(id);
-                        self.persist();
+                        self.persist_bookmark(id);
                         self.queue_image_load(id)
                     }
                 }
@@ -529,7 +606,8 @@ impl App {
                     return Task::none();
                 }
                 match result {
-                    Ok(image) => {
+                    Ok(outcome) => {
+                        let image = outcome.image;
                         let dimensions = format!("{} × {}", image.width, image.height);
                         self.images.insert(
                             id,
@@ -540,13 +618,22 @@ impl App {
                                 height: image.height,
                             },
                         );
+                        let mut changed = false;
                         if self
                             .library
                             .find(id)
                             .is_some_and(|bookmark| bookmark.kind == Kind::Image)
                             && self.library.set_meta_if_missing(id, &dimensions)
                         {
-                            self.persist();
+                            changed = true;
+                        }
+                        if let Some(hash_name) = outcome.preview_hash.as_deref()
+                            && self.library.set_preview_hash(id, hash_name)
+                        {
+                            changed = true;
+                        }
+                        if changed {
+                            self.persist_bookmark(id);
                         }
                     }
                     Err(_) => {
@@ -564,7 +651,9 @@ impl App {
                 }
             }
             Message::Dismiss => {
-                if self.show_add_modal {
+                if self.library_switch.is_some() {
+                    self.library_switch = None;
+                } else if self.show_add_modal {
                     self.close_add_modal();
                 } else if self.search_open {
                     self.search_open = false;
@@ -661,7 +750,14 @@ impl App {
         }
 
         let bookmark = if let Some(path) = self.modal_image.clone() {
-            self.library.add_local_image(&path)
+            let Some(media_path) = self.import_modal_image(&path) else {
+                return Task::none();
+            };
+            let source_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("image");
+            self.library.add_local_image(&media_path, source_name)
         } else {
             match self.library.add_url(self.url_input.trim()) {
                 Ok(bookmark) => bookmark,
@@ -688,7 +784,7 @@ impl App {
         }
         self.search.clear();
         self.search_open = false;
-        self.persist();
+        self.persist_bookmark(id);
 
         let has_image = self
             .library
@@ -706,7 +802,7 @@ impl App {
 
     fn submit_edit(
         &mut self,
-        id: u64,
+        id: Uuid,
         title: String,
         tags: Vec<String>,
         favorite: bool,
@@ -718,22 +814,41 @@ impl App {
 
         let mut source_changed = false;
         let mut kind = original.kind;
+        let existing_media = original
+            .local_image
+            .as_deref()
+            .and_then(|relative| storage::resolve_local_media(&self.paths.library, relative));
+        let replacing_image = self
+            .modal_image
+            .as_ref()
+            .is_some_and(|path| existing_media.as_deref() != Some(path.as_path()));
 
-        if let Some(path) = self.modal_image.clone() {
-            let path_string = path.to_string_lossy();
-            if original.local_image.as_deref() != Some(path_string.as_ref()) {
-                match self.library.replace_local_image(id, &path) {
-                    Some(updated_kind) => {
-                        kind = updated_kind;
-                        source_changed = true;
-                    }
-                    None => {
-                        self.close_add_modal();
-                        return Task::none();
-                    }
+        if replacing_image {
+            let path = self
+                .modal_image
+                .clone()
+                .expect("replacing_image requires a picked path");
+            let Some(media_path) = self.import_modal_image(&path) else {
+                return Task::none();
+            };
+            let source_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("image");
+            match self
+                .library
+                .replace_local_image(id, &media_path, source_name)
+            {
+                Some(updated_kind) => {
+                    kind = updated_kind;
+                    source_changed = true;
+                }
+                None => {
+                    self.close_add_modal();
+                    return Task::none();
                 }
             }
-        } else {
+        } else if self.modal_image.is_none() {
             let input = self.url_input.trim();
             if original.local_image.is_some() || original.url != input {
                 match self.library.replace_url(id, input) {
@@ -775,7 +890,7 @@ impl App {
                 self.hovered_card = None;
             }
         }
-        self.persist();
+        self.persist_bookmark(id);
 
         if source_changed {
             let has_image = self.library.find(id).is_some_and(|bookmark| {
@@ -794,7 +909,101 @@ impl App {
         }
     }
 
-    fn queue_image_load(&mut self, id: u64) -> Task<Message> {
+    fn import_modal_image(&mut self, source: &std::path::Path) -> Option<String> {
+        match storage::import_media(&self.paths.library, source) {
+            Ok(relative) => Some(relative),
+            Err(error) => {
+                self.add_error = Some(format!("Couldn't add that image: {error}"));
+                None
+            }
+        }
+    }
+
+    fn queue_library_loads(&mut self) -> Vec<Task<Message>> {
+        let ids: Vec<Uuid> = self
+            .library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let mut tasks = Vec::new();
+        for id in ids {
+            let Some(bookmark) = self.library.find(id) else {
+                continue;
+            };
+            let has_image = bookmark.kind == Kind::Image
+                || bookmark.image_url.is_some()
+                || bookmark.local_image.is_some();
+            let needs_preview = !bookmark.enriched && bookmark.kind != Kind::Image;
+            if has_image {
+                tasks.push(self.queue_image_load(id));
+            }
+            if needs_preview {
+                tasks.push(self.queue_preview(id));
+            }
+        }
+        tasks
+    }
+
+    fn switch_library(&mut self, target: PathBuf, action: LibrarySwitchAction) -> Task<Message> {
+        let result = match action {
+            LibrarySwitchAction::OpenExisting => Ok(()),
+            LibrarySwitchAction::MoveToEmpty => {
+                storage::copy_library_into(&self.paths.library, &target)
+            }
+            LibrarySwitchAction::MergeHere => {
+                storage::merge_library_into(&self.paths.library, &target)
+            }
+        };
+        self.library_switch = None;
+        if let Err(error) = result {
+            self.settings_error = Some(format!("Couldn't switch libraries: {error}"));
+            return Task::none();
+        }
+
+        let new_paths = self.paths.with_library(target.clone());
+        let mut settings = self.settings.clone();
+        settings.library_path = Some(target);
+        if let Err(error) = storage::save_settings(&new_paths, &settings) {
+            self.settings_error = Some(format!("Couldn't save the new library location: {error}"));
+            return Task::none();
+        }
+
+        self.paths = new_paths;
+        self.settings = settings;
+        let (library, load_note) = storage::load_or_seed(&self.paths);
+        self.library = library;
+        self.storage_note = load_note;
+
+        self.images.clear();
+        self.enriching.clear();
+        self.preview_failed.clear();
+        self.image_versions.clear();
+        self.preview_versions.clear();
+        self.hovered_card = None;
+        self.pending_delete = None;
+        self.search.clear();
+        self.search_open = false;
+        self.add_error = None;
+        self.show_add_modal = false;
+        self.reset_add_form();
+
+        if let View::Tag(tag) = &self.view
+            && !self
+                .library
+                .bookmarks
+                .iter()
+                .any(|bookmark| bookmark.tags.iter().any(|candidate| candidate == tag))
+        {
+            self.view = View::All;
+        }
+
+        self.settings_notice = Some(format!("Library is now {}.", self.paths.library.display()));
+        self.settings_error = None;
+        Task::batch(self.queue_library_loads())
+    }
+
+    fn queue_image_load(&mut self, id: Uuid) -> Task<Message> {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
@@ -812,8 +1021,10 @@ impl App {
         let version = self.request_seq;
         self.image_versions.insert(id, version);
         self.images.insert(id, ImageSlot::Loading);
+        let library_root = self.paths.library.clone();
+        let cache_dir = self.paths.cache_dir.clone();
         Task::perform(
-            async move { loader::load_image(&bookmark).await },
+            async move { loader::load_image(&bookmark, &library_root, &cache_dir).await },
             move |result| Message::ImageLoaded {
                 id,
                 version,
@@ -822,7 +1033,7 @@ impl App {
         )
     }
 
-    fn queue_preview(&mut self, id: u64) -> Task<Message> {
+    fn queue_preview(&mut self, id: Uuid) -> Task<Message> {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
@@ -844,8 +1055,11 @@ impl App {
         )
     }
 
-    fn persist(&mut self) {
-        match self.library.save_to(&self.paths.library) {
+    fn persist_bookmark(&mut self, id: Uuid) {
+        let Some(bookmark) = self.library.find(id).cloned() else {
+            return;
+        };
+        match storage::save_bookmark(&self.paths.library, &bookmark) {
             Ok(()) => self.storage_note = None,
             Err(error) => {
                 self.storage_note = Some(format!("Autosave failed: {error}"));
@@ -876,6 +1090,11 @@ impl App {
 
         if self.show_add_modal {
             stack![base, self.add_modal()]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .boxed()
+        } else if self.library_switch.is_some() {
+            stack![base, self.library_switch_modal()]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .boxed()
@@ -1305,9 +1524,107 @@ impl App {
         .width(Length::Fill)
         .style(style::panel);
 
+        let mut folder_body = column![
+            text(
+                "Your bookmark records and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
+            )
+            .size(12)
+            .line_height(1.4)
+            .color(t.text_muted),
+            row![
+                icon(Icon::HardDrive, 14.0, t.text_soft),
+                text(self.paths.library.display().to_string())
+                    .size(12)
+                    .color(t.text_soft)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .width(Length::Fill),
+            row![
+                button(
+                    row![
+                        icon(Icon::HardDrive, 14.0, t.accent),
+                        text("Change folder…").size(13).font(bold()).color(t.accent),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .on_press(Message::PickLibraryFolder)
+                .padding([9, 14])
+                .style(style::secondary_button),
+                text("Opening or moving into an existing library asks first.")
+                    .size(11)
+                    .color(t.text_faint),
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .boxed(),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+
+        if let Some(error) = &self.settings_error {
+            folder_body = folder_body.push(
+                container(
+                    row![
+                        icon(Icon::CircleAlert, 14.0, t.danger),
+                        text(error.clone()).size(12).font(bold()).color(t.danger),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(style::notice(t.danger.scale_alpha(0.12)))
+                .boxed(),
+            );
+        }
+
+        if let Some(notice) = &self.settings_notice {
+            folder_body = folder_body.push(
+                container(
+                    row![
+                        icon(Icon::CircleCheck, 14.0, t.success),
+                        text(notice.clone()).size(12).font(bold()).color(t.success),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(style::notice(t.success.scale_alpha(0.12)))
+                .boxed(),
+            );
+        }
+
+        let folder_section = container(
+            column![
+                row![
+                    icon(Icon::HardDrive, 18.0, t.accent),
+                    column![
+                        text("Library folder").size(18).font(bold()).color(t.text),
+                        text("Synced with Syncthing; caches and settings stay device-local.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                folder_body,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
         let mut library_body = column![
             text(
-                "bkmrk planted a starter shelf on first launch. Removing the samples also deletes their bundled artwork; bookmarks you added are never touched."
+                "bkmrk planted a starter shelf on first launch. Removing the samples deletes their bookmark records; unused sample artwork is removed by a later cleanup, and bookmarks you added are never touched."
             )
             .size(12)
             .line_height(1.4)
@@ -1363,23 +1680,6 @@ impl App {
             );
         }
 
-        if let Some(notice) = &self.settings_notice {
-            library_body = library_body.push(
-                container(
-                    row![
-                        icon(Icon::CircleCheck, 14.0, t.success),
-                        text(notice.clone()).size(12).font(bold()).color(t.success),
-                    ]
-                    .spacing(7)
-                    .align_y(Center),
-                )
-                .padding([8, 10])
-                .width(Length::Fill)
-                .style(style::notice(t.success.scale_alpha(0.12)))
-                .boxed(),
-            );
-        }
-
         library_body = library_body.push(
             row![
                 icon(Icon::HardDrive, 12.0, t.text_faint),
@@ -1396,7 +1696,7 @@ impl App {
             .boxed(),
         );
 
-        let library_section = container(
+        let starter_section = container(
             column![
                 row![
                     icon(Icon::Sparkles, 18.0, t.accent),
@@ -1437,7 +1737,7 @@ impl App {
         .style(style::panel);
 
         let body = scrollable(
-            column![theme_section, library_section]
+            column![theme_section, folder_section, starter_section]
                 .spacing(16)
                 .padding(pad(0.0, 4.0, 24.0, 2.0))
                 .width(Length::Fill),
@@ -1662,6 +1962,95 @@ impl App {
                     .style(style::modal_backdrop),
             )
             .on_press(Message::CloseAddModal),
+        )
+        .capture_scroll(true)
+        .boxed()
+    }
+
+    fn library_switch_modal(&self) -> Element<'_, Message> {
+        let t = self.tones;
+        let Some(target) = &self.library_switch else {
+            return space().boxed();
+        };
+        let body = column![
+            row![
+                text("Library folder already in use")
+                    .size(20)
+                    .font(bold())
+                    .color(t.text),
+                space::horizontal(),
+                button(button_content(
+                    icon(Icon::X, 16.0, t.text_soft),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(Message::CancelLibrarySwitch)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+            ]
+            .align_y(Center)
+            .width(Length::Fill),
+            text(format!(
+                "{} already contains a bkmrk library.",
+                target.display()
+            ))
+            .size(13)
+            .line_height(1.35)
+            .color(t.text_soft)
+            .width(Length::Fill),
+            text("Open existing switches to that library and leaves your current folder untouched. Move current library here merges your bookmarks into the target without replacing its items, then switches. Both folders stay on disk.")
+                .size(12)
+                .line_height(1.45)
+                .color(t.text_muted)
+                .width(Length::Fill),
+            row![
+                space::horizontal(),
+                button(button_content(
+                    text("Cancel").size(14).color(t.text),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(Message::CancelLibrarySwitch)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+                button(button_content(
+                    text("Open existing").size(14).color(t.text),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(Message::OpenExistingLibrary)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+                button(button_content(
+                    text("Move current library here").size(14).font(bold()).color(t.on_accent),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(Message::MoveLibraryHere)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::primary_button),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .width(Length::Fill),
+        ]
+        .spacing(16)
+        .width(Length::Fill);
+
+        opaque(
+            mouse_area(
+                container(opaque(
+                    container(body)
+                        .width(MODAL_WIDTH)
+                        .padding(24)
+                        .style(style::modal_dialog),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(Length::Fill)
+                .style(style::modal_backdrop),
+            )
+            .on_press(Message::CancelLibrarySwitch),
         )
         .capture_scroll(true)
         .boxed()
@@ -1979,9 +2368,13 @@ impl App {
 
             let body = column![
                 self.meta_row(bookmark),
-                main,
-                space::vertical(),
-                self.tags_row(bookmark),
+                container(main)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true),
+                container(self.tags_row(bookmark))
+                    .width(Length::Fill)
+                    .clip(true),
                 divider(kind),
                 self.footer(bookmark),
             ]
@@ -2093,9 +2486,15 @@ impl App {
         let kind = bookmark.kind;
         let mut meta = row![
             kind_badge(t, kind),
-            text(shorten(&bookmark.site, 24))
-                .size(12)
-                .color(t.text_muted),
+            bounded_text(
+                shorten(&bookmark.site, 24),
+                12.0,
+                1.2,
+                1,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
         ]
         .spacing(8)
         .align_y(Center)
@@ -2103,7 +2502,6 @@ impl App {
 
         let show_preview_status = !matches!(kind, Kind::Image | Kind::Video);
         if show_preview_status && self.enriching.contains(&bookmark.id) {
-            meta = meta.push(space::horizontal().boxed());
             meta = meta.push(
                 text("Updating preview…")
                     .size(11)
@@ -2111,7 +2509,6 @@ impl App {
                     .boxed(),
             );
         } else if show_preview_status && self.preview_failed.contains(&bookmark.id) {
-            meta = meta.push(space::horizontal().boxed());
             meta = meta.push(
                 text("Preview unavailable")
                     .size(11)
@@ -2121,7 +2518,6 @@ impl App {
         } else if kind == Kind::Image
             && let Some(ImageSlot::Ready { width, height, .. }) = self.images.get(&bookmark.id)
         {
-            meta = meta.push(space::horizontal().boxed());
             meta = meta.push(
                 text(format!("{width} × {height}"))
                     .size(11)
@@ -2156,26 +2552,28 @@ impl App {
                 .center(38)
                 .style(style::round(t.kind_accent(Kind::Tweet))),
             column![
-                text(shorten(&name, 30)).size(14).font(bold()).color(t.text),
-                text(handle_line).size(12).color(t.text_muted),
+                bounded_text(shorten(&name, 30), 14.0, 1.2, 1, t.text, Length::Fill, true),
+                bounded_text(handle_line, 12.0, 1.2, 1, t.text_muted, Length::Fill, false,),
             ]
-            .spacing(1),
-            space::horizontal(),
+            .spacing(1)
+            .width(Length::Fill),
         ]
         .spacing(10)
         .align_y(Center)
         .width(Length::Fill);
 
         let mut main = column![header].spacing(8).width(Length::Fill);
+        let description_lines = if bookmark.image_url.is_some() { 2 } else { 4 };
 
-        main = main.push(
-            text(shorten(&bookmark.description, 200))
-                .size(13)
-                .line_height(1.4)
-                .color(t.text_soft)
-                .width(Length::Fill)
-                .boxed(),
-        );
+        main = main.push(bounded_text(
+            shorten(&bookmark.description, 200),
+            13.0,
+            1.4,
+            description_lines,
+            t.text_soft,
+            Length::Fill,
+            false,
+        ));
 
         if bookmark.image_url.is_some() {
             match self.images.get(&bookmark.id) {
@@ -2183,7 +2581,7 @@ impl App {
                     main = main.push(
                         image(handle.clone())
                             .width(Length::Fill)
-                            .height(112)
+                            .height(104)
                             .content_fit(ContentFit::Cover)
                             .border_radius(10)
                             .boxed(),
@@ -2227,7 +2625,7 @@ impl App {
                             .size(11)
                             .font(bold())
                             .color(t.text_soft),
-                        text(embed_line).size(11).color(t.text_faint),
+                        bounded_text(embed_line, 11.0, 1.2, 1, t.text_faint, Length::Fill, false,),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -2247,16 +2645,24 @@ impl App {
     fn image_main<'a>(&'a self, bookmark: &'a Bookmark) -> Element<'a, Message> {
         let t = self.tones;
         column![
-            text(shorten(&bookmark.title, 64))
-                .size(17)
-                .font(bold())
-                .color(t.text)
-                .width(Length::Fill),
-            text(shorten(&bookmark.description, 110))
-                .size(12)
-                .line_height(1.35)
-                .color(t.text_muted)
-                .width(Length::Fill),
+            bounded_text(
+                shorten(&bookmark.title, 64),
+                17.0,
+                1.2,
+                2,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 110),
+                12.0,
+                1.35,
+                2,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
         ]
         .spacing(5)
         .width(Length::Fill)
@@ -2266,27 +2672,38 @@ impl App {
     fn video_main<'a>(&'a self, bookmark: &'a Bookmark) -> Element<'a, Message> {
         let t = self.tones;
         let mut details = column![
-            text(shorten(&bookmark.title, 64))
-                .size(17)
-                .font(bold())
-                .color(t.text)
-                .width(Length::Fill),
-            text(shorten(&bookmark.description, 110))
-                .size(12)
-                .line_height(1.35)
-                .color(t.text_muted)
-                .width(Length::Fill),
+            bounded_text(
+                shorten(&bookmark.title, 64),
+                17.0,
+                1.2,
+                2,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 110),
+                12.0,
+                1.35,
+                2,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
         ]
         .spacing(5)
         .width(Length::Fill);
 
         if let Some(stats) = &bookmark.stats {
-            details = details.push(
-                text(shorten(stats, 36))
-                    .size(11)
-                    .color(t.text_faint)
-                    .boxed(),
-            );
+            details = details.push(bounded_text(
+                shorten(stats, 36),
+                11.0,
+                1.2,
+                1,
+                t.text_faint,
+                Length::Fill,
+                false,
+            ));
         }
 
         details.boxed()
@@ -2313,41 +2730,57 @@ impl App {
             .unwrap_or_else(|| shorten(&bookmark.site, 34));
 
         let mut details = column![
-            text(shorten(&bookmark.title, 56))
-                .size(17)
-                .font(bold())
-                .color(t.text)
-                .width(Length::Fill),
-            text(author_line).size(12).color(t.text_muted),
+            bounded_text(
+                shorten(&bookmark.title, 56),
+                17.0,
+                1.2,
+                3,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(author_line, 12.0, 1.2, 1, t.text_muted, Length::Fill, false,),
         ]
         .spacing(5)
         .width(Length::Fill);
 
         if let Some(meta) = &bookmark.meta {
             details = details.push(
-                container(text(shorten(meta, 30)).size(10).font(bold()).color(accent))
-                    .padding([4, 8])
-                    .style(style::pill(accent.scale_alpha(0.14)))
-                    .boxed(),
+                container(bounded_text(
+                    shorten(meta, 30),
+                    10.0,
+                    1.2,
+                    1,
+                    accent,
+                    Length::Fit.max(180.0),
+                    true,
+                ))
+                .padding([4, 8])
+                .style(style::pill(accent.scale_alpha(0.14)))
+                .boxed(),
             );
         }
 
-        details = details.push(
-            text(shorten(&bookmark.description, 142))
-                .size(12)
-                .line_height(1.35)
-                .color(t.text_soft)
-                .width(Length::Fill)
-                .boxed(),
-        );
+        details = details.push(bounded_text(
+            shorten(&bookmark.description, 142),
+            12.0,
+            1.35,
+            4,
+            t.text_soft,
+            Length::Fill,
+            false,
+        ));
 
         if let Some(stats) = &bookmark.stats {
-            details = details.push(
-                text(shorten(stats, 34))
-                    .size(11)
-                    .color(t.text_faint)
-                    .boxed(),
-            );
+            details = details.push(bounded_text(
+                shorten(stats, 34),
+                11.0,
+                1.2,
+                1,
+                t.text_faint,
+                Length::Fill,
+                false,
+            ));
         }
 
         row![cover, details]
@@ -2369,11 +2802,16 @@ impl App {
                     .center(30)
                     .style(style::round(accent.scale_alpha(0.16))),
                 column![
-                    text(shorten(&bookmark.site, 30))
-                        .size(12)
-                        .font(bold())
-                        .color(t.text_soft),
-                    text(host).size(11).color(t.text_faint),
+                    bounded_text(
+                        shorten(&bookmark.site, 30),
+                        12.0,
+                        1.2,
+                        1,
+                        t.text_soft,
+                        Length::Fill,
+                        true,
+                    ),
+                    bounded_text(host, 11.0, 1.2, 1, t.text_faint, Length::Fill, false,),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
@@ -2386,16 +2824,24 @@ impl App {
         .style(style::media(accent.scale_alpha(0.07)));
 
         column![
-            text(shorten(&bookmark.title, 76))
-                .size(17)
-                .font(bold())
-                .color(t.text)
-                .width(Length::Fill),
-            text(shorten(&bookmark.description, 190))
-                .size(12)
-                .line_height(1.4)
-                .color(t.text_muted)
-                .width(Length::Fill),
+            bounded_text(
+                shorten(&bookmark.title, 76),
+                17.0,
+                1.2,
+                3,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 190),
+                12.0,
+                1.4,
+                5,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
             space().height(2),
             source,
         ]
@@ -2409,7 +2855,7 @@ impl App {
         match self.images.get(&bookmark.id) {
             Some(ImageSlot::Ready { handle, .. }) => image(handle.clone())
                 .width(Length::Fill)
-                .height(170)
+                .height(IMAGE_PREVIEW_HEIGHT)
                 .content_fit(ContentFit::Cover)
                 .border_radius(12)
                 .boxed(),
@@ -2419,8 +2865,16 @@ impl App {
                 Icon::ImageOff,
                 false,
                 self.spinner_phase,
+                IMAGE_PREVIEW_HEIGHT,
             ),
-            _ => media_placeholder(t, "Loading image…", Icon::Loader, true, self.spinner_phase),
+            _ => media_placeholder(
+                t,
+                "Loading image…",
+                Icon::Loader,
+                true,
+                self.spinner_phase,
+                IMAGE_PREVIEW_HEIGHT,
+            ),
         }
     }
 
@@ -2431,7 +2885,7 @@ impl App {
                 iced::widget::stack![
                     image(handle.clone())
                         .width(Length::Fill)
-                        .height(152)
+                        .height(VIDEO_PREVIEW_HEIGHT)
                         .content_fit(ContentFit::Cover)
                         .border_radius(12),
                     container(
@@ -2442,7 +2896,7 @@ impl App {
                     .center(Length::Fill),
                 ]
                 .width(Length::Fill)
-                .height(152),
+                .height(VIDEO_PREVIEW_HEIGHT),
             )
             .boxed(),
             Some(ImageSlot::Failed) => media_placeholder(
@@ -2451,6 +2905,7 @@ impl App {
                 Icon::VideoOff,
                 false,
                 self.spinner_phase,
+                VIDEO_PREVIEW_HEIGHT,
             ),
             Some(ImageSlot::Loading) => media_placeholder(
                 t,
@@ -2458,6 +2913,7 @@ impl App {
                 Icon::Loader,
                 true,
                 self.spinner_phase,
+                VIDEO_PREVIEW_HEIGHT,
             ),
             None if bookmark.image_url.is_some() || self.enriching.contains(&bookmark.id) => {
                 media_placeholder(
@@ -2466,6 +2922,7 @@ impl App {
                     Icon::Loader,
                     true,
                     self.spinner_phase,
+                    VIDEO_PREVIEW_HEIGHT,
                 )
             }
             None => media_placeholder(
@@ -2474,6 +2931,7 @@ impl App {
                 Icon::VideoOff,
                 false,
                 self.spinner_phase,
+                VIDEO_PREVIEW_HEIGHT,
             ),
         }
     }
@@ -2486,7 +2944,15 @@ impl App {
                 button(
                     row![
                         icon(Icon::Hash, 10.0, t.text_soft),
-                        text(shorten(tag, 14)).size(11).color(t.text_soft),
+                        bounded_text(
+                            shorten(tag, 14),
+                            11.0,
+                            1.2,
+                            1,
+                            t.text_soft,
+                            Length::Fit.max(84.0),
+                            false,
+                        ),
                     ]
                     .spacing(3)
                     .align_y(Center),
@@ -2684,6 +3150,46 @@ where
     W: widget::Widget<Message, Theme, iced::Renderer>,
 {
     PressToOpen { content, message }
+}
+
+fn bounded_text(
+    content: String,
+    size: f32,
+    line_height: f32,
+    max_lines: usize,
+    color: Color,
+    width: Length,
+    is_bold: bool,
+) -> Element<'static, Message> {
+    let visible_height = size * line_height * max_lines as f32;
+    // iced passes the widget height straight to cosmic-text as its height
+    // limit, and cosmic-text's height check uses the font size rather than the
+    // configured line height when deciding where to ellipsize. Keep the text's
+    // own height within the current font-size line bucket for exactly
+    // `max_lines` lines, then reserve the full styled line height in the
+    // clipped container around it.
+    let ellipsis_height = (((max_lines + 1) as f32 * size) - 0.5)
+        .min(visible_height - 0.5)
+        .max(size);
+
+    let mut label = text(content)
+        .size(size)
+        .line_height(line_height)
+        .color(color)
+        .width(width)
+        .height(Length::Fixed(ellipsis_height))
+        .ellipsis(Ellipsis::End)
+        .wrapping(Wrapping::WordOrGlyph);
+
+    if is_bold {
+        label = label.font(bold());
+    }
+
+    container(label)
+        .width(width)
+        .height(Length::Fixed(visible_height))
+        .clip(true)
+        .boxed()
 }
 
 fn pad(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
@@ -2889,6 +3395,7 @@ fn media_placeholder(
     icon_kind: Icon,
     loading: bool,
     phase: usize,
+    height: f32,
 ) -> Element<'static, Message> {
     let glyph: Element<'static, Message> = if loading {
         spinner(phase, 24.0, t.text_faint)
@@ -2901,7 +3408,7 @@ fn media_placeholder(
             .align_x(Center),
     )
     .width(Length::Fill)
-    .height(if loading { 170 } else { 140 })
+    .height(height)
     .align_x(Center)
     .align_y(Center)
     .style(style::media(t.bg_field))

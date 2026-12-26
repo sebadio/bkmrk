@@ -13,4 +13,4 @@ pub mod store;
 pub use bookmark::{Bookmark, Kind, PreviewData};
 pub use classify::{AddError, ParsedLink, classify};
 pub use query::{Sort, View, select, tag_counts};
-pub use store::Library;
+pub use store::{Library, merge_conflict};

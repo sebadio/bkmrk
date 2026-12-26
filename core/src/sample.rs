@@ -1,20 +1,21 @@
 //! A small starter shelf so a first launch feels alive and shows every card.
 
-use std::path::Path;
-
 use chrono::{Duration, SecondsFormat, Utc};
 
 use crate::bookmark::{Bookmark, Kind};
 use crate::store::Library;
 
-/// Build the starter library, pointing local art at files in `asset_dir`.
-pub fn starter(asset_dir: &Path) -> Library {
+/// Build the starter library. `media_path` maps a bundled artwork filename to
+/// its library-relative path such as `media/<sha256>.png`.
+pub fn starter<F>(media_path: F) -> Library
+where
+    F: Fn(&str) -> String,
+{
     let mut library = Library::new();
     let now = Utc::now();
-    let artwork = |name: &str| asset_dir.join(name).to_string_lossy().into_owned();
 
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from("https://x.com/jack/status/20"),
         kind: Kind::Tweet,
         title: String::from("Post by jack"),
@@ -24,9 +25,11 @@ pub fn starter(asset_dir: &Path) -> Library {
         handle: Some(String::from("jack")),
         image_url: None,
         local_image: None,
+        preview_hash: None,
         tags: vec![String::from("internet"), String::from("history")],
         favorite: true,
         created_at: timestamp(now - Duration::hours(2)),
+        updated_at: timestamp(now - Duration::hours(2)),
         published_at: Some(String::from("2006-03-21T20:50:14Z")),
         meta: None,
         stats: Some(String::from(
@@ -37,9 +40,10 @@ pub fn starter(asset_dir: &Path) -> Library {
         starter: true,
     });
 
+    let kyoto = media_path("kyoto-dusk.png");
     library.push_ready(Bookmark {
-        id: 0,
-        url: artwork("kyoto-dusk.png"),
+        id: uuid::Uuid::nil(),
+        url: kyoto.clone(),
         kind: Kind::Image,
         title: String::from("Kyoto at dusk"),
         description: String::from("A quiet lantern-lit lane in the hills."),
@@ -47,7 +51,8 @@ pub fn starter(asset_dir: &Path) -> Library {
         author: None,
         handle: None,
         image_url: None,
-        local_image: Some(artwork("kyoto-dusk.png")),
+        local_image: Some(kyoto),
+        preview_hash: None,
         tags: vec![
             String::from("photo"),
             String::from("japan"),
@@ -55,6 +60,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         ],
         favorite: true,
         created_at: timestamp(now - Duration::hours(7)),
+        updated_at: timestamp(now - Duration::hours(7)),
         published_at: None,
         meta: None,
         stats: None,
@@ -63,9 +69,10 @@ pub fn starter(asset_dir: &Path) -> Library {
         starter: true,
     });
 
+    let tidal = media_path("tidal-garden.png");
     library.push_ready(Bookmark {
-        id: 0,
-        url: artwork("tidal-garden.png"),
+        id: uuid::Uuid::nil(),
+        url: tidal.clone(),
         kind: Kind::Image,
         title: String::from("Tidal garden"),
         description: String::from("A study in mint, deep sea, and slow curves."),
@@ -73,7 +80,8 @@ pub fn starter(asset_dir: &Path) -> Library {
         author: None,
         handle: None,
         image_url: None,
-        local_image: Some(artwork("tidal-garden.png")),
+        local_image: Some(tidal),
+        preview_hash: None,
         tags: vec![
             String::from("photo"),
             String::from("texture"),
@@ -81,6 +89,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         ],
         favorite: false,
         created_at: timestamp(now - Duration::days(1)),
+        updated_at: timestamp(now - Duration::days(1)),
         published_at: None,
         meta: None,
         stats: None,
@@ -89,8 +98,9 @@ pub fn starter(asset_dir: &Path) -> Library {
         starter: true,
     });
 
+    let tower = media_path("tower-of-god-cover.png");
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from("https://www.webtoons.com/en/fantasy/tower-of-god/list?title_no=95"),
         kind: Kind::Manga,
         title: String::from("Tower of God"),
@@ -101,7 +111,8 @@ pub fn starter(asset_dir: &Path) -> Library {
         author: Some(String::from("SIU")),
         handle: None,
         image_url: None,
-        local_image: Some(artwork("tower-of-god-cover.png")),
+        local_image: Some(tower),
+        preview_hash: None,
         tags: vec![
             String::from("webtoon"),
             String::from("fantasy"),
@@ -109,6 +120,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         ],
         favorite: false,
         created_at: timestamp(now - Duration::days(2)),
+        updated_at: timestamp(now - Duration::days(2)),
         published_at: None,
         meta: Some(String::from("Fantasy · Webtoon")),
         stats: Some(String::from("Weekly · Ongoing")),
@@ -117,8 +129,9 @@ pub fn starter(asset_dir: &Path) -> Library {
         starter: true,
     });
 
+    let one_piece = media_path("one-piece-cover.png");
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from(
             "https://mangadex.org/title/a1c7c817-4e59-43b7-9365-09675a149a6f/one-piece",
         ),
@@ -131,10 +144,12 @@ pub fn starter(asset_dir: &Path) -> Library {
         author: Some(String::from("Eiichiro Oda")),
         handle: None,
         image_url: None,
-        local_image: Some(artwork("one-piece-cover.png")),
+        local_image: Some(one_piece),
+        preview_hash: None,
         tags: vec![String::from("manga"), String::from("adventure")],
         favorite: false,
         created_at: timestamp(now - Duration::days(3)),
+        updated_at: timestamp(now - Duration::days(3)),
         published_at: None,
         meta: Some(String::from("Adventure · Ongoing")),
         stats: Some(String::from("1,147 chapters")),
@@ -144,7 +159,7 @@ pub fn starter(asset_dir: &Path) -> Library {
     });
 
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
         kind: Kind::Video,
         title: String::from("Never Gonna Give You Up"),
@@ -156,9 +171,11 @@ pub fn starter(asset_dir: &Path) -> Library {
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
         )),
         local_image: None,
+        preview_hash: None,
         tags: vec![String::from("music"), String::from("classic")],
         favorite: false,
         created_at: timestamp(now - Duration::days(2) - Duration::hours(4)),
+        updated_at: timestamp(now - Duration::days(2) - Duration::hours(4)),
         published_at: None,
         meta: None,
         stats: Some(String::from("3:33")),
@@ -168,7 +185,7 @@ pub fn starter(asset_dir: &Path) -> Library {
     });
 
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from("https://stephango.com/quality-software"),
         kind: Kind::Article,
         title: String::from("Quality software deserves your hard-earned cash"),
@@ -180,6 +197,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         handle: None,
         image_url: None,
         local_image: None,
+        preview_hash: None,
         tags: vec![
             String::from("design"),
             String::from("software"),
@@ -187,6 +205,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         ],
         favorite: true,
         created_at: timestamp(now - Duration::days(4)),
+        updated_at: timestamp(now - Duration::days(4)),
         published_at: None,
         meta: None,
         stats: Some(String::from("6 min read")),
@@ -196,7 +215,7 @@ pub fn starter(asset_dir: &Path) -> Library {
     });
 
     library.push_ready(Bookmark {
-        id: 0,
+        id: uuid::Uuid::nil(),
         url: String::from("https://github.com/iced-rs/iced"),
         kind: Kind::Link,
         title: String::from("iced — A cross-platform GUI library for Rust"),
@@ -206,6 +225,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         handle: None,
         image_url: None,
         local_image: None,
+        preview_hash: None,
         tags: vec![
             String::from("rust"),
             String::from("gui"),
@@ -213,6 +233,7 @@ pub fn starter(asset_dir: &Path) -> Library {
         ],
         favorite: false,
         created_at: timestamp(now - Duration::days(5)),
+        updated_at: timestamp(now - Duration::days(5)),
         published_at: None,
         meta: None,
         stats: None,
@@ -225,46 +246,5 @@ pub fn starter(asset_dir: &Path) -> Library {
 }
 
 fn timestamp(value: chrono::DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Secs, true)
-}
-
-const STARTER_URLS: [&str; 6] = [
-    "https://x.com/jack/status/20",
-    "https://www.webtoons.com/en/fantasy/tower-of-god/list?title_no=95",
-    "https://mangadex.org/title/a1c7c817-4e59-43b7-9365-09675a149a6f/one-piece",
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    "https://stephango.com/quality-software",
-    "https://github.com/iced-rs/iced",
-];
-
-const STARTER_ART: [&str; 4] = [
-    "kyoto-dusk.png",
-    "tidal-garden.png",
-    "one-piece-cover.png",
-    "tower-of-god-cover.png",
-];
-
-/// Whether a bookmark is one of the original starter entries.
-pub fn is_known_starter(bookmark: &Bookmark) -> bool {
-    if STARTER_URLS.contains(&bookmark.url.as_str()) {
-        return true;
-    }
-    bookmark
-        .local_image
-        .as_deref()
-        .and_then(|path| Path::new(path).file_name())
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| STARTER_ART.contains(&name))
-}
-
-/// Flag starter entries in libraries saved before the `starter` field existed.
-pub fn mark_legacy_starters(library: &mut Library) -> usize {
-    let mut marked = 0;
-    for bookmark in &mut library.bookmarks {
-        if !bookmark.starter && is_known_starter(bookmark) {
-            bookmark.starter = true;
-            marked += 1;
-        }
-    }
-    marked
+    value.to_rfc3339_opts(SecondsFormat::Millis, true)
 }

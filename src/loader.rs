@@ -95,10 +95,48 @@ async fn fetch_page_preview(bookmark: &Bookmark) -> Result<PreviewData, String> 
     }
 }
 
-/// Load a bookmark's local or remote image into an iced texture.
-pub async fn load_image(bookmark: &Bookmark) -> Result<LoadedImage, String> {
+/// A decoded bookmark image together with the cache filename that produced it.
+#[derive(Debug, Clone)]
+pub struct LoadedBookmarkImage {
+    /// Texture data ready for the card.
+    pub image: LoadedImage,
+    /// Content-addressed cache filename for remote previews.
+    pub preview_hash: Option<String>,
+}
+
+/// Load a bookmark's local or remote image into an iced texture, using the
+/// non-synced cache before going to the network.
+pub async fn load_image(
+    bookmark: &Bookmark,
+    library_root: &Path,
+    cache_dir: &Path,
+) -> Result<LoadedBookmarkImage, String> {
     if let Some(local) = &bookmark.local_image {
-        return load_local_image(Path::new(local));
+        let path = crate::storage::resolve_local_media(library_root, local).ok_or_else(|| {
+            String::from("That local image path isn't inside the library media folder.")
+        })?;
+        let image = load_local_image(&path)?;
+        return Ok(LoadedBookmarkImage {
+            image,
+            preview_hash: None,
+        });
+    }
+
+    if let Some(hash_name) = bookmark.preview_hash.as_deref()
+        && let Some(path) = crate::storage::resolve_cache_file(cache_dir, hash_name)
+        && path.exists()
+    {
+        match load_local_image(&path) {
+            Ok(image) => {
+                return Ok(LoadedBookmarkImage {
+                    image,
+                    preview_hash: Some(hash_name.to_string()),
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     let url = bookmark
@@ -133,7 +171,13 @@ pub async fn load_image(bookmark: &Bookmark) -> Result<LoadedImage, String> {
         return Err(String::from("That image is too large to preview."));
     }
 
-    decode_and_resize(&bytes)
+    let image = decode_and_resize(&bytes)?;
+    let preview_hash = crate::storage::store_cache_image(cache_dir, &bytes)
+        .map_err(|error| format!("Couldn't cache the preview image: {error}"))?;
+    Ok(LoadedBookmarkImage {
+        image,
+        preview_hash: Some(preview_hash),
+    })
 }
 
 fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
@@ -197,6 +241,15 @@ pub async fn pick_image_file() -> Option<PathBuf> {
         .set_title("Add an image to your library")
         .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
         .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
+/// Ask the desktop for a library folder.
+pub async fn pick_library_folder() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Choose a bkmrk library folder")
+        .pick_folder()
         .await
         .map(|handle| handle.path().to_path_buf())
 }

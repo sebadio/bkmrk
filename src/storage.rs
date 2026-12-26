@@ -1,14 +1,23 @@
-//! Where the library lives on disk, and how the starter shelf is planted.
+//! On-disk layout for the sync-friendly bookmark library.
+//!
+//! Bookmark records live in `<library>/items/<uuid>.json`, local images in
+//! `<library>/media/<sha256>.<ext>`, remote preview images in the cache folder,
+//! and preferences / device state in the config folder.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use directories::ProjectDirs;
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
-use crate::core::Library;
+use crate::core::bookmark::Bookmark;
 use crate::core::sample;
+use crate::core::store::{Library, merge_conflict};
 use crate::theme;
 
 const SEED_ART: [(&str, &[u8]); 4] = [
@@ -30,15 +39,42 @@ const SEED_ART: [(&str, &[u8]); 4] = [
     ),
 ];
 
-/// Locations used by the app's local library.
+/// How long unreferenced media waits before cleanup, to let Syncthing settle.
+pub const MEDIA_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Locations used by the app: non-synced config and cache plus the library.
 #[derive(Debug, Clone)]
 pub struct Paths {
-    /// The JSON library file.
+    /// Configuration folder (not synced).
+    pub config_dir: PathBuf,
+    /// Image cache folder (not synced).
+    pub cache_dir: PathBuf,
+    /// Active library folder (the unit synced with Syncthing).
     pub library: PathBuf,
-    /// Saved application preferences.
+    /// Saved preferences file.
     pub settings: PathBuf,
-    /// Directory where starter artwork is written.
-    pub seed_dir: PathBuf,
+    /// Device state file.
+    pub state: PathBuf,
+}
+
+impl Paths {
+    /// Build a path set from explicit roots.
+    pub fn new(config_dir: PathBuf, cache_dir: PathBuf, library: PathBuf) -> Self {
+        let settings = config_dir.join("settings.json");
+        let state = config_dir.join("state.json");
+        Self {
+            config_dir,
+            cache_dir,
+            library,
+            settings,
+            state,
+        }
+    }
+
+    /// Return a copy of these paths pointed at another library folder.
+    pub fn with_library(&self, library: PathBuf) -> Self {
+        Self::new(self.config_dir.clone(), self.cache_dir.clone(), library)
+    }
 }
 
 /// User preferences that are not part of the bookmark collection.
@@ -49,6 +85,8 @@ pub struct Settings {
     pub theme: String,
     /// Whether the sidebar is collapsed to an icon rail.
     pub sidebar_collapsed: bool,
+    /// User-selected library folder; `None` means the default data folder.
+    pub library_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -56,49 +94,46 @@ impl Default for Settings {
         Self {
             theme: String::from(theme::DEFAULT_NAME),
             sidebar_collapsed: false,
+            library_path: None,
         }
     }
 }
 
-/// Resolve the user's data directory for bkmrk.
-pub fn paths() -> Paths {
-    let base = ProjectDirs::from("dev", "bkmrk", "bkmrk")
-        .map(|directories| directories.data_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".bkmrk"));
+/// Per-device state kept in the config folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    /// Stable identifier for this device's state file.
+    pub device_id: String,
+    /// RFC 3339 time of the last cache cleanup.
+    pub last_cache_cleanup: Option<String>,
+    /// RFC 3339 time of the last media cleanup.
+    pub last_media_cleanup: Option<String>,
+}
 
-    Paths {
-        library: base.join("library.json"),
-        settings: base.join("settings.json"),
-        seed_dir: base.join("sample-art"),
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            device_id: Uuid::new_v4().to_string(),
+            last_cache_cleanup: None,
+            last_media_cleanup: None,
+        }
     }
 }
 
-/// Load the saved library, planting the starter shelf on first launch.
-pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
-    match Library::load_from(&paths.library) {
-        Ok(Some(library)) => (library, None),
-        Ok(None) => match plant_starter(paths) {
-            Ok(library) => (library, None),
-            Err(error) => (
-                sample::starter(&paths.seed_dir),
-                Some(format!("Could not save the starter shelf: {error}")),
-            ),
-        },
-        Err(error) => match plant_starter(paths) {
-            Ok(library) => (
-                library,
-                Some(format!(
-                    "Couldn't read the saved library ({error}); started from the starter shelf."
-                )),
-            ),
-            Err(seed_error) => (
-                sample::starter(&paths.seed_dir),
-                Some(format!(
-                    "Couldn't read the saved library ({error}) or save a fresh one ({seed_error})."
-                )),
-            ),
-        },
-    }
+/// Resolve the config, cache, and default library folders using `dirs`.
+pub fn default_paths() -> Paths {
+    let fallback = PathBuf::from(".bkmrk");
+    let config_dir = dirs::config_dir()
+        .unwrap_or_else(|| fallback.join("config"))
+        .join("bkmrk");
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(|| fallback.join("cache"))
+        .join("bkmrk");
+    let library = dirs::data_dir()
+        .unwrap_or_else(|| fallback.join("data"))
+        .join("bkmrk");
+    Paths::new(config_dir, cache_dir, library)
 }
 
 /// Read saved preferences. A missing file means defaults.
@@ -111,58 +146,951 @@ pub fn load_settings(paths: &Paths) -> io::Result<Settings> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 
-/// Write saved preferences.
+/// Write saved preferences atomically.
 pub fn save_settings(paths: &Paths, settings: &Settings) -> io::Result<()> {
-    if let Some(parent) = paths.settings.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    fs::write(&paths.settings, json)
+    let json =
+        serde_json::to_vec_pretty(settings).map_err(|error| io::Error::other(error.to_string()))?;
+    atomic_write(&paths.settings, &json)
 }
 
-/// Delete starter artwork that is no longer referenced by any bookmark.
-pub fn cleanup_seed_art(paths: &Paths, library: &Library) {
-    for (name, _) in SEED_ART {
-        let target = paths.seed_dir.join(name);
-        let referenced = library
-            .bookmarks
-            .iter()
-            .filter_map(|bookmark| bookmark.local_image.as_deref())
-            .any(|local| Path::new(local) == target);
-        if !referenced {
-            let _ = fs::remove_file(&target);
+/// Load device state, creating and saving a fresh state on first launch.
+pub fn load_or_create_state(paths: &Paths) -> io::Result<State> {
+    if !paths.state.exists() {
+        let state = State::default();
+        save_state(paths, &state)?;
+        return Ok(state);
+    }
+    let contents = fs::read_to_string(&paths.state)?;
+    serde_json::from_str(&contents)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+}
+
+fn save_state(paths: &Paths, state: &State) -> io::Result<()> {
+    let json =
+        serde_json::to_vec_pretty(state).map_err(|error| io::Error::other(error.to_string()))?;
+    atomic_write(&paths.state, &json)
+}
+
+/// Load the library, resolving Syncthing conflicts and seeding only a brand-new
+/// library. Returns a user-facing note when something could not be read.
+pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
+    let items_dir = paths.library.join("items");
+    let brand_new = !items_dir.exists();
+    let mut notes = Vec::new();
+
+    if let Err(error) = fs::create_dir_all(&items_dir) {
+        notes.push(format!("Couldn't create the library folder: {error}"));
+        return (Library::new(), Some(notes.join(" ")));
+    }
+    if let Err(error) = fs::create_dir_all(paths.library.join("media")) {
+        notes.push(format!("Couldn't create the media folder: {error}"));
+    }
+
+    if brand_new {
+        match plant_starter(&paths.library) {
+            Ok(library) => {
+                if !notes.is_empty() {
+                    return (library, Some(notes.join(" ")));
+                }
+                return (library, None);
+            }
+            Err(error) => {
+                let library = sample::starter(|name| {
+                    SEED_ART
+                        .iter()
+                        .find(|(seed_name, _)| *seed_name == name)
+                        .map(|(_, bytes)| seed_media_path(bytes))
+                        .unwrap_or_else(|| format!("media/{name}"))
+                });
+                notes.push(format!("Could not save the starter shelf: {error}"));
+                return (library, Some(notes.join(" ")));
+            }
         }
     }
-    let _ = fs::remove_dir(&paths.seed_dir);
+
+    let (bookmarks, load_notes) = load_items(&paths.library);
+    notes.extend(load_notes);
+    let mut library = Library::new();
+    library.bookmarks = bookmarks;
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    (library, note)
 }
 
-fn plant_starter(paths: &Paths) -> io::Result<Library> {
-    write_seed_art(&paths.seed_dir)?;
-    let library = sample::starter(&paths.seed_dir);
-    library.save_to(&paths.library)?;
-    Ok(library)
+/// Save one bookmark atomically to `items/<uuid>.json`.
+pub fn save_bookmark(library_root: &Path, bookmark: &Bookmark) -> io::Result<()> {
+    let path = item_path(library_root, bookmark.id);
+    let json =
+        serde_json::to_vec_pretty(bookmark).map_err(|error| io::Error::other(error.to_string()))?;
+    atomic_write(&path, &json)
 }
 
-fn write_seed_art(seed_dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(seed_dir)?;
-    for (name, bytes) in SEED_ART {
-        let target = seed_dir.join(name);
-        if !target.exists() {
-            fs::write(target, bytes)?;
+/// Delete only a bookmark's JSON record; media is left for cleanup.
+pub fn delete_bookmark(library_root: &Path, id: Uuid) -> io::Result<()> {
+    match fs::remove_file(item_path(library_root, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Copy a picked image into `media/` as `media/<sha256>.<ext>`.
+pub fn import_media(library_root: &Path, source: &Path) -> io::Result<String> {
+    let bytes = fs::read(source)?;
+    store_media_bytes(library_root, &bytes)
+}
+
+/// Store image bytes in `media/`, returning the library-relative path.
+pub fn store_media_bytes(library_root: &Path, bytes: &[u8]) -> io::Result<String> {
+    let ext = detect_image_ext(bytes)?;
+    let hash = sha256_hex(bytes);
+    let relative = format!("media/{hash}.{ext}");
+    let path = library_root.join(&relative);
+    if !path.exists() {
+        atomic_write(&path, bytes)?;
+    }
+    Ok(relative)
+}
+
+/// Store fetched image bytes in the cache, returning `<sha256>.<ext>`.
+pub fn store_cache_image(cache_dir: &Path, bytes: &[u8]) -> io::Result<String> {
+    let ext = detect_image_ext(bytes)?;
+    let hash = sha256_hex(bytes);
+    let name = format!("{hash}.{ext}");
+    atomic_write(&cache_dir.join(&name), bytes)?;
+    Ok(name)
+}
+
+/// Resolve a cache filename safely inside the cache directory.
+pub fn resolve_cache_file(cache_dir: &Path, hash_name: &str) -> Option<PathBuf> {
+    if hash_name.is_empty() {
+        return None;
+    }
+    let path = Path::new(hash_name);
+    if path.components().count() != 1 || path.file_name() != Some(path.as_os_str()) {
+        return None;
+    }
+    Some(cache_dir.join(path))
+}
+
+/// Resolve a library-relative media path safely inside the library folder.
+pub fn resolve_local_media(library_root: &Path, relative: &str) -> Option<PathBuf> {
+    let path = Path::new(relative);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(first)), Some(Component::Normal(_)))
+            if first == "media" && components.next().is_none() =>
+        {
+            Some(library_root.join(path))
+        }
+        _ => None,
+    }
+}
+
+/// Run cleanup on every launch and record the dates in `state.json`.
+pub fn run_startup_cleanup(paths: &Paths, library: &Library) -> Option<String> {
+    let mut notes = Vec::new();
+    let mut state = match load_or_create_state(paths) {
+        Ok(state) => state,
+        Err(error) => {
+            notes.push(format!("Couldn't read device state ({error})."));
+            let state = State::default();
+            if let Err(error) = save_state(paths, &state) {
+                notes.push(format!("Couldn't save device state ({error})."));
+            }
+            state
+        }
+    };
+
+    let now = now_timestamp();
+    if let Err(error) = cleanup_cache(paths, library) {
+        notes.push(format!("Cache cleanup failed: {error}."));
+    } else {
+        state.last_cache_cleanup = Some(now.clone());
+    }
+    if let Err(error) = cleanup_media(&paths.library, library, MEDIA_GRACE) {
+        notes.push(format!("Media cleanup failed: {error}."));
+    } else {
+        state.last_media_cleanup = Some(now);
+    }
+    if let Err(error) = save_state(paths, &state) {
+        notes.push(format!("Couldn't save device state ({error})."));
+    }
+
+    (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// Remove unreferenced cache files and leftover temporary files.
+pub fn cleanup_cache(paths: &Paths, library: &Library) -> io::Result<()> {
+    let referenced: HashSet<&str> = library
+        .bookmarks
+        .iter()
+        .filter_map(|bookmark| bookmark.preview_hash.as_deref())
+        .collect();
+    let cache_dir = &paths.cache_dir;
+    if !cache_dir.exists() {
+        fs::create_dir_all(cache_dir)?;
+        return Ok(());
+    }
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") || !referenced.contains(name.as_ref()) {
+            remove_file_if_exists(&entry.path())?;
         }
     }
     Ok(())
 }
 
+/// Remove unreferenced media older than `grace`. Referenced files are kept.
+pub fn cleanup_media(library_root: &Path, library: &Library, grace: Duration) -> io::Result<()> {
+    let referenced: HashSet<&str> = library
+        .bookmarks
+        .iter()
+        .flat_map(|bookmark| {
+            bookmark
+                .local_image
+                .iter()
+                .chain(std::iter::once(&bookmark.url))
+                .map(String::as_str)
+        })
+        .filter(|path| path.starts_with("media/"))
+        .collect();
+    let media_dir = library_root.join("media");
+    if !media_dir.exists() {
+        return Ok(());
+    }
+    let now = SystemTime::now();
+    for entry in fs::read_dir(&media_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") {
+            remove_file_if_exists(&entry.path())?;
+            continue;
+        }
+        let relative = format!("media/{name}");
+        if referenced.contains(relative.as_str()) {
+            continue;
+        }
+        let modified = entry.metadata()?.modified()?;
+        if now.duration_since(modified).is_ok_and(|age| age >= grace) {
+            remove_file_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a folder already holds any bookmark records (or conflict copies).
+pub fn target_has_library(target: &Path) -> io::Result<bool> {
+    let items_dir = target.join("items");
+    if !items_dir.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&items_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reject the same, nested, or overlapping library folders.
+pub fn validate_library_target(current: &Path, target: &Path) -> Result<(), String> {
+    let current = fs::canonicalize(current)
+        .map_err(|error| format!("Couldn't resolve the current library path: {error}"))?;
+    let target = if target.exists() {
+        fs::canonicalize(target)
+            .map_err(|error| format!("Couldn't resolve that folder: {error}"))?
+    } else {
+        let parent = target
+            .parent()
+            .ok_or_else(|| String::from("That folder path has no parent."))?;
+        let parent = fs::canonicalize(parent)
+            .map_err(|error| format!("Couldn't resolve that folder: {error}"))?;
+        match target.file_name() {
+            Some(name) => parent.join(name),
+            None => parent,
+        }
+    };
+    if target == current {
+        return Err(String::from("That is already the current library folder."));
+    }
+    if target.starts_with(&current) || current.starts_with(&target) {
+        return Err(String::from(
+            "The new library folder cannot be inside or contain the current library folder.",
+        ));
+    }
+    Ok(())
+}
+
+/// Move (copy) the current library into a target folder with no bookmark items.
+pub fn copy_library_into(current: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target.join("items"))?;
+    fs::create_dir_all(target.join("media"))?;
+    copy_missing_json_files(&current.join("items"), &target.join("items"))?;
+    copy_missing_files(&current.join("media"), &target.join("media"))?;
+    Ok(())
+}
+
+/// Merge the current library into an existing target without replacing its
+/// items: colliding UUIDs merge deterministically, and only missing media is
+/// copied. The current library is left untouched.
+pub fn merge_library_into(current: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(target.join("items"))?;
+    fs::create_dir_all(target.join("media"))?;
+    copy_missing_files(&current.join("media"), &target.join("media"))?;
+
+    let current_items = current.join("items");
+    if !current_items.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&current_items)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            continue;
+        }
+        let source_path = entry.path();
+        let target_path = target.join("items").join(&name);
+        match parse_item_filename(&name_str) {
+            Some((uuid, false)) => {
+                let source = read_bookmark(&source_path, uuid)?;
+                if target_path.exists() {
+                    let existing = read_bookmark(&target_path, uuid)?;
+                    let merged = merge_conflict(&existing, &source);
+                    if merged != existing {
+                        save_bookmark(target, &merged)?;
+                    }
+                } else {
+                    save_bookmark(target, &source)?;
+                }
+            }
+            _ => {
+                if !target_path.exists() {
+                    copy_file_if_missing(&source_path, &target_path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plant_starter(library_root: &Path) -> io::Result<Library> {
+    let mut media_paths = std::collections::HashMap::new();
+    for (name, bytes) in SEED_ART {
+        let relative = store_media_bytes(library_root, bytes)?;
+        media_paths.insert(String::from(name), relative);
+    }
+    let library = sample::starter(|name| media_paths.get(name).cloned().unwrap_or_default());
+    for bookmark in &library.bookmarks {
+        save_bookmark(library_root, bookmark)?;
+    }
+    Ok(library)
+}
+
+fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
+    let items_dir = library_root.join("items");
+    let mut notes = Vec::new();
+    let mut groups: BTreeMap<Uuid, ItemGroup> = BTreeMap::new();
+
+    let entries = match fs::read_dir(&items_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            notes.push(format!("Couldn't read the library items ({error})."));
+            return (Vec::new(), notes);
+        }
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                notes.push(format!("Couldn't read a library entry ({error})."));
+                continue;
+            }
+        };
+        if !matches!(entry.file_type(), Ok(kind) if kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((uuid, conflict)) = parse_item_filename(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let parsed = read_bookmark(&path, uuid)
+            .map_err(|error| format!("Couldn't read {} ({error}).", path.display()));
+        let group = groups.entry(uuid).or_default();
+        if conflict {
+            group.conflicts.push((path, parsed));
+        } else {
+            group.canonical = Some((path, parsed));
+        }
+    }
+
+    let mut bookmarks = Vec::new();
+    for (uuid, group) in groups {
+        if let Some((_, Err(error))) = &group.canonical {
+            notes.push(error.clone());
+            continue;
+        }
+        if let Some((_, Err(error))) = group.conflicts.iter().find(|(_, result)| result.is_err()) {
+            notes.push(error.clone());
+            continue;
+        }
+        let canonical = group
+            .canonical
+            .as_ref()
+            .map(|(_, result)| result.as_ref().expect("checked for errors above").clone());
+        let mut conflicts: Vec<(PathBuf, Bookmark)> = group
+            .conflicts
+            .into_iter()
+            .map(|(path, result)| (path, result.expect("checked for errors above")))
+            .collect();
+
+        if conflicts.is_empty() {
+            if let Some(bookmark) = canonical {
+                bookmarks.push(bookmark);
+            }
+            continue;
+        }
+
+        conflicts.sort_by_key(|(_, copy)| canonical_json(copy));
+        let mut merged;
+        let mut copies = Vec::new();
+        let mut conflict_paths = Vec::new();
+        if let Some(bookmark) = canonical {
+            merged = bookmark;
+            for (path, copy) in conflicts {
+                conflict_paths.push(path);
+                copies.push(copy);
+            }
+        } else {
+            let mut iter = conflicts.into_iter();
+            let (first_path, first) = iter.next().expect("conflicts are non-empty here");
+            conflict_paths.push(first_path);
+            merged = first;
+            for (path, copy) in iter {
+                conflict_paths.push(path);
+                copies.push(copy);
+            }
+        }
+        for copy in copies {
+            merged = merge_conflict(&merged, &copy);
+        }
+        merged.id = uuid;
+
+        if let Err(error) = save_bookmark(library_root, &merged) {
+            notes.push(format!(
+                "Couldn't save merged bookmark {} ({error}); conflict copies were left in place.",
+                uuid
+            ));
+            bookmarks.push(merged);
+            continue;
+        }
+        for path in conflict_paths {
+            if let Err(error) = remove_file_if_exists(&path) {
+                notes.push(format!(
+                    "Merged bookmark {} but couldn't remove {} ({error}).",
+                    uuid,
+                    path.display()
+                ));
+            }
+        }
+        bookmarks.push(merged);
+    }
+
+    bookmarks.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+    });
+    (bookmarks, notes)
+}
+
+#[derive(Default)]
+struct ItemGroup {
+    canonical: Option<(PathBuf, Result<Bookmark, String>)>,
+    conflicts: Vec<(PathBuf, Result<Bookmark, String>)>,
+}
+
+fn read_bookmark(path: &Path, uuid: Uuid) -> io::Result<Bookmark> {
+    let contents = fs::read_to_string(path)?;
+    let mut bookmark: Bookmark = serde_json::from_str(&contents)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    bookmark.id = uuid;
+    if bookmark.updated_at.is_empty() {
+        bookmark.updated_at = bookmark.created_at.clone();
+    }
+    Ok(bookmark)
+}
+
+fn parse_item_filename(name: &str) -> Option<(Uuid, bool)> {
+    if !name.ends_with(".json") {
+        return None;
+    }
+    if let Some(index) = name.find(".sync-conflict-") {
+        let base = &name[..index];
+        let base = base.strip_suffix(".json").unwrap_or(base);
+        return Uuid::parse_str(base).ok().map(|uuid| (uuid, true));
+    }
+    let stem = name.strip_suffix(".json")?;
+    Uuid::parse_str(stem).ok().map(|uuid| (uuid, false))
+}
+
+fn copy_missing_json_files(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".json") || name.starts_with(".tmp-") {
+            continue;
+        }
+        copy_file_if_missing(&entry.path(), &to.join(name.as_ref()))?;
+    }
+    Ok(())
+}
+
+fn copy_missing_files(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") {
+            continue;
+        }
+        copy_file_if_missing(&entry.path(), &to.join(name.as_ref()))?;
+    }
+    Ok(())
+}
+
+fn copy_file_if_missing(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        return Ok(());
+    }
+    let bytes = fs::read(from)?;
+    atomic_write(to, &bytes)
+}
+
+fn item_path(library_root: &Path, id: Uuid) -> PathBuf {
+    library_root.join("items").join(format!("{id}.json"))
+}
+
+fn detect_image_ext(bytes: &[u8]) -> io::Result<&'static str> {
+    let format = image::guess_format(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not a supported image"))?;
+    Ok(match format {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Gif => "gif",
+        image::ImageFormat::WebP => "webp",
+        image::ImageFormat::Bmp => "bmp",
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported image format",
+            ));
+        }
+    })
+}
+
+fn seed_media_path(bytes: &[u8]) -> String {
+    let ext = detect_image_ext(bytes).unwrap_or("png");
+    format!("media/{}.{ext}", sha256_hex(bytes))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn canonical_json(bookmark: &Bookmark) -> String {
+    serde_json::to_string(bookmark).unwrap_or_default()
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn now_timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::bookmark::Kind;
+    use crate::core::sample;
+
+    fn temp_paths() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        (dir, paths)
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([240, 180, 40, 255]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
 
     #[test]
-    fn older_settings_files_default_the_sidebar_to_expanded() {
+    fn older_settings_files_default_the_sidebar_and_library_path() {
         let settings: Settings = serde_json::from_str(r#"{"theme":"Light"}"#).unwrap();
         assert_eq!(settings.theme, "Light");
         assert!(!settings.sidebar_collapsed);
+        assert_eq!(settings.library_path, None);
+    }
+
+    #[test]
+    fn settings_and_state_use_the_config_folder() {
+        let (_dir, paths) = temp_paths();
+        let settings = Settings {
+            theme: String::from("Light"),
+            sidebar_collapsed: true,
+            library_path: Some(paths.library.clone()),
+        };
+        save_settings(&paths, &settings).unwrap();
+        assert!(paths.config_dir.join("settings.json").exists());
+        assert_eq!(
+            load_settings(&paths).unwrap().library_path,
+            Some(paths.library.clone())
+        );
+
+        let state = load_or_create_state(&paths).unwrap();
+        assert!(!state.device_id.is_empty());
+        assert!(paths.config_dir.join("state.json").exists());
+        assert!(load_or_create_state(&paths).unwrap().device_id == state.device_id);
+    }
+
+    #[test]
+    fn brand_new_libraries_seed_once_and_empty_libraries_stay_empty() {
+        let (_dir, paths) = temp_paths();
+        let (library, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(library.bookmarks.len(), 8);
+        let item_files = fs::read_dir(paths.library.join("items")).unwrap().count();
+        assert_eq!(item_files, 8);
+        let seed_names: Vec<String> = fs::read_dir(paths.library.join("media"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(seed_names.len(), 4);
+        assert!(
+            seed_names
+                .iter()
+                .all(|name| name.ends_with(".png") && name.len() == 68)
+        );
+        for bookmark in &library.bookmarks {
+            if let Some(local) = &bookmark.local_image {
+                assert!(paths.library.join(local).exists());
+            }
+        }
+
+        for bookmark in &library.bookmarks {
+            delete_bookmark(&paths.library, bookmark.id).unwrap();
+        }
+        let (reloaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert!(reloaded.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn saving_and_deleting_touch_one_item_file() {
+        let (_dir, paths) = temp_paths();
+        let mut library = sample::starter(|name| format!("media/{name}"));
+        let bookmark = library.add_url("https://example.com/one").unwrap();
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let other = library.add_url("https://example.com/two").unwrap();
+        save_bookmark(&paths.library, &other).unwrap();
+        assert!(item_path(&paths.library, bookmark.id).exists());
+
+        delete_bookmark(&paths.library, bookmark.id).unwrap();
+        assert!(!item_path(&paths.library, bookmark.id).exists());
+        assert!(item_path(&paths.library, other.id).exists());
+
+        let (_loaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn local_media_is_content_addressed_and_deduplicated() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.library).unwrap();
+        let png = tiny_png();
+        let first = store_media_bytes(&paths.library, &png).unwrap();
+        let second = store_media_bytes(&paths.library, &png).unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("media/"));
+        assert!(first.ends_with(".png"));
+        assert!(paths.library.join(&first).exists());
+
+        let source_dir = _dir.path().join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("photo.png");
+        fs::write(&source, &png).unwrap();
+        assert_eq!(import_media(&paths.library, &source).unwrap(), first);
+    }
+
+    #[test]
+    fn conflicts_merge_newer_fields_tags_and_missing_canonical() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(paths.library.join("items")).unwrap();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+
+        let mut older = bookmark.clone();
+        older.title = String::from("Older");
+        older.tags = vec![String::from("zeta"), String::from("alpha")];
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        save_bookmark(&paths.library, &older).unwrap();
+
+        let mut newer = bookmark.clone();
+        newer.title = String::from("Newer");
+        newer.tags = vec![String::from("beta"), String::from("alpha")];
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        let conflict_name = format!("{}.sync-conflict-20260202-120000-ABCDEF.json", bookmark.id);
+        fs::write(
+            paths.library.join("items").join(&conflict_name),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(loaded.bookmarks.len(), 1);
+        assert_eq!(loaded.bookmarks[0].title, "Newer");
+        assert_eq!(
+            loaded.bookmarks[0].tags,
+            vec![
+                String::from("alpha"),
+                String::from("beta"),
+                String::from("zeta")
+            ]
+        );
+        assert!(!paths.library.join("items").join(conflict_name).exists());
+        let canonical =
+            read_bookmark(&item_path(&paths.library, bookmark.id), bookmark.id).unwrap();
+        assert_eq!(canonical.title, "Newer");
+    }
+
+    #[test]
+    fn conflict_without_canonical_is_promoted_and_malformed_items_are_isolated() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(paths.library.join("items")).unwrap();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        let conflict_name = format!("{}.json.sync-conflict-20260202-120000.json", bookmark.id);
+        fs::write(
+            paths.library.join("items").join(&conflict_name),
+            serde_json::to_vec(&bookmark).unwrap(),
+        )
+        .unwrap();
+        let broken = paths
+            .library
+            .join("items")
+            .join(format!("{}.json", Uuid::new_v4()));
+        fs::write(&broken, b"{not json").unwrap();
+
+        let (loaded, note) = load_or_seed(&paths);
+        assert!(note.is_some());
+        assert_eq!(loaded.bookmarks.len(), 1);
+        assert!(item_path(&paths.library, bookmark.id).exists());
+        assert!(!paths.library.join("items").join(conflict_name).exists());
+        assert!(broken.exists());
+    }
+
+    #[test]
+    fn cleanup_keeps_referenced_and_young_files_and_removes_old_orphans() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(paths.library.join("media")).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        let png = tiny_png();
+        let referenced = store_media_bytes(&paths.library, &png).unwrap();
+        let old_orphan = paths.library.join("media").join("old-orphan.png");
+        let young_orphan = paths.library.join("media").join("young-orphan.png");
+        fs::write(&old_orphan, &png).unwrap();
+        fs::write(&young_orphan, &png).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&old_orphan)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let mut library = Library::new();
+        library.bookmarks.push(Bookmark {
+            id: Uuid::new_v4(),
+            url: referenced.clone(),
+            kind: Kind::Image,
+            title: String::from("Photo"),
+            description: String::new(),
+            site: String::from("Local file"),
+            author: None,
+            handle: None,
+            image_url: None,
+            local_image: Some(referenced.clone()),
+            preview_hash: Some(String::from("kept.png")),
+            tags: Vec::new(),
+            favorite: false,
+            created_at: String::from("2026-01-01T00:00:00.000Z"),
+            updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            published_at: None,
+            meta: None,
+            stats: None,
+            enriched: true,
+            title_is_custom: false,
+            starter: false,
+        });
+        fs::write(paths.cache_dir.join("kept.png"), &png).unwrap();
+        fs::write(paths.cache_dir.join("orphan.png"), &png).unwrap();
+        fs::write(paths.cache_dir.join(".tmp-stale"), &png).unwrap();
+
+        assert!(run_startup_cleanup(&paths, &library).is_none());
+        assert!(paths.library.join(&referenced).exists());
+        assert!(!old_orphan.exists());
+        assert!(young_orphan.exists());
+        assert!(paths.cache_dir.join("kept.png").exists());
+        assert!(!paths.cache_dir.join("orphan.png").exists());
+        assert!(!paths.cache_dir.join(".tmp-stale").exists());
+
+        let state = load_or_create_state(&paths).unwrap();
+        assert!(state.last_cache_cleanup.is_some());
+        assert!(state.last_media_cleanup.is_some());
+    }
+
+    #[test]
+    fn folder_validation_rejects_same_and_nested_paths() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.library).unwrap();
+        assert!(validate_library_target(&paths.library, &paths.library).is_err());
+        let nested = paths.library.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(validate_library_target(&paths.library, &nested).is_err());
+        let outer = _dir.path().to_path_buf();
+        assert!(validate_library_target(&paths.library, &outer).is_err());
+        let sibling = _dir.path().join("other-library");
+        fs::create_dir_all(&sibling).unwrap();
+        assert!(validate_library_target(&paths.library, &sibling).is_ok());
+    }
+
+    #[test]
+    fn folder_copy_and_merge_leave_sources_and_existing_targets_intact() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let png = tiny_png();
+        let media = store_media_bytes(&paths.library, &png).unwrap();
+
+        let empty_target = _dir.path().join("empty-target");
+        fs::create_dir_all(&empty_target).unwrap();
+        assert!(!target_has_library(&empty_target).unwrap());
+        copy_library_into(&paths.library, &empty_target).unwrap();
+        assert!(
+            empty_target
+                .join("items")
+                .join(format!("{}.json", bookmark.id))
+                .exists()
+        );
+        assert!(empty_target.join(&media).exists());
+        assert!(paths.library.join(&media).exists());
+
+        let existing_target = _dir.path().join("existing-target");
+        fs::create_dir_all(&existing_target).unwrap();
+        let mut other = bookmark.clone();
+        other.id = Uuid::new_v4();
+        other.title = String::from("Other");
+        save_bookmark(&existing_target, &other).unwrap();
+        let mut colliding = bookmark.clone();
+        colliding.title = String::from("Target older");
+        colliding.tags = vec![String::from("target")];
+        colliding.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        save_bookmark(&existing_target, &colliding).unwrap();
+        let mut source_newer = bookmark.clone();
+        source_newer.title = String::from("Source newer");
+        source_newer.tags = vec![String::from("source")];
+        source_newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        save_bookmark(&paths.library, &source_newer).unwrap();
+        assert!(target_has_library(&existing_target).unwrap());
+
+        merge_library_into(&paths.library, &existing_target).unwrap();
+        let merged = read_bookmark(&item_path(&existing_target, bookmark.id), bookmark.id).unwrap();
+        assert_eq!(merged.title, "Source newer");
+        assert_eq!(
+            merged.tags,
+            vec![String::from("source"), String::from("target")]
+        );
+        assert!(
+            existing_target
+                .join("items")
+                .join(format!("{}.json", other.id))
+                .exists()
+        );
+        assert!(existing_target.join(&media).exists());
+        assert!(paths.library.join(&media).exists());
     }
 }

@@ -1,28 +1,20 @@
-//! The persisted bookmark collection and its operations.
+//! The in-memory bookmark collection and its operations.
 
-use std::fs;
-use std::io;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, SecondsFormat, Utc};
+use uuid::Uuid;
 
 use crate::bookmark::{Bookmark, Kind, PreviewData};
 use crate::classify::{self, AddError, humanize_slug};
 
 /// The whole saved library.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct Library {
     /// Saved bookmarks, in insertion order.
     pub bookmarks: Vec<Bookmark>,
-    #[serde(default)]
-    next_id: u64,
-}
-
-impl Default for Library {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Library {
@@ -30,14 +22,14 @@ impl Library {
     pub fn new() -> Self {
         Self {
             bookmarks: Vec::new(),
-            next_id: 1,
         }
     }
 
     /// Classify and save a pasted link.
     pub fn add_url(&mut self, input: &str) -> Result<Bookmark, AddError> {
         let parsed = classify::classify(input)?;
-        let id = self.allocate_id();
+        let id = Uuid::new_v4();
+        let timestamp = now();
         let bookmark = Bookmark {
             id,
             url: parsed.url,
@@ -49,9 +41,11 @@ impl Library {
             handle: parsed.handle,
             image_url: parsed.image_url,
             local_image: None,
+            preview_hash: None,
             tags: Vec::new(),
             favorite: false,
-            created_at: now(),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
             published_at: None,
             meta: parsed.meta,
             stats: None,
@@ -63,15 +57,15 @@ impl Library {
         Ok(bookmark)
     }
 
-    /// Save a photo from disk as an image bookmark.
-    pub fn add_local_image(&mut self, path: &Path) -> Bookmark {
-        let id = self.allocate_id();
-        let path_string = path.to_string_lossy().into_owned();
-        let title = local_image_title(path);
+    /// Save a photo already stored in the library's media folder as an image bookmark.
+    pub fn add_local_image(&mut self, media_path: &str, source_name: &str) -> Bookmark {
+        let id = Uuid::new_v4();
+        let timestamp = now();
+        let title = local_image_title(Path::new(source_name));
 
         let bookmark = Bookmark {
             id,
-            url: path_string.clone(),
+            url: media_path.to_string(),
             kind: Kind::Image,
             title,
             description: String::from("Photo from your device."),
@@ -79,10 +73,12 @@ impl Library {
             author: None,
             handle: None,
             image_url: None,
-            local_image: Some(path_string),
+            local_image: Some(media_path.to_string()),
+            preview_hash: None,
             tags: Vec::new(),
             favorite: false,
-            created_at: now(),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
             published_at: None,
             meta: None,
             stats: None,
@@ -95,7 +91,7 @@ impl Library {
     }
 
     /// Re-classify an existing bookmark from a new link, preserving user fields.
-    pub fn replace_url(&mut self, id: u64, input: &str) -> Result<Option<Kind>, AddError> {
+    pub fn replace_url(&mut self, id: Uuid, input: &str) -> Result<Option<Kind>, AddError> {
         let parsed = classify::classify(input)?;
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return Ok(None);
@@ -115,44 +111,52 @@ impl Library {
         bookmark.handle = parsed.handle;
         bookmark.image_url = parsed.image_url;
         bookmark.local_image = None;
+        bookmark.preview_hash = None;
         bookmark.published_at = None;
         bookmark.meta = parsed.meta;
         bookmark.stats = None;
         bookmark.enriched = parsed.kind == Kind::Image;
+        touch(bookmark);
 
         Ok(Some(parsed.kind))
     }
 
-    /// Replace an existing bookmark's source with a photo from disk.
-    pub fn replace_local_image(&mut self, id: u64, path: &Path) -> Option<Kind> {
-        let path_string = path.to_string_lossy().into_owned();
+    /// Replace an existing bookmark's source with a photo already stored in `media/`.
+    pub fn replace_local_image(
+        &mut self,
+        id: Uuid,
+        media_path: &str,
+        source_name: &str,
+    ) -> Option<Kind> {
         let bookmark = self
             .bookmarks
             .iter_mut()
             .find(|bookmark| bookmark.id == id)?;
 
         if !bookmark.title_is_custom {
-            bookmark.title = local_image_title(path);
+            bookmark.title = local_image_title(Path::new(source_name));
         }
-        bookmark.url = path_string.clone();
+        bookmark.url = media_path.to_string();
         bookmark.kind = Kind::Image;
         bookmark.description = String::from("Photo from your device.");
         bookmark.site = String::from("Local file");
         bookmark.author = None;
         bookmark.handle = None;
         bookmark.image_url = None;
-        bookmark.local_image = Some(path_string);
+        bookmark.local_image = Some(media_path.to_string());
+        bookmark.preview_hash = None;
         bookmark.published_at = None;
         bookmark.meta = None;
         bookmark.stats = None;
         bookmark.enriched = true;
+        touch(bookmark);
 
         Some(Kind::Image)
     }
 
     /// Insert a pre-built bookmark (used for the starter shelf).
-    pub(crate) fn push_ready(&mut self, mut bookmark: Bookmark) -> u64 {
-        let id = self.allocate_id();
+    pub(crate) fn push_ready(&mut self, mut bookmark: Bookmark) -> Uuid {
+        let id = Uuid::new_v4();
         bookmark.id = id;
         bookmark.starter = true;
         self.bookmarks.push(bookmark);
@@ -160,7 +164,7 @@ impl Library {
     }
 
     /// Forget a bookmark.
-    pub fn remove(&mut self, id: u64) -> Option<Bookmark> {
+    pub fn remove(&mut self, id: Uuid) -> Option<Bookmark> {
         let index = self
             .bookmarks
             .iter()
@@ -187,22 +191,23 @@ impl Library {
     }
 
     /// Star or unstar a bookmark. Returns the new favorite state.
-    pub fn toggle_favorite(&mut self, id: u64) -> Option<bool> {
+    pub fn toggle_favorite(&mut self, id: Uuid) -> Option<bool> {
         let bookmark = self
             .bookmarks
             .iter_mut()
             .find(|bookmark| bookmark.id == id)?;
         bookmark.favorite = !bookmark.favorite;
+        touch(bookmark);
         Some(bookmark.favorite)
     }
 
     /// Find one bookmark by id.
-    pub fn find(&self, id: u64) -> Option<&Bookmark> {
+    pub fn find(&self, id: Uuid) -> Option<&Bookmark> {
         self.bookmarks.iter().find(|bookmark| bookmark.id == id)
     }
 
     /// Replace a bookmark's tags, normalising case and duplicates.
-    pub fn set_tags(&mut self, id: u64, tags: Vec<String>) -> bool {
+    pub fn set_tags(&mut self, id: Uuid, tags: Vec<String>) -> bool {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
@@ -224,11 +229,12 @@ impl Library {
             }
         }
         bookmark.tags = normalized;
+        touch(bookmark);
         true
     }
 
     /// Give a bookmark a user-chosen title that previews must not overwrite.
-    pub fn set_title(&mut self, id: u64, title: &str) -> bool {
+    pub fn set_title(&mut self, id: Uuid, title: &str) -> bool {
         let title = title.trim();
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
@@ -238,20 +244,35 @@ impl Library {
         }
         bookmark.title = title.to_string();
         bookmark.title_is_custom = true;
+        touch(bookmark);
         true
     }
 
     /// Set a bookmark's favorite state explicitly.
-    pub fn set_favorite(&mut self, id: u64, favorite: bool) -> bool {
+    pub fn set_favorite(&mut self, id: Uuid, favorite: bool) -> bool {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
         bookmark.favorite = favorite;
+        touch(bookmark);
+        true
+    }
+
+    /// Record the content-addressed preview filename, returning true when it changed.
+    pub fn set_preview_hash(&mut self, id: Uuid, hash_name: &str) -> bool {
+        let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        if bookmark.preview_hash.as_deref() == Some(hash_name) {
+            return false;
+        }
+        bookmark.preview_hash = Some(hash_name.to_string());
+        touch(bookmark);
         true
     }
 
     /// Merge fetched preview metadata into a bookmark.
-    pub fn apply_preview(&mut self, id: u64, preview: PreviewData) {
+    pub fn apply_preview(&mut self, id: Uuid, preview: PreviewData) {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return;
         };
@@ -278,6 +299,7 @@ impl Library {
             && let Some(image_url) = preview.image_url
         {
             bookmark.image_url = Some(image_url);
+            bookmark.preview_hash = None;
         }
         if let Some(published_at) = preview.published_at {
             bookmark.published_at = Some(published_at);
@@ -289,91 +311,82 @@ impl Library {
             bookmark.stats = Some(stats);
         }
         bookmark.enriched = true;
+        touch(bookmark);
     }
 
     /// Mark a bookmark as attempted even when fetching its preview failed.
-    pub fn mark_previewed(&mut self, id: u64) {
-        if let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) {
+    pub fn mark_previewed(&mut self, id: Uuid) {
+        if let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id)
+            && !bookmark.enriched
+        {
             bookmark.enriched = true;
+            touch(bookmark);
         }
     }
 
     /// Fill in metadata (such as image dimensions) only when none is set yet.
-    pub fn set_meta_if_missing(&mut self, id: u64, meta: &str) -> bool {
+    pub fn set_meta_if_missing(&mut self, id: Uuid, meta: &str) -> bool {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
         if bookmark.meta.is_none() {
             bookmark.meta = Some(meta.to_string());
+            touch(bookmark);
             true
         } else {
             false
         }
     }
+}
 
-    /// Read a library from disk. A missing file is not an error.
-    pub fn load_from(path: &Path) -> io::Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let contents = fs::read_to_string(path)?;
-        let mut library: Self = serde_json::from_str(&contents).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("could not parse library: {error}"),
-            )
-        })?;
+/// Deterministically merge a Syncthing conflict copy into an existing bookmark.
+pub fn merge_conflict(left: &Bookmark, right: &Bookmark) -> Bookmark {
+    let right_wins = match (
+        parse_timestamp(&left.updated_at),
+        parse_timestamp(&right.updated_at),
+    ) {
+        (Some(left_time), Some(right_time)) => match right_time.cmp(&left_time) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => canonical(right) > canonical(left),
+        },
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => canonical(right) > canonical(left),
+    };
 
-        let highest_id = library
-            .bookmarks
-            .iter()
-            .map(|bookmark| bookmark.id)
-            .max()
-            .unwrap_or(0);
-        if library.next_id <= highest_id {
-            library.next_id = highest_id + 1;
-        }
-        if !contents.contains("\"starter\"") {
-            crate::sample::mark_legacy_starters(&mut library);
-        }
+    let mut merged = if right_wins {
+        right.clone()
+    } else {
+        left.clone()
+    };
+    let mut tags = BTreeSet::new();
+    tags.extend(left.tags.iter().cloned());
+    tags.extend(right.tags.iter().cloned());
+    merged.tags = tags.into_iter().collect();
+    merged
+}
 
-        Ok(Some(library))
-    }
+fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+}
 
-    /// Write the library to disk, creating parent directories as needed.
-    pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let temporary = path.with_extension("json.tmp");
-        fs::write(&temporary, json)?;
-        if fs::rename(&temporary, path).is_err() {
-            let _ = fs::remove_file(path);
-            fs::rename(&temporary, path)?;
-        }
-        Ok(())
-    }
+fn canonical(bookmark: &Bookmark) -> String {
+    // Ignore tags so merging is associative: the tag union must not change
+    // which field set wins when two copies share the same timestamp.
+    let mut comparable = bookmark.clone();
+    comparable.tags.clear();
+    serde_json::to_string(&comparable).unwrap_or_default()
+}
 
-    fn allocate_id(&mut self) -> u64 {
-        if self.next_id == 0 {
-            self.next_id = self
-                .bookmarks
-                .iter()
-                .map(|bookmark| bookmark.id)
-                .max()
-                .unwrap_or(0)
-                + 1;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
+fn touch(bookmark: &mut Bookmark) {
+    bookmark.updated_at = now();
 }
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn local_image_title(path: &Path) -> String {
@@ -386,10 +399,9 @@ fn local_image_title(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn scratch_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bkmrk-{}-{name}.json", std::process::id()))
+    fn starter() -> Library {
+        crate::sample::starter(|name| format!("media/{name}"))
     }
 
     #[test]
@@ -478,31 +490,95 @@ mod tests {
     }
 
     #[test]
-    fn libraries_round_trip_through_disk_and_keep_allocating_ids() {
-        let path = scratch_file("round-trip");
+    fn mutations_assign_uuids_and_bump_updated_at() {
         let mut library = Library::new();
         let first = library.add_url("https://x.com/jack/status/20").unwrap();
-        library.toggle_favorite(first.id);
-        library.save_to(&path).unwrap();
+        let second = library.add_url("https://example.com/next").unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(!first.updated_at.is_empty());
 
-        let loaded = Library::load_from(&path).unwrap().unwrap();
-        assert_eq!(loaded.bookmarks.len(), 1);
-        assert!(loaded.bookmarks[0].favorite);
+        library
+            .bookmarks
+            .iter_mut()
+            .find(|bookmark| bookmark.id == first.id)
+            .unwrap()
+            .updated_at = String::from("2000-01-01T00:00:00.000Z");
+        assert_eq!(library.toggle_favorite(first.id), Some(true));
+        let stored = library.find(first.id).unwrap();
+        assert!(stored.favorite);
         assert!(
-            Library::load_from(Path::new("/nonexistent/bkmrk/library.json"))
-                .unwrap()
-                .is_none()
+            parse_timestamp(&stored.updated_at).unwrap()
+                > parse_timestamp("2000-01-01T00:00:00Z").unwrap()
         );
+    }
 
-        let mut loaded = loaded;
-        let second = loaded.add_url("https://example.com/next").unwrap();
-        assert!(second.id > first.id);
-        let _ = fs::remove_file(path);
+    #[test]
+    fn preview_hash_is_recorded_only_when_it_changes() {
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/cover.png").unwrap();
+        assert!(library.set_preview_hash(bookmark.id, "abc.png"));
+        assert!(!library.set_preview_hash(bookmark.id, "abc.png"));
+        assert_eq!(
+            library.find(bookmark.id).unwrap().preview_hash.as_deref(),
+            Some("abc.png")
+        );
+    }
+
+    #[test]
+    fn conflict_merge_prefers_newer_fields_and_unions_tags() {
+        let mut library = Library::new();
+        let base = library
+            .add_url("https://example.com/blog/fresh-notes")
+            .unwrap();
+        let mut older = base.clone();
+        older.title = String::from("Older title");
+        older.tags = vec![String::from("zeta"), String::from("alpha")];
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+
+        let mut newer = base.clone();
+        newer.title = String::from("Newer title");
+        newer.tags = vec![String::from("beta"), String::from("alpha")];
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+
+        let merged = merge_conflict(&older, &newer);
+        assert_eq!(merged.title, "Newer title");
+        assert_eq!(merged.tags, vec!["alpha", "beta", "zeta"]);
+        assert_eq!(merged.updated_at, "2026-02-01T00:00:00.000Z");
+
+        let reverse = merge_conflict(&newer, &older);
+        assert_eq!(reverse, merged);
+    }
+
+    #[test]
+    fn conflict_merge_tie_breaks_deterministically() {
+        let mut library = Library::new();
+        let first = library.add_url("https://example.com/notes").unwrap();
+        let mut left = first.clone();
+        left.title = String::from("Left");
+        left.tags = vec![String::from("zulu")];
+        left.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        let mut right = first.clone();
+        right.title = String::from("Right");
+        right.tags = vec![String::from("alpha")];
+        right.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        let mut third = first.clone();
+        third.title = String::from("Middle");
+        third.tags = vec![String::from("mike")];
+        third.updated_at = String::from("2026-01-01T00:00:00.000Z");
+
+        let merged_a = merge_conflict(&left, &right);
+        let merged_b = merge_conflict(&right, &left);
+        assert_eq!(merged_a, merged_b);
+
+        let folded_left = merge_conflict(&merge_conflict(&left, &right), &third);
+        let folded_right = merge_conflict(&left, &merge_conflict(&right, &third));
+        assert_eq!(folded_left, folded_right);
+        assert_eq!(folded_left.tags, vec!["alpha", "mike", "zulu"]);
     }
 
     #[test]
     fn starter_bookmarks_are_removed_without_touching_saved_ones() {
-        let mut library = crate::sample::starter(Path::new("/tmp/sample-art"));
+        let mut library = starter();
         assert_eq!(library.starter_count(), 8);
 
         let saved = library.add_url("https://example.com/mine").unwrap();
@@ -515,25 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_libraries_flag_known_starter_entries() {
+    fn local_images_use_readable_filenames_as_titles_and_relative_media_paths() {
         let mut library = Library::new();
-        library
-            .bookmarks
-            .push(crate::sample::starter(Path::new("/tmp/sample-art")).bookmarks[0].clone());
-        for bookmark in &mut library.bookmarks {
-            bookmark.starter = false;
-        }
-        assert_eq!(crate::sample::mark_legacy_starters(&mut library), 1);
-        assert_eq!(library.starter_count(), 1);
-    }
-
-    #[test]
-    fn local_images_use_readable_filenames_as_titles() {
-        let mut library = Library::new();
-        let bookmark = library.add_local_image(Path::new("/tmp/kyoto-dusk.png"));
+        let bookmark = library.add_local_image("media/abc123.png", "kyoto-dusk.png");
         assert_eq!(bookmark.kind, Kind::Image);
         assert_eq!(bookmark.title, "Kyoto Dusk");
-        assert_eq!(bookmark.local_image.as_deref(), Some("/tmp/kyoto-dusk.png"));
+        assert_eq!(bookmark.local_image.as_deref(), Some("media/abc123.png"));
+        assert_eq!(bookmark.url, "media/abc123.png");
     }
 
     #[test]
@@ -595,18 +659,20 @@ mod tests {
     fn replacing_with_a_local_image_resets_source_metadata() {
         let mut library = Library::new();
         let bookmark = library.add_url("https://example.com/notes").unwrap();
+        library.set_preview_hash(bookmark.id, "old.png");
         library.set_tags(bookmark.id, vec![String::from("photo")]);
 
         let kind = library
-            .replace_local_image(bookmark.id, Path::new("/tmp/tidal-garden.png"))
+            .replace_local_image(bookmark.id, "media/tidal.png", "tidal-garden.png")
             .unwrap();
         assert_eq!(kind, Kind::Image);
 
         let stored = library.find(bookmark.id).unwrap();
         assert_eq!(stored.kind, Kind::Image);
-        assert_eq!(stored.url, "/tmp/tidal-garden.png");
+        assert_eq!(stored.url, "media/tidal.png");
         assert_eq!(stored.title, "Tidal Garden");
-        assert_eq!(stored.local_image.as_deref(), Some("/tmp/tidal-garden.png"));
+        assert_eq!(stored.local_image.as_deref(), Some("media/tidal.png"));
+        assert_eq!(stored.preview_hash, None);
         assert_eq!(stored.site, "Local file");
         assert_eq!(stored.tags, vec!["photo"]);
         assert!(stored.enriched);
