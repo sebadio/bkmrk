@@ -1,6 +1,7 @@
 //! On-disk layout for the sync-friendly bookmark library.
 //!
-//! Bookmark records live in `<library>/items/<uuid>.json`, local images in
+//! Bookmark records live in `<library>/items/<uuid>.json`, removed bookmarks in
+//! `<library>/trash/<uuid>.json`, local images in
 //! `<library>/media/<sha256>.<ext>`, remote preview images in the cache folder,
 //! and preferences / device state in the config folder.
 
@@ -41,6 +42,15 @@ const SEED_ART: [(&str, &[u8]); 4] = [
 
 /// How long unreferenced media waits before cleanup, to let Syncthing settle.
 pub const MEDIA_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A bookmark waiting in `trash/` for restore or permanent deletion.
+#[derive(Debug, Clone)]
+pub struct TrashItem {
+    /// The unchanged bookmark record recovered from the trash file.
+    pub bookmark: Bookmark,
+    /// File modification time used for trash ordering (newest first).
+    pub trashed_at: SystemTime,
+}
 
 /// Locations used by the app: non-synced config and cache plus the library.
 #[derive(Debug, Clone)]
@@ -185,6 +195,9 @@ pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
     if let Err(error) = fs::create_dir_all(paths.library.join("media")) {
         notes.push(format!("Couldn't create the media folder: {error}"));
     }
+    if let Err(error) = fs::create_dir_all(paths.library.join("trash")) {
+        notes.push(format!("Couldn't create the trash folder: {error}"));
+    }
 
     if brand_new {
         match plant_starter(&paths.library) {
@@ -218,19 +231,141 @@ pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
 
 /// Save one bookmark atomically to `items/<uuid>.json`.
 pub fn save_bookmark(library_root: &Path, bookmark: &Bookmark) -> io::Result<()> {
-    let path = item_path(library_root, bookmark.id);
+    save_record_in_dir(&library_root.join("items"), bookmark)
+}
+
+fn save_record_in_dir(items_dir: &Path, bookmark: &Bookmark) -> io::Result<()> {
+    let path = items_dir.join(format!("{}.json", bookmark.id));
     let json =
         serde_json::to_vec_pretty(bookmark).map_err(|error| io::Error::other(error.to_string()))?;
     atomic_write(&path, &json)
 }
 
-/// Delete only a bookmark's JSON record; media is left for cleanup.
-pub fn delete_bookmark(library_root: &Path, id: Uuid) -> io::Result<()> {
-    match fs::remove_file(item_path(library_root, id)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Move a bookmark from `items/` into `trash/` without rewriting its JSON.
+pub fn move_to_trash(library_root: &Path, id: Uuid) -> io::Result<()> {
+    let trash_dir = library_root.join("trash");
+    fs::create_dir_all(&trash_dir)?;
+    let source = item_path(library_root, id);
+    if !source.exists() {
+        return Ok(());
     }
+    let bookmark = read_bookmark(&source, id)?;
+    if bookmark.is_read_only() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "that bookmark was written by a newer bkmrk version",
+        ));
+    }
+
+    let target = trash_dir.join(format!("{id}.json"));
+    if target.exists() {
+        let existing = read_bookmark(&target, id)?;
+        let merged = merge_conflict(&existing, &bookmark);
+        save_record_in_dir(&trash_dir, &merged)?;
+        remove_file_if_exists(&source)?;
+    } else {
+        move_file(&source, &target)?;
+    }
+    // Use the move time for trash ordering without changing the JSON content.
+    if let Ok(file) = fs::File::options().write(true).open(&target) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Ok(())
+}
+
+/// Load every record in `trash/`, resolving Syncthing conflicts without dropping entries.
+pub fn load_trash(library_root: &Path) -> (Vec<TrashItem>, Option<String>) {
+    let (mut records, notes) = load_records_in_dir(library_root, "trash");
+    records.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| left.0.id.cmp(&right.0.id))
+    });
+    let items = records
+        .into_iter()
+        .map(|(bookmark, trashed_at)| TrashItem {
+            bookmark,
+            trashed_at,
+        })
+        .collect();
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    (items, note)
+}
+
+/// Restore a trashed bookmark to `items/`, returning the record now in the library.
+pub fn restore_from_trash(library_root: &Path, id: Uuid) -> io::Result<Option<Bookmark>> {
+    let items_dir = library_root.join("items");
+    let trash_path = trash_dir_path(library_root).join(format!("{id}.json"));
+    if !trash_path.exists() {
+        return Ok(None);
+    }
+    fs::create_dir_all(&items_dir)?;
+    let trashed = read_bookmark(&trash_path, id)?;
+    let target = item_path(library_root, id);
+    let restored = if target.exists() {
+        let existing = read_bookmark(&target, id)?;
+        let merged = merge_conflict(&existing, &trashed);
+        save_record_in_dir(&items_dir, &merged)?;
+        remove_file_if_exists(&trash_path)?;
+        merged
+    } else {
+        move_file(&trash_path, &target)?;
+        trashed
+    };
+    Ok(Some(restored))
+}
+
+/// Permanently delete one item from `trash/`.
+pub fn delete_trash_item(library_root: &Path, id: Uuid) -> io::Result<bool> {
+    let path = trash_dir_path(library_root).join(format!("{id}.json"));
+    if !path.exists() {
+        return Ok(false);
+    }
+    let bookmark = read_bookmark(&path, id)?;
+    if bookmark.is_read_only() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "that bookmark was written by a newer bkmrk version",
+        ));
+    }
+    remove_file_if_exists(&path)?;
+    Ok(true)
+}
+
+/// Permanently delete every writable bookmark in `trash/`, returning how many were removed.
+///
+/// Newer-schema items are kept untouched so a future bkmrk version can still read them.
+pub fn empty_trash(library_root: &Path) -> io::Result<usize> {
+    let trash_dir = trash_dir_path(library_root);
+    if !trash_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(&trash_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") {
+            remove_file_if_exists(&entry.path())?;
+            continue;
+        }
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let contents = fs::read_to_string(entry.path())?;
+        if let Ok(bookmark) = serde_json::from_str::<Bookmark>(&contents)
+            && bookmark.is_read_only()
+        {
+            continue;
+        }
+        remove_file_if_exists(&entry.path())?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// Copy a picked image into `media/` as `media/<sha256>.<ext>`.
@@ -287,7 +422,11 @@ pub fn resolve_local_media(library_root: &Path, relative: &str) -> Option<PathBu
 }
 
 /// Run cleanup on every launch and record the dates in `state.json`.
-pub fn run_startup_cleanup(paths: &Paths, library: &Library) -> Option<String> {
+pub fn run_startup_cleanup(
+    paths: &Paths,
+    library: &Library,
+    trash: &[TrashItem],
+) -> Option<String> {
     let mut notes = Vec::new();
     let mut state = match load_or_create_state(paths) {
         Ok(state) => state,
@@ -302,12 +441,12 @@ pub fn run_startup_cleanup(paths: &Paths, library: &Library) -> Option<String> {
     };
 
     let now = now_timestamp();
-    if let Err(error) = cleanup_cache(paths, library) {
+    if let Err(error) = cleanup_cache(paths, library, trash) {
         notes.push(format!("Cache cleanup failed: {error}."));
     } else {
         state.last_cache_cleanup = Some(now.clone());
     }
-    if let Err(error) = cleanup_media(&paths.library, library, MEDIA_GRACE) {
+    if let Err(error) = cleanup_media(&paths.library, library, trash, MEDIA_GRACE) {
         notes.push(format!("Media cleanup failed: {error}."));
     } else {
         state.last_media_cleanup = Some(now);
@@ -319,11 +458,19 @@ pub fn run_startup_cleanup(paths: &Paths, library: &Library) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
-/// Remove unreferenced cache files and leftover temporary files.
-pub fn cleanup_cache(paths: &Paths, library: &Library) -> io::Result<()> {
-    let referenced: HashSet<&str> = library
+fn all_bookmarks<'a>(
+    library: &'a Library,
+    trash: &'a [TrashItem],
+) -> impl Iterator<Item = &'a Bookmark> {
+    library
         .bookmarks
         .iter()
+        .chain(trash.iter().map(|item| &item.bookmark))
+}
+
+/// Remove unreferenced cache files and leftover temporary files.
+pub fn cleanup_cache(paths: &Paths, library: &Library, trash: &[TrashItem]) -> io::Result<()> {
+    let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .filter_map(|bookmark| bookmark.preview_hash.as_deref())
         .collect();
     let cache_dir = &paths.cache_dir;
@@ -346,10 +493,13 @@ pub fn cleanup_cache(paths: &Paths, library: &Library) -> io::Result<()> {
 }
 
 /// Remove unreferenced media older than `grace`. Referenced files are kept.
-pub fn cleanup_media(library_root: &Path, library: &Library, grace: Duration) -> io::Result<()> {
-    let referenced: HashSet<&str> = library
-        .bookmarks
-        .iter()
+pub fn cleanup_media(
+    library_root: &Path,
+    library: &Library,
+    trash: &[TrashItem],
+    grace: Duration,
+) -> io::Result<()> {
+    let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .flat_map(|bookmark| {
             bookmark
                 .local_image
@@ -389,18 +539,20 @@ pub fn cleanup_media(library_root: &Path, library: &Library, grace: Duration) ->
 
 /// Whether a folder already holds any bookmark records (or conflict copies).
 pub fn target_has_library(target: &Path) -> io::Result<bool> {
-    let items_dir = target.join("items");
-    if !items_dir.exists() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(&items_dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
+    for folder in ["items", "trash"] {
+        let directory = target.join(folder);
+        if !directory.exists() {
             continue;
         }
-        let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".json") {
-            return Ok(true);
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".json") {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -438,8 +590,10 @@ pub fn validate_library_target(current: &Path, target: &Path) -> Result<(), Stri
 /// Move (copy) the current library into a target folder with no bookmark items.
 pub fn copy_library_into(current: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir_all(target.join("items"))?;
+    fs::create_dir_all(target.join("trash"))?;
     fs::create_dir_all(target.join("media"))?;
     copy_missing_json_files(&current.join("items"), &target.join("items"))?;
+    copy_missing_json_files(&current.join("trash"), &target.join("trash"))?;
     copy_missing_files(&current.join("media"), &target.join("media"))?;
     Ok(())
 }
@@ -449,14 +603,19 @@ pub fn copy_library_into(current: &Path, target: &Path) -> io::Result<()> {
 /// copied. The current library is left untouched.
 pub fn merge_library_into(current: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir_all(target.join("items"))?;
+    fs::create_dir_all(target.join("trash"))?;
     fs::create_dir_all(target.join("media"))?;
     copy_missing_files(&current.join("media"), &target.join("media"))?;
+    merge_record_dir_into(&current.join("items"), &target.join("items"))?;
+    merge_record_dir_into(&current.join("trash"), &target.join("trash"))?;
+    Ok(())
+}
 
-    let current_items = current.join("items");
-    if !current_items.exists() {
+fn merge_record_dir_into(current: &Path, target: &Path) -> io::Result<()> {
+    if !current.exists() {
         return Ok(());
     }
-    for entry in fs::read_dir(&current_items)? {
+    for entry in fs::read_dir(current)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
@@ -467,7 +626,7 @@ pub fn merge_library_into(current: &Path, target: &Path) -> io::Result<()> {
             continue;
         }
         let source_path = entry.path();
-        let target_path = target.join("items").join(&name);
+        let target_path = target.join(&name);
         match parse_item_filename(&name_str) {
             Some((uuid, false)) => {
                 let source = read_bookmark(&source_path, uuid)?;
@@ -475,10 +634,10 @@ pub fn merge_library_into(current: &Path, target: &Path) -> io::Result<()> {
                     let existing = read_bookmark(&target_path, uuid)?;
                     let merged = merge_conflict(&existing, &source);
                     if merged != existing {
-                        save_bookmark(target, &merged)?;
+                        save_record_in_dir(target, &merged)?;
                     }
                 } else {
-                    save_bookmark(target, &source)?;
+                    copy_file_if_missing(&source_path, &target_path)?;
                 }
             }
             _ => {
@@ -505,14 +664,31 @@ fn plant_starter(library_root: &Path) -> io::Result<Library> {
 }
 
 fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
-    let items_dir = library_root.join("items");
+    let (records, notes) = load_records_in_dir(library_root, "items");
+    let mut bookmarks: Vec<Bookmark> = records.into_iter().map(|(bookmark, _)| bookmark).collect();
+    bookmarks.sort_by(|left, right| {
+        left.created_at
+            .cmp(&right.created_at)
+            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+    });
+    (bookmarks, notes)
+}
+
+fn load_records_in_dir(
+    library_root: &Path,
+    folder: &str,
+) -> (Vec<(Bookmark, SystemTime)>, Vec<String>) {
+    let records_dir = library_root.join(folder);
     let mut notes = Vec::new();
     let mut groups: BTreeMap<Uuid, ItemGroup> = BTreeMap::new();
 
-    let entries = match fs::read_dir(&items_dir) {
+    let entries = match fs::read_dir(&records_dir) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (Vec::new(), notes);
+        }
         Err(error) => {
-            notes.push(format!("Couldn't read the library items ({error})."));
+            notes.push(format!("Couldn't read the library {folder} ({error})."));
             return (Vec::new(), notes);
         }
     };
@@ -546,7 +722,7 @@ fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
         }
     }
 
-    let mut bookmarks = Vec::new();
+    let mut records = Vec::new();
     for (uuid, group) in groups {
         if let Some((_, Err(error))) = &group.canonical {
             notes.push(error.clone());
@@ -568,7 +744,8 @@ fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
 
         if conflicts.is_empty() {
             if let Some(bookmark) = canonical {
-                bookmarks.push(bookmark);
+                let trashed_at = file_modified(&records_dir.join(format!("{uuid}.json")));
+                records.push((bookmark, trashed_at));
             }
             continue;
         }
@@ -598,12 +775,13 @@ fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
         }
         merged.id = uuid;
 
-        if let Err(error) = save_bookmark(library_root, &merged) {
+        if let Err(error) = save_record_in_dir(&records_dir, &merged) {
             notes.push(format!(
                 "Couldn't save merged bookmark {} ({error}); conflict copies were left in place.",
                 uuid
             ));
-            bookmarks.push(merged);
+            let trashed_at = file_modified(&records_dir.join(format!("{uuid}.json")));
+            records.push((merged, trashed_at));
             continue;
         }
         for path in conflict_paths {
@@ -615,15 +793,11 @@ fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
                 ));
             }
         }
-        bookmarks.push(merged);
+        let trashed_at = file_modified(&records_dir.join(format!("{uuid}.json")));
+        records.push((merged, trashed_at));
     }
 
-    bookmarks.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
-    });
-    (bookmarks, notes)
+    (records, notes)
 }
 
 #[derive(Default)]
@@ -704,6 +878,30 @@ fn copy_file_if_missing(from: &Path, to: &Path) -> io::Result<()> {
 
 fn item_path(library_root: &Path, id: Uuid) -> PathBuf {
     library_root.join("items").join(format!("{id}.json"))
+}
+
+fn trash_dir_path(library_root: &Path) -> PathBuf {
+    library_root.join("trash")
+}
+
+fn move_file(source: &Path, target: &Path) -> io::Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let bytes = fs::read(source)?;
+            atomic_write(target, &bytes)?;
+            remove_file_if_exists(source)
+        }
+    }
+}
+
+fn file_modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or_else(|_| SystemTime::now())
 }
 
 fn detect_image_ext(bytes: &[u8]) -> io::Result<&'static str> {
@@ -850,7 +1048,7 @@ mod tests {
         }
 
         for bookmark in &library.bookmarks {
-            delete_bookmark(&paths.library, bookmark.id).unwrap();
+            fs::remove_file(item_path(&paths.library, bookmark.id)).unwrap();
         }
         let (reloaded, note) = load_or_seed(&paths);
         assert!(note.is_none());
@@ -858,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_and_deleting_touch_one_item_file() {
+    fn saving_and_trashing_touch_one_item_file() {
         let (_dir, paths) = temp_paths();
         let mut library = sample::starter(|name| format!("media/{name}"));
         let bookmark = library.add_url("https://example.com/one").unwrap();
@@ -867,12 +1065,14 @@ mod tests {
         save_bookmark(&paths.library, &other).unwrap();
         assert!(item_path(&paths.library, bookmark.id).exists());
 
-        delete_bookmark(&paths.library, bookmark.id).unwrap();
+        move_to_trash(&paths.library, bookmark.id).unwrap();
         assert!(!item_path(&paths.library, bookmark.id).exists());
         assert!(item_path(&paths.library, other.id).exists());
 
-        let (_loaded, note) = load_or_seed(&paths);
+        let (loaded, note) = load_or_seed(&paths);
         assert!(note.is_none());
+        assert_eq!(loaded.bookmarks.len(), 1);
+        assert_eq!(loaded.bookmarks[0].id, other.id);
     }
 
     #[test]
@@ -1062,6 +1262,205 @@ mod tests {
     }
 
     #[test]
+    fn trash_moves_json_unchanged_and_restores_it() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        let id = bookmark.id;
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let original_bytes = fs::read(item_path(&paths.library, id)).unwrap();
+
+        move_to_trash(&paths.library, id).unwrap();
+        assert!(!item_path(&paths.library, id).exists());
+        let trashed_path = paths.library.join("trash").join(format!("{id}.json"));
+        assert_eq!(fs::read(&trashed_path).unwrap(), original_bytes);
+
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].bookmark.id, id);
+        assert_eq!(trash[0].bookmark.title, bookmark.title);
+
+        let restored = restore_from_trash(&paths.library, id).unwrap().unwrap();
+        assert_eq!(restored.id, id);
+        assert!(item_path(&paths.library, id).exists());
+        assert!(!trashed_path.exists());
+        let (trash, _) = load_trash(&paths.library);
+        assert!(trash.is_empty());
+    }
+
+    #[test]
+    fn trash_resolves_conflicts_without_dropping_entries() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        let id = bookmark.id;
+        fs::create_dir_all(paths.library.join("trash")).unwrap();
+
+        let mut older = bookmark.clone();
+        older.title = String::from("Older");
+        older.tags = vec![String::from("zeta")];
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        fs::write(
+            paths.library.join("trash").join(format!("{id}.json")),
+            serde_json::to_vec(&older).unwrap(),
+        )
+        .unwrap();
+
+        let mut newer = bookmark.clone();
+        newer.title = String::from("Newer");
+        newer.tags = vec![String::from("alpha")];
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        newer
+            .extra
+            .insert(String::from("future"), serde_json::json!({"kept": true}));
+        let conflict_name = format!("{id}.sync-conflict-20260202-120000-ABCDEF.json");
+        fs::write(
+            paths.library.join("trash").join(&conflict_name),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+
+        let other = library.add_url("https://example.com/other").unwrap();
+        fs::write(
+            paths
+                .library
+                .join("trash")
+                .join(format!("{}.json", other.id)),
+            serde_json::to_vec(&other).unwrap(),
+        )
+        .unwrap();
+
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        assert_eq!(trash.len(), 2);
+        let merged = trash
+            .iter()
+            .find(|item| item.bookmark.id == id)
+            .expect("merged trash entry should remain");
+        assert_eq!(merged.bookmark.title, "Newer");
+        assert_eq!(
+            merged.bookmark.tags,
+            vec![String::from("alpha"), String::from("zeta")]
+        );
+        assert_eq!(
+            merged.bookmark.extra.get("future"),
+            Some(&serde_json::json!({"kept": true}))
+        );
+        assert!(!paths.library.join("trash").join(conflict_name).exists());
+        assert!(trash.iter().any(|item| item.bookmark.id == other.id));
+    }
+
+    #[test]
+    fn trash_conflict_without_canonical_is_promoted() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        fs::create_dir_all(paths.library.join("trash")).unwrap();
+        let conflict_name = format!(
+            "{}.json.sync-conflict-20260202-120000-ABCDEF.json",
+            bookmark.id
+        );
+        fs::write(
+            paths.library.join("trash").join(&conflict_name),
+            serde_json::to_vec(&bookmark).unwrap(),
+        )
+        .unwrap();
+
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        assert_eq!(trash.len(), 1);
+        assert!(
+            paths
+                .library
+                .join("trash")
+                .join(format!("{}.json", bookmark.id))
+                .exists()
+        );
+        assert!(!paths.library.join("trash").join(conflict_name).exists());
+    }
+
+    #[test]
+    fn empty_trash_keeps_read_only_newer_schema_items() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let writable = library.add_url("https://example.com/writable").unwrap();
+        let mut future = library.add_url("https://example.com/future").unwrap();
+        future.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        save_bookmark(&paths.library, &writable).unwrap();
+        save_bookmark(&paths.library, &future).unwrap();
+        move_to_trash(&paths.library, writable.id).unwrap();
+
+        fs::create_dir_all(paths.library.join("trash")).unwrap();
+        fs::write(
+            paths
+                .library
+                .join("trash")
+                .join(format!("{}.json", future.id)),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+        assert!(delete_trash_item(&paths.library, future.id).is_err());
+        assert!(move_to_trash(&paths.library, future.id).is_err());
+
+        let removed = empty_trash(&paths.library).unwrap();
+        assert_eq!(removed, 1);
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].bookmark.id, future.id);
+        assert!(!delete_trash_item(&paths.library, writable.id).unwrap());
+    }
+
+    #[test]
+    fn trash_references_protect_media_until_permanent_deletion() {
+        let (_dir, paths) = temp_paths();
+        let png = tiny_png();
+        let media = store_media_bytes(&paths.library, &png).unwrap();
+        let mut library = Library::new();
+        let bookmark = library.add_local_image(&media, "photo.png");
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        move_to_trash(&paths.library, bookmark.id).unwrap();
+
+        let media_path = paths.library.join(&media);
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&media_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        let mut library = Library::new();
+        assert!(run_startup_cleanup(&paths, &library, &trash).is_none());
+        assert!(media_path.exists());
+
+        assert!(delete_trash_item(&paths.library, bookmark.id).unwrap());
+        library.bookmarks.clear();
+
+        // Once the trash reference is gone, the normal 7-day grace period applies:
+        // young media stays, and old media is removed by cleanup.
+        fs::File::options()
+            .write(true)
+            .open(&media_path)
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        assert!(run_startup_cleanup(&paths, &library, &[]).is_none());
+        assert!(media_path.exists());
+        fs::File::options()
+            .write(true)
+            .open(&media_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert!(run_startup_cleanup(&paths, &library, &[]).is_none());
+        assert!(!media_path.exists());
+    }
+
+    #[test]
     fn cleanup_keeps_referenced_and_young_files_and_removes_old_orphans() {
         let (_dir, paths) = temp_paths();
         fs::create_dir_all(paths.library.join("media")).unwrap();
@@ -1110,7 +1509,7 @@ mod tests {
         fs::write(paths.cache_dir.join("orphan.png"), &png).unwrap();
         fs::write(paths.cache_dir.join(".tmp-stale"), &png).unwrap();
 
-        assert!(run_startup_cleanup(&paths, &library).is_none());
+        assert!(run_startup_cleanup(&paths, &library, &[]).is_none());
         assert!(paths.library.join(&referenced).exists());
         assert!(!old_orphan.exists());
         assert!(young_orphan.exists());
@@ -1144,6 +1543,9 @@ mod tests {
         let mut library = Library::new();
         let bookmark = library.add_url("https://example.com/notes").unwrap();
         save_bookmark(&paths.library, &bookmark).unwrap();
+        let trashed = library.add_url("https://example.com/trashed").unwrap();
+        save_bookmark(&paths.library, &trashed).unwrap();
+        move_to_trash(&paths.library, trashed.id).unwrap();
         let png = tiny_png();
         let media = store_media_bytes(&paths.library, &png).unwrap();
 
@@ -1155,6 +1557,12 @@ mod tests {
             empty_target
                 .join("items")
                 .join(format!("{}.json", bookmark.id))
+                .exists()
+        );
+        assert!(
+            empty_target
+                .join("trash")
+                .join(format!("{}.json", trashed.id))
                 .exists()
         );
         assert!(empty_target.join(&media).exists());
@@ -1189,6 +1597,12 @@ mod tests {
             existing_target
                 .join("items")
                 .join(format!("{}.json", other.id))
+                .exists()
+        );
+        assert!(
+            existing_target
+                .join("trash")
+                .join(format!("{}.json", trashed.id))
                 .exists()
         );
         assert!(existing_target.join(&media).exists());

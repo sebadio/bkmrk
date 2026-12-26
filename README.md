@@ -8,7 +8,7 @@ A local-first desktop bookmark shelf built with Rust and [iced](https://iced.rs)
 - **Videos** — YouTube and other video links with thumbnails and a play overlay.
 - **Articles & links** — Open Graph / Twitter Card / `<title>` previews with source, author, image, and summary.
 
-Everything lives in a local, human-readable, sync-friendly library: one JSON file per bookmark plus content-addressed local media. The library folder can be synced between devices with Syncthing. There are no accounts, built-in cloud sync, telemetry, or background daemon.
+Everything lives in a local, human-readable, sync-friendly library: one JSON file per bookmark, a synced Trash folder, and content-addressed local media. The library folder can be synced between devices with Syncthing. There are no accounts, built-in cloud sync, telemetry, or background daemon.
 
 ## Requirements and running
 
@@ -50,10 +50,12 @@ YouTube links get a reliable `hqdefault.jpg` thumbnail from the video ID immedia
 
 The sidebar has:
 
-- **All bookmarks** and **Favorites**, with counts.
+- **All bookmarks**, **Favorites**, and **Trash**, with counts.
 - **Types**: Tweets, Images, Manga, Videos, Articles, and Links, each with a count.
 - **Tags**: every tag with its count, ordered by most-used and then alphabetically. Clicking a tag filters the feed; clicking a tag chip on a card does the same.
 - A **Settings** button at the bottom and a library footer showing total bookmarks, autosave status, and any storage error.
+
+Trashed bookmarks are excluded from the feed, search, tags, favorites, type counts, and the total bookmark count. The **Trash** view lists them newest-first by file modification time and provides **Restore**, **Delete forever** (two-click confirmation), and **Empty trash** (two-click confirmation) actions. Trash entries are not purged automatically; they stay until you restore them or delete them permanently.
 
 Selecting any view clears the current search. Changing views or search does not reset the sort order. The sidebar can be collapsed to a slim icon rail with the panel button at the top; collapsed items keep their active highlight and counts, and hovering an icon shows its label and count. The collapsed state persists between launches. The default window is 1340 × 880 and can be resized down to 1040 × 700.
 
@@ -105,7 +107,7 @@ Each card's footer has, from left to right:
 
 - **Star** — toggle favorite immediately.
 - **Pencil** — open the **Edit bookmark** modal, prefilled with the current link (or selected local image), title, tags, and favorite state. The same modal is reused; the primary button reads **Save changes**.
-- **Trash** — removing takes two clicks: the first turns the button into **Remove?**, the second deletes the bookmark. Clicking anywhere else cancels the confirmation.
+- **Trash** — removing takes two clicks: the first turns the button into **Remove?**, the second moves the item JSON into the synced `trash/` folder. Clicking anywhere else cancels the confirmation. A brief **Undo** banner appears after moving an item and lets you restore it without opening Trash; the banner disappears after a few seconds.
 - **Open** — open the bookmark in the system default handler: a web link in the default browser, or a local image with the default image viewer.
 
 Editing keeps the bookmark's ID, tags, and favorite state. A source change (new link or new image) reclassifies the card, clears its old preview/image cache, and fetches fresh metadata and media. If the source is unchanged, only the user fields are updated. Leaving **Title** blank in edit mode keeps the current title. A custom title is preserved when the source changes; if the bookmark had only an automatic title, it is replaced when the new source loads. Changing a source resets any filtered view to All unless the view is All or a type view matching the bookmark's kind. Local images can be replaced with another file from the modal.
@@ -128,7 +130,7 @@ Open **Settings** from the sidebar. The **Back to bookmarks** button or `Esc` re
 
 - **Theme** — switch between the default **bkmrk Midnight** palette and every built-in iced theme: Light, Dark, Dracula, Nord, Solarized Light/Dark, Gruvbox Light/Dark, Catppuccin Latte/Frappé/Macchiato/Mocha, Tokyo Night / Tokyo Night Storm / Tokyo Night Light, Kanagawa Wave/Dragon/Lotus, Moonfly, Nightfly, Oxocarbon, and Ferra (23 themes total). Changes apply immediately and are saved to `settings.json`; an unknown saved theme falls back to bkmrk Midnight.
 - **Library folder** — shows the active library folder, the folder that should be synced with Syncthing, and a **Change folder…** button. If the chosen folder is empty of bkmrk items, the current library is copied there and the app switches. If it already contains a library, a dialog asks whether to **Open existing** (switch without touching the current folder) or **Move current library here** (merge current bookmarks into the target without replacing its items, copy missing media, then switch). The old folder is left untouched; nested or overlapping folder choices are rejected.
-- **Starter bookmarks** — shows how many of the eight starter entries remain and lets you **Remove N sample bookmarks** in one click, with no confirmation. Only entries flagged as starters have their item JSON files removed; your own bookmarks are untouched. Unused bundled sample artwork stays in `media/` until a later launch's cleanup, after the 7-day grace period.
+- **Starter bookmarks** — shows how many of the eight starter entries remain and lets you **Remove N sample bookmarks** in one click, with no confirmation. Only entries flagged as starters are moved to Trash; your own bookmarks are untouched. Restore them from Trash or use **Empty trash** to delete them permanently. Unused bundled sample artwork stays in `media/` until a later launch's cleanup, after the 7-day grace period.
 - **Sidebar collapse** is a toolbar/sidebar control, not a Settings row; its state is saved in the config `settings.json`.
 
 Settings and sidebar errors, and autosave failures, appear in the sidebar footer (or as a tooltip in the collapsed rail).
@@ -141,7 +143,7 @@ Settings and sidebar errors, and autosave failures, appear in the sidebar footer
 | `Ctrl/Cmd + F` | Same as `/` (not while the modal or Settings is open) |
 | `Ctrl/Cmd + L` | Open the Add bookmark modal from anywhere; if it is already open, focuses the Link field |
 | `Enter` | In the add/edit modal's Link, Title, or Tags field: submit the form |
-| `Esc` | Close the add/edit modal; otherwise close the search panel; otherwise leave Settings; otherwise clear the search, errors, and any pending delete confirmation |
+| `Esc` | Close the add/edit modal; otherwise close the search panel; otherwise leave Settings; otherwise clear the search, errors, and any pending delete/trash confirmation |
 
 ## Data, storage, and privacy
 
@@ -153,11 +155,12 @@ bkmrk resolves three folders with the `dirs` crate and appends `bkmrk`:
 | --- | --- | --- | --- |
 | Config | `~/.config/bkmrk` | No | `settings.json`, `state.json` |
 | Cache | `~/.cache/bkmrk` | No | Fetched remote thumbnails/previews, named `<sha256>.<ext>` |
-| Library | `~/.local/share/bkmrk` by default, or the folder chosen in Settings | **Yes** | `items/` and `media/` |
+| Library | `~/.local/share/bkmrk` by default, or the folder chosen in Settings | **Yes** | `items/`, `trash/`, and `media/` |
 
 On macOS and Windows, `dirs` uses the platform equivalents (Application Support / Local App Data). If a folder cannot be resolved, bkmrk falls back to `.bkmrk/config`, `.bkmrk/cache`, or `.bkmrk/data` in the current working directory.
 
-- **`items/<uuid>.json`** — one bookmark per file, saved atomically (temporary file + rename). Each change only rewrites that bookmark's file. A bookmark is deleted by removing only its JSON file; there is no delete marker.
+- **`items/<uuid>.json`** — one bookmark per file, saved atomically (temporary file + rename). Each change only rewrites that bookmark's file.
+- **`trash/<uuid>.json`** — removed bookmarks, using the same item JSON format with no wrapper file or delete marker. Deleting moves the original item JSON unchanged from `items/` into `trash/`; restoring moves it back. Permanent deletion removes only the trash file, and media cleanup then applies its normal 7-day grace period. Trash entries are synced with the rest of the library.
 - **`media/<sha256>.<ext>`** — local images copied from disk and starter artwork, content-addressed so identical images deduplicate and filenames do not invite sync conflicts. The bookmark stores a library-relative path such as `media/<sha256>.png`.
 - **`<sha256>.<ext>` (cache)** — fetched remote preview images, also content-addressed. The bookmark's `preview_hash` stores the cache filename; on launch bkmrk uses the cached file when present, or refetches if the cache file is missing or corrupt.
 - **Config `settings.json`** — selected theme name, sidebar collapsed state, and the chosen library path. Missing fields fall back to defaults.
@@ -170,15 +173,17 @@ The current item schema version is **1**. Existing files without `schema_version
 
 #### Syncthing conflicts and cleanup
 
-- Sync only the **library folder** (`items/` and `media/`); config and cache are device-local.
-- Syncthing conflict copies matching `*.sync-conflict-<date>-<time>*.json` are detected on load. bkmrk merges each conflict into `<uuid>.json` deterministically: fields come from the record with the newer `updated_at` (equal timestamps tie-break deterministically on canonical content), the winner's `schema_version` and unknown fields are kept, tags are combined, deduplicated, and sorted, and the conflict copy is removed. If the canonical file is missing, a conflict copy is promoted instead of being lost. A merge failure is reported and leaves the affected conflict files untouched.
-- Cleanup runs on **every app launch** after conflicts are merged. Unreferenced cache files and stale temporary files are removed immediately. Unreferenced media files are removed only after a **7-day grace period**, giving other devices and Syncthing time to propagate references. Cleanup timestamps are recorded in `state.json`; cleanup failures appear in the sidebar notice without blocking startup.
+- Sync only the **library folder** (`items/`, `trash/`, and `media/`); config and cache are device-local.
+- Syncthing conflict copies matching `*.sync-conflict-<date>-<time>*.json` are detected on load for both `items/` and `trash/`. bkmrk merges each conflict into `<uuid>.json` deterministically: fields come from the record with the newer `updated_at` (equal timestamps tie-break deterministically on canonical content), the winner's `schema_version` and unknown fields are kept, tags are combined, deduplicated, and sorted, and the conflict copy is removed. If the canonical file is missing, a conflict copy is promoted instead of being lost. A merge failure is reported and leaves the affected conflict files untouched. Folder copy/merge operations also carry `trash/` along, merging colliding UUIDs the same way.
+- Cleanup runs on **every app launch** after conflicts are merged. Unreferenced cache files and stale temporary files are removed immediately. Unreferenced media files are removed only after a **7-day grace period**, giving other devices and Syncthing time to propagate references. Media and cached previews referenced by bookmarks in `trash/` stay protected while the item waits there; after permanent deletion, the existing 7-day media grace period applies. Cleanup timestamps are recorded in `state.json`; cleanup failures appear in the sidebar notice without blocking startup.
+- Newer-schema items in `trash/` are kept read-only: **Restore** is allowed, but **Delete forever** and **Empty trash** skip them so a future bkmrk version can still read their data.
 
 ### Backup, restore, and reset
 
-- **Backup:** close bkmrk and copy the whole library folder (`items/` and `media/`). Copy config `settings.json` too if you want theme/sidebar/library-path preferences; the cache is disposable.
+- **Backup:** close bkmrk and copy the whole library folder (`items/`, `trash/`, and `media/`). Copy config `settings.json` too if you want theme/sidebar/library-path preferences; the cache is disposable.
 - **Restore:** with the app closed, put the backed-up library folder back (or point **Change folder…** at it) and relaunch.
 - **Reset to a fresh shelf:** close the app and delete the library folder (or just its `items/` directory). Relaunch to plant the starter shelf again. Removing bookmarks inside the app leaves `items/` in place, so an intentionally emptied library is **not** replanted. Delete config `settings.json`/`state.json` to reset theme/sidebar state and device state.
+- **Recover a deleted bookmark:** open **Trash** in the sidebar and choose **Restore** (or click **Undo** while the brief banner is still visible). Trash items stay until you permanently delete them, and newer-schema trash items are protected from permanent deletion.
 - **Run one instance at a time:** there is no cross-process lock. Two running copies on the same device can overwrite each other's later autosaves. Syncthing conflict merging handles file-level sync conflicts, not simultaneous edits inside two live app instances.
 
 ### Network and privacy
@@ -220,7 +225,7 @@ The current item schema version is **1**. Existing files without `schema_version
 - `core/src/classify.rs` — URL classification, fallback metadata, and YouTube thumbnail derivation.
 - `core/src/preview.rs` — Open Graph/HTML and FxTwitter JSON parsing.
 - `core/src/store.rs` — in-memory bookmark operations, preview metadata application, and deterministic conflict merge.
-- `src/storage.rs` — `dirs`-based config/cache/library paths, per-item atomic JSON storage, content-addressed media/cache, conflict resolution, folder switching, cleanup, and settings/state files.
+- `src/storage.rs` — `dirs`-based config/cache/library paths, per-item atomic JSON storage, synced Trash/restore, content-addressed media/cache, conflict resolution, folder switching, cleanup, and settings/state files.
 - `src/loader.rs` — reqwest HTTP client, cache-aware image loading, image decoding/resizing/blurring, image and folder pickers.
 - `src/style.rs` / `src/theme.rs` — theme-aware styles and the palette catalog.
 

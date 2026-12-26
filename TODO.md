@@ -145,13 +145,13 @@ Add a **Library** section in Settings showing the current path and a **Change fo
 
 ## 11. Trash and undo
 
-- [ ] Change deletion to move the item JSON unchanged into a synced `trash/` folder inside the library.
-- [ ] Add a Trash view with item count, restore, delete forever, and empty trash actions.
-- [ ] Show a brief Undo action after moving a bookmark to trash.
-- [ ] Exclude trashed items from feed, search, tags, and counts while retaining them for restore.
-- [ ] Keep media referenced by trashed items protected from cleanup; after permanent deletion, allow the existing 7-day media grace period to apply.
-- [ ] Handle sync conflicts in `trash/` without losing entries.
-- [ ] Update README for the `trash/` layout and recovery behavior.
+- [x] Change deletion to move the item JSON unchanged into a synced `trash/` folder inside the library.
+- [x] Add a Trash view with item count, restore, delete forever, and empty trash actions.
+- [x] Show a brief Undo action after moving a bookmark to trash.
+- [x] Exclude trashed items from feed, search, tags, and counts while retaining them for restore.
+- [x] Keep media referenced by trashed items protected from cleanup; after permanent deletion, allow the existing 7-day media grace period to apply.
+- [x] Handle sync conflicts in `trash/` without losing entries.
+- [x] Update README for the `trash/` layout and recovery behavior.
 
 ## 12. Automatic previews switch and manual refresh
 

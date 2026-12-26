@@ -13,6 +13,7 @@ mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration as StdDuration, Instant};
 
 use iced::advanced::widget::{self, Operation, Tree, tree};
 use iced::advanced::{Layout, Shell, layout, mouse, overlay, renderer};
@@ -119,6 +120,12 @@ enum Message {
     MoveLibraryHere,
     CancelLibrarySwitch,
     SelectView(View),
+    OpenTrash,
+    RestoreFromTrash(Uuid),
+    PermanentDeleteFromTrash(Uuid),
+    EmptyTrash,
+    UndoTrash,
+    UndoExpired,
     CycleSort,
     ToggleFavorite(Uuid),
     Delete(Uuid),
@@ -146,6 +153,12 @@ enum Message {
     FontLoaded(Result<(), font::Error>),
 }
 
+struct UndoTrash {
+    id: Uuid,
+    title: String,
+    expires_at: Instant,
+}
+
 struct App {
     library: Library,
     paths: storage::Paths,
@@ -171,6 +184,11 @@ struct App {
     spinner_phase: usize,
     hovered_card: Option<Uuid>,
     pending_delete: Option<Uuid>,
+    trash: Vec<storage::TrashItem>,
+    trash_open: bool,
+    undo_trash: Option<UndoTrash>,
+    pending_trash_delete: Option<Uuid>,
+    pending_empty_trash: bool,
     themes: Vec<Theme>,
     theme_index: usize,
     theme: Theme,
@@ -203,7 +221,11 @@ impl App {
         if let Some(note) = load_note {
             startup_notes.push(note);
         }
-        if let Some(note) = storage::run_startup_cleanup(&paths, &library) {
+        let (trash, trash_note) = storage::load_trash(&paths.library);
+        if let Some(note) = trash_note {
+            startup_notes.push(note);
+        }
+        if let Some(note) = storage::run_startup_cleanup(&paths, &library, &trash) {
             startup_notes.push(note);
         }
         let storage_note = (!startup_notes.is_empty()).then(|| startup_notes.join(" "));
@@ -241,6 +263,11 @@ impl App {
             spinner_phase: 0,
             hovered_card: None,
             pending_delete: None,
+            trash,
+            trash_open: false,
+            undo_trash: None,
+            pending_trash_delete: None,
+            pending_empty_trash: false,
             themes,
             theme_index,
             theme,
@@ -261,8 +288,16 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        if !matches!(&message, Message::Delete(_)) {
-            self.pending_delete = None;
+        if !matches!(&message, Message::UndoExpired) {
+            if !matches!(&message, Message::Delete(_)) {
+                self.pending_delete = None;
+            }
+            if !matches!(&message, Message::PermanentDeleteFromTrash(_)) {
+                self.pending_trash_delete = None;
+            }
+            if !matches!(&message, Message::EmptyTrash) {
+                self.pending_empty_trash = false;
+            }
         }
 
         match message {
@@ -314,12 +349,26 @@ impl App {
             }
             Message::SelectView(view) => {
                 self.view = view;
+                self.trash_open = false;
                 self.show_settings = false;
                 self.settings_notice = None;
                 self.hovered_card = None;
                 self.search.clear();
                 self.search_open = false;
                 self.add_error = None;
+                Task::none()
+            }
+            Message::OpenTrash => {
+                self.trash_open = true;
+                self.show_settings = false;
+                self.settings_notice = None;
+                self.hovered_card = None;
+                self.search.clear();
+                self.search_open = false;
+                self.add_error = None;
+                self.pending_delete = None;
+                self.pending_trash_delete = None;
+                self.pending_empty_trash = false;
                 Task::none()
             }
             Message::ToggleSettings => {
@@ -357,35 +406,39 @@ impl App {
                 Task::none()
             }
             Message::RemoveStarterBookmarks => {
-                let removed = self.library.remove_starters();
-                if removed.is_empty() {
+                let starters: Vec<Bookmark> = self
+                    .library
+                    .bookmarks
+                    .iter()
+                    .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
+                    .cloned()
+                    .collect();
+                if starters.is_empty() {
                     self.settings_notice = Some(String::from("No sample bookmarks left."));
                 } else {
+                    let mut removed = 0;
                     let mut delete_error = None;
-                    for bookmark in &removed {
-                        self.images.remove(&bookmark.id);
-                        self.enriching.remove(&bookmark.id);
-                        self.preview_failed.remove(&bookmark.id);
-                        self.image_versions.remove(&bookmark.id);
-                        self.preview_versions.remove(&bookmark.id);
-                        if self.editing == Some(bookmark.id) {
-                            self.close_add_modal();
+                    for bookmark in starters {
+                        match storage::move_to_trash(&self.paths.library, bookmark.id) {
+                            Ok(()) => {
+                                self.library.remove(bookmark.id);
+                                self.clear_bookmark_state(bookmark.id);
+                                removed += 1;
+                            }
+                            Err(error) => delete_error = Some(error),
                         }
-                        if self.hovered_card == Some(bookmark.id) {
-                            self.hovered_card = None;
-                        }
-                        if let Err(error) =
-                            storage::delete_bookmark(&self.paths.library, bookmark.id)
-                        {
-                            delete_error = Some(error);
+                    }
+                    if removed > 0 {
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note = None;
                         }
                     }
                     self.pending_delete = None;
                     if let Some(error) = delete_error {
                         self.storage_note =
-                            Some(format!("Couldn't remove a sample bookmark: {error}"));
-                    } else {
-                        self.storage_note = None;
+                            Some(format!("Couldn't move a sample bookmark to Trash: {error}"));
                     }
                     let stale_tag =
                         match &self.view {
@@ -397,15 +450,19 @@ impl App {
                     if stale_tag {
                         self.view = View::All;
                     }
-                    let noun = if removed.len() == 1 {
-                        "bookmark"
+                    if removed == 0 {
+                        self.settings_notice =
+                            Some(String::from("No sample bookmarks could be moved to Trash."));
                     } else {
-                        "bookmarks"
-                    };
-                    self.settings_notice = Some(format!(
-                        "Removed {} sample {noun}. Unused sample artwork is removed by a later cleanup, and the shelf is yours.",
-                        removed.len()
-                    ));
+                        let noun = if removed == 1 {
+                            "bookmark"
+                        } else {
+                            "bookmarks"
+                        };
+                        self.settings_notice = Some(format!(
+                            "Moved {removed} sample {noun} to Trash. Restore them from Trash or empty Trash to delete them permanently."
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -539,25 +596,187 @@ impl App {
                 }
                 if self.pending_delete == Some(id) {
                     self.pending_delete = None;
-                    self.library.remove(id);
-                    self.images.remove(&id);
-                    self.enriching.remove(&id);
-                    self.preview_failed.remove(&id);
-                    self.image_versions.remove(&id);
-                    self.preview_versions.remove(&id);
-                    if self.editing == Some(id) {
-                        self.close_add_modal();
-                    }
-                    if self.hovered_card == Some(id) {
-                        self.hovered_card = None;
-                    }
-                    if let Err(error) = storage::delete_bookmark(&self.paths.library, id) {
-                        self.storage_note = Some(format!("Couldn't delete that bookmark: {error}"));
-                    } else {
-                        self.storage_note = None;
+                    let title = self
+                        .library
+                        .find(id)
+                        .map(|bookmark| bookmark.title.clone())
+                        .unwrap_or_default();
+                    match storage::move_to_trash(&self.paths.library, id) {
+                        Ok(()) => {
+                            self.library.remove(id);
+                            self.clear_bookmark_state(id);
+                            if let Some(note) = self.refresh_trash() {
+                                self.storage_note = Some(note);
+                            } else {
+                                self.storage_note = None;
+                            }
+                            self.undo_trash = Some(UndoTrash {
+                                id,
+                                title,
+                                expires_at: Instant::now() + StdDuration::from_secs(6),
+                            });
+                        }
+                        Err(error) => {
+                            self.storage_note =
+                                Some(format!("Couldn't move that bookmark to Trash: {error}"));
+                        }
                     }
                 } else {
                     self.pending_delete = Some(id);
+                }
+                Task::none()
+            }
+            Message::RestoreFromTrash(id) => {
+                self.pending_trash_delete = None;
+                match storage::restore_from_trash(&self.paths.library, id) {
+                    Ok(Some(bookmark)) => {
+                        if self
+                            .undo_trash
+                            .as_ref()
+                            .is_some_and(|undo| undo.id == bookmark.id)
+                        {
+                            self.undo_trash = None;
+                        }
+                        let restored_id = bookmark.id;
+                        self.upsert_bookmark(bookmark);
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note = None;
+                        }
+                        Task::batch(self.queue_bookmark_loads(restored_id))
+                    }
+                    Ok(None) => {
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note =
+                                Some(String::from("That bookmark is no longer in Trash."));
+                        }
+                        Task::none()
+                    }
+                    Err(error) => {
+                        self.storage_note =
+                            Some(format!("Couldn't restore that bookmark: {error}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::PermanentDeleteFromTrash(id) => {
+                if let Some(item) = self
+                    .trash
+                    .iter()
+                    .find(|item| item.bookmark.id == id && item.bookmark.is_read_only())
+                {
+                    let note = read_only_message(&item.bookmark);
+                    self.storage_note = Some(note);
+                    return Task::none();
+                }
+                if self.pending_trash_delete != Some(id) {
+                    self.pending_trash_delete = Some(id);
+                    return Task::none();
+                }
+                self.pending_trash_delete = None;
+                match storage::delete_trash_item(&self.paths.library, id) {
+                    Ok(_) => {
+                        self.trash.retain(|item| item.bookmark.id != id);
+                        if self.undo_trash.as_ref().is_some_and(|undo| undo.id == id) {
+                            self.undo_trash = None;
+                        }
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.storage_note = Some(format!(
+                            "Couldn't permanently delete that bookmark: {error}"
+                        ));
+                    }
+                }
+                Task::none()
+            }
+            Message::EmptyTrash => {
+                if self.trash.is_empty() {
+                    self.pending_empty_trash = false;
+                    return Task::none();
+                }
+                if !self.pending_empty_trash {
+                    self.pending_empty_trash = true;
+                    return Task::none();
+                }
+                self.pending_empty_trash = false;
+                match storage::empty_trash(&self.paths.library) {
+                    Ok(removed) => {
+                        self.undo_trash = None;
+                        let trash_note = self.refresh_trash();
+                        let kept = self.trash.len();
+                        if let Some(note) = trash_note {
+                            self.storage_note = Some(note);
+                        } else if kept > 0 && removed > 0 {
+                            let noun = if kept == 1 { "item" } else { "items" };
+                            self.storage_note = Some(format!(
+                                "Emptied {removed} trashed {}; kept {kept} read-only {noun} for a newer bkmrk version.",
+                                if removed == 1 {
+                                    "bookmark"
+                                } else {
+                                    "bookmarks"
+                                }
+                            ));
+                        } else if kept > 0 {
+                            let noun = if kept == 1 { "item" } else { "items" };
+                            self.storage_note = Some(format!(
+                                "Kept {kept} read-only trash {noun}; update bkmrk to delete them."
+                            ));
+                        } else {
+                            self.storage_note = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.storage_note = Some(format!("Couldn't empty Trash: {error}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::UndoTrash => {
+                let Some(undo) = self.undo_trash.take() else {
+                    return Task::none();
+                };
+                match storage::restore_from_trash(&self.paths.library, undo.id) {
+                    Ok(Some(bookmark)) => {
+                        let restored_id = bookmark.id;
+                        self.upsert_bookmark(bookmark);
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note = None;
+                        }
+                        Task::batch(self.queue_bookmark_loads(restored_id))
+                    }
+                    Ok(None) => {
+                        if let Some(note) = self.refresh_trash() {
+                            self.storage_note = Some(note);
+                        } else {
+                            self.storage_note =
+                                Some(String::from("That bookmark is no longer in Trash."));
+                        }
+                        Task::none()
+                    }
+                    Err(error) => {
+                        self.storage_note =
+                            Some(format!("Couldn't restore that bookmark: {error}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::UndoExpired => {
+                if self
+                    .undo_trash
+                    .as_ref()
+                    .is_some_and(|undo| Instant::now() >= undo.expires_at)
+                {
+                    self.undo_trash = None;
                 }
                 Task::none()
             }
@@ -689,53 +908,56 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let keys = keyboard::listen()
-            .with((self.show_add_modal, self.show_settings))
-            .filter_map(|((modal_open, settings_open), event)| match event {
-                keyboard::Event::KeyPressed { key, modifiers, .. } => {
-                    let search_enabled = !modal_open && !settings_open;
+            .with((self.show_add_modal, self.show_settings, self.trash_open))
+            .filter_map(
+                |((modal_open, settings_open, trash_open), event)| match event {
+                    keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                        let search_enabled = !modal_open && !settings_open && !trash_open;
 
-                    match key {
-                        Key::Character(character)
-                            if search_enabled
-                                && modifiers.command()
-                                && character.as_str().eq_ignore_ascii_case("f") =>
-                        {
-                            Some(Message::FocusSearch)
+                        match key {
+                            Key::Character(character)
+                                if search_enabled
+                                    && modifiers.command()
+                                    && character.as_str().eq_ignore_ascii_case("f") =>
+                            {
+                                Some(Message::FocusSearch)
+                            }
+                            Key::Character(character)
+                                if modifiers.command()
+                                    && character.as_str().eq_ignore_ascii_case("l") =>
+                            {
+                                Some(Message::OpenAddModal)
+                            }
+                            Key::Character(character)
+                                if search_enabled
+                                    && !modifiers.command()
+                                    && !modifiers.alt()
+                                    && character.as_str() == "/" =>
+                            {
+                                Some(Message::FocusSearch)
+                            }
+                            Key::Named(Named::Escape) => Some(Message::Dismiss),
+                            _ => None,
                         }
-                        Key::Character(character)
-                            if modifiers.command()
-                                && character.as_str().eq_ignore_ascii_case("l") =>
-                        {
-                            Some(Message::OpenAddModal)
-                        }
-                        Key::Character(character)
-                            if search_enabled
-                                && !modifiers.command()
-                                && !modifiers.alt()
-                                && character.as_str() == "/" =>
-                        {
-                            Some(Message::FocusSearch)
-                        }
-                        Key::Named(Named::Escape) => Some(Message::Dismiss),
-                        _ => None,
                     }
-                }
-                _ => None,
-            });
+                    _ => None,
+                },
+            );
 
         let loading = !self.enriching.is_empty()
             || self
                 .images
                 .values()
                 .any(|slot| matches!(slot, ImageSlot::Loading));
+        let mut subscriptions = vec![keys];
         if loading {
-            Subscription::batch([
-                keys,
-                time::every(time::milliseconds(90)).map(|_| Message::SpinnerTick),
-            ])
-        } else {
-            keys
+            subscriptions.push(time::every(time::milliseconds(90)).map(|_| Message::SpinnerTick));
         }
+        if self.undo_trash.is_some() {
+            subscriptions
+                .push(time::every(StdDuration::from_millis(500)).map(|_| Message::UndoExpired));
+        }
+        Subscription::batch(subscriptions)
     }
 
     fn reset_add_form(&mut self) {
@@ -795,6 +1017,7 @@ impl App {
         self.library.set_favorite(id, favorite);
 
         self.close_add_modal();
+        self.trash_open = false;
         let keeps_view = matches!(self.view, View::All)
             || matches!(self.view, View::Kind(selected) if selected == kind);
         if !keeps_view {
@@ -950,22 +1173,67 @@ impl App {
             .collect();
         let mut tasks = Vec::new();
         for id in ids {
-            let Some(bookmark) = self.library.find(id) else {
-                continue;
-            };
-            let has_image = bookmark.kind == Kind::Image
-                || bookmark.image_url.is_some()
-                || bookmark.local_image.is_some();
-            let needs_preview =
-                !bookmark.is_read_only() && !bookmark.enriched && bookmark.kind != Kind::Image;
-            if has_image {
-                tasks.push(self.queue_image_load(id));
-            }
-            if needs_preview {
-                tasks.push(self.queue_preview(id));
-            }
+            tasks.extend(self.queue_bookmark_loads(id));
         }
         tasks
+    }
+
+    fn queue_bookmark_loads(&mut self, id: Uuid) -> Vec<Task<Message>> {
+        let Some(bookmark) = self.library.find(id).cloned() else {
+            return Vec::new();
+        };
+        let has_image = bookmark.kind == Kind::Image
+            || bookmark.image_url.is_some()
+            || bookmark.local_image.is_some();
+        let needs_preview =
+            !bookmark.is_read_only() && !bookmark.enriched && bookmark.kind != Kind::Image;
+        let mut tasks = Vec::new();
+        if has_image {
+            tasks.push(self.queue_image_load(id));
+        }
+        if needs_preview {
+            tasks.push(self.queue_preview(id));
+        }
+        tasks
+    }
+
+    fn upsert_bookmark(&mut self, bookmark: Bookmark) {
+        if let Some(existing) = self
+            .library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == bookmark.id)
+        {
+            *existing = bookmark;
+        } else {
+            self.library.bookmarks.push(bookmark);
+        }
+    }
+
+    fn refresh_trash(&mut self) -> Option<String> {
+        let (trash, note) = storage::load_trash(&self.paths.library);
+        self.trash = trash;
+        note
+    }
+
+    fn clear_bookmark_state(&mut self, id: Uuid) {
+        self.images.remove(&id);
+        self.enriching.remove(&id);
+        self.preview_failed.remove(&id);
+        self.image_versions.remove(&id);
+        self.preview_versions.remove(&id);
+        if self.editing == Some(id) {
+            self.close_add_modal();
+        }
+        if self.hovered_card == Some(id) {
+            self.hovered_card = None;
+        }
+        if self.pending_delete == Some(id) {
+            self.pending_delete = None;
+        }
+        if self.pending_trash_delete == Some(id) {
+            self.pending_trash_delete = None;
+        }
     }
 
     fn switch_library(&mut self, target: PathBuf, action: LibrarySwitchAction) -> Task<Message> {
@@ -995,8 +1263,13 @@ impl App {
         self.paths = new_paths;
         self.settings = settings;
         let (library, load_note) = storage::load_or_seed(&self.paths);
+        let (trash, trash_note) = storage::load_trash(&self.paths.library);
         self.library = library;
-        self.storage_note = load_note;
+        self.trash = trash;
+        self.storage_note = match (load_note, trash_note) {
+            (Some(left), Some(right)) => Some(format!("{left} {right}")),
+            (left, right) => left.or(right),
+        };
 
         self.images.clear();
         self.enriching.clear();
@@ -1005,6 +1278,9 @@ impl App {
         self.preview_versions.clear();
         self.hovered_card = None;
         self.pending_delete = None;
+        self.pending_trash_delete = None;
+        self.pending_empty_trash = false;
+        self.undo_trash = None;
         self.search.clear();
         self.search_open = false;
         self.add_error = None;
@@ -1150,8 +1426,9 @@ impl App {
             .iter()
             .filter(|bookmark| bookmark.favorite)
             .count();
+        let trash_count = self.trash.len();
         let active_tag = match &self.view {
-            View::Tag(tag) if on_library => Some(tag.as_str()),
+            View::Tag(tag) if on_library && !self.trash_open => Some(tag.as_str()),
             _ => None,
         };
 
@@ -1163,7 +1440,7 @@ impl App {
                 Icon::LayoutGrid,
                 Some(total),
                 t.accent,
-                on_library && matches!(self.view, View::All),
+                on_library && !self.trash_open && matches!(self.view, View::All),
                 Message::SelectView(View::All),
             ));
             nav = nav.push(nav_item_collapsed(
@@ -1172,8 +1449,17 @@ impl App {
                 Icon::Star,
                 Some(favorites),
                 t.star,
-                on_library && matches!(self.view, View::Favorites),
+                on_library && !self.trash_open && matches!(self.view, View::Favorites),
                 Message::SelectView(View::Favorites),
+            ));
+            nav = nav.push(nav_item_collapsed(
+                t,
+                String::from("Trash"),
+                Icon::Trash,
+                Some(trash_count),
+                t.danger,
+                on_library && self.trash_open,
+                Message::OpenTrash,
             ));
             nav = nav.push(space().height(8).boxed());
             for kind in Kind::ALL {
@@ -1189,7 +1475,9 @@ impl App {
                     kind_icon(kind),
                     Some(count),
                     t.kind_accent(kind),
-                    on_library && matches!(&self.view, View::Kind(selected) if *selected == kind),
+                    on_library
+                        && !self.trash_open
+                        && matches!(&self.view, View::Kind(selected) if *selected == kind),
                     Message::SelectView(View::Kind(kind)),
                 ));
             }
@@ -1201,7 +1489,7 @@ impl App {
                 Icon::LayoutGrid,
                 Some(total),
                 t.accent,
-                on_library && matches!(self.view, View::All),
+                on_library && !self.trash_open && matches!(self.view, View::All),
                 Message::SelectView(View::All),
             ));
             nav = nav.push(nav_item(
@@ -1210,8 +1498,17 @@ impl App {
                 Icon::Star,
                 Some(favorites),
                 t.star,
-                on_library && matches!(self.view, View::Favorites),
+                on_library && !self.trash_open && matches!(self.view, View::Favorites),
                 Message::SelectView(View::Favorites),
+            ));
+            nav = nav.push(nav_item(
+                t,
+                String::from("Trash"),
+                Icon::Trash,
+                Some(trash_count),
+                t.danger,
+                on_library && self.trash_open,
+                Message::OpenTrash,
             ));
             nav = nav.push(space().height(10).boxed());
             nav = nav.push(section_label("TYPES", t));
@@ -1229,7 +1526,9 @@ impl App {
                     kind_icon(kind),
                     Some(count),
                     t.kind_accent(kind),
-                    on_library && matches!(&self.view, View::Kind(selected) if *selected == kind),
+                    on_library
+                        && !self.trash_open
+                        && matches!(&self.view, View::Kind(selected) if *selected == kind),
                     Message::SelectView(View::Kind(kind)),
                 ));
             }
@@ -1443,24 +1742,39 @@ impl App {
             return self.settings_view();
         }
 
-        let top = container(self.toolbar()).width(Length::Fill).padding(pad(
-            TOOLBAR_TOP,
-            28.0,
-            12.0,
-            28.0,
-        ));
-
-        let feed = container(self.feed())
+        let top_row = if self.trash_open {
+            self.trash_header()
+        } else {
+            self.toolbar()
+        };
+        let top: Element<'_, Message> = container(top_row)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(pad(0.0, 28.0, 24.0, 28.0));
-
-        let base = column![top, feed]
-            .width(Length::Fill)
-            .height(Length::Fill)
+            .padding(pad(TOOLBAR_TOP, 28.0, 12.0, 28.0))
             .boxed();
 
-        if !self.search_open {
+        let mut layout = column![top].width(Length::Fill).height(Length::Fill);
+        if let Some(undo) = &self.undo_trash {
+            layout = layout.push(
+                container(self.undo_banner(undo))
+                    .width(Length::Fill)
+                    .padding(pad(0.0, 28.0, 12.0, 28.0))
+                    .boxed(),
+            );
+        }
+
+        let feed: Element<'_, Message> = container(if self.trash_open {
+            self.trash_feed()
+        } else {
+            self.feed()
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(pad(0.0, 28.0, 24.0, 28.0))
+        .boxed();
+
+        let base = layout.push(feed).boxed();
+
+        if self.trash_open || !self.search_open {
             return base;
         }
 
@@ -1484,9 +1798,303 @@ impl App {
             .boxed()
     }
 
+    fn undo_banner<'a>(&'a self, undo: &'a UndoTrash) -> Element<'a, Message> {
+        let t = self.tones;
+        container(
+            row![
+                icon(Icon::Trash, 15.0, t.text_soft),
+                text(format!("Moved “{}” to Trash.", shorten(&undo.title, 54)))
+                    .size(13)
+                    .color(t.text),
+                space::horizontal(),
+                button(button_content(
+                    row![
+                        icon(Icon::RotateCcw, 13.0, t.accent),
+                        text("Undo").size(13).font(bold()).color(t.accent),
+                    ]
+                    .spacing(6)
+                    .align_y(Center),
+                    32.0,
+                ))
+                .on_press(Message::UndoTrash)
+                .height(32)
+                .padding([0, 12])
+                .style(style::secondary_button),
+            ]
+            .spacing(9)
+            .align_y(Center)
+            .width(Length::Fill),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(style::notice(t.accent.scale_alpha(0.10)))
+        .boxed()
+    }
+
+    fn trash_header(&self) -> Element<'_, Message> {
+        let t = self.tones;
+        let count = self.trash.len();
+        let noun = if count == 1 { "item" } else { "items" };
+        let empty_button: Element<'_, Message> = if count == 0 {
+            button(button_content(
+                row![
+                    icon(Icon::Trash, 15.0, t.text_faint),
+                    text("Empty trash").size(13).color(t.text_faint),
+                ]
+                .spacing(7)
+                .align_y(Center),
+                CONTROL_HEIGHT,
+            ))
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::secondary_button)
+            .boxed()
+        } else {
+            let label = if self.pending_empty_trash {
+                "Click again to empty"
+            } else {
+                "Empty trash"
+            };
+            button(button_content(
+                row![
+                    icon(Icon::Trash, 15.0, t.danger),
+                    text(label).size(13).font(bold()).color(t.danger),
+                ]
+                .spacing(7)
+                .align_y(Center),
+                CONTROL_HEIGHT,
+            ))
+            .on_press(Message::EmptyTrash)
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::danger_action_button)
+            .boxed()
+        };
+
+        row![
+            container(icon(Icon::Trash, 18.0, t.danger))
+                .center(38)
+                .style(style::round(t.danger.scale_alpha(0.14))),
+            column![
+                text("Trash").size(20).font(bold()).color(t.text),
+                text(format!(
+                    "{count} {noun} · restore or delete forever; items stay until you purge them"
+                ))
+                .size(11)
+                .color(t.text_muted),
+            ]
+            .spacing(1),
+            space::horizontal(),
+            empty_button,
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill)
+        .height(CONTROL_HEIGHT)
+        .boxed()
+    }
+
+    fn trash_feed(&self) -> Element<'_, Message> {
+        let t = self.tones;
+        if self.trash.is_empty() {
+            return container(
+                column![
+                    container(icon(Icon::Trash, 30.0, t.accent))
+                        .center(72)
+                        .style(style::round(t.accent.scale_alpha(0.14))),
+                    text("Trash is empty").size(22).font(bold()).color(t.text),
+                    text(
+                        "Removed bookmarks wait here until you restore them or delete them forever."
+                    )
+                    .size(14)
+                    .line_height(1.4)
+                    .color(t.text_muted),
+                    space().height(4),
+                    button(
+                        text("Back to bookmarks")
+                            .size(13)
+                            .font(bold())
+                            .color(t.on_accent),
+                    )
+                    .on_press(Message::SelectView(View::All))
+                    .padding([9, 14])
+                    .style(style::primary_button),
+                ]
+                .align_x(Center)
+                .spacing(9)
+                .width(Length::Fixed(440.0)),
+            )
+            .center(Length::Fill)
+            .padding(40)
+            .boxed();
+        }
+
+        let mut rows = column![].spacing(12).width(Length::Fill);
+        for item in &self.trash {
+            rows = rows.push(self.trash_row(item));
+        }
+        scrollable(container(rows).padding(pad(0.0, 4.0, 24.0, 2.0)))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .direction(style::scroll_direction())
+            .style(style::scrollable_style)
+            .boxed()
+    }
+
+    fn trash_row<'a>(&'a self, item: &'a storage::TrashItem) -> Element<'a, Message> {
+        let t = self.tones;
+        let bookmark = &item.bookmark;
+        let id = bookmark.id;
+        let accent = t.kind_accent(bookmark.kind);
+        let read_only = bookmark.is_read_only();
+        let pending_delete = self.pending_trash_delete == Some(id);
+        let trashed: chrono::DateTime<chrono::Utc> = item.trashed_at.into();
+        let trashed_label = format!("Trashed {}", trashed.format("%Y-%m-%d %H:%M UTC"));
+
+        let mut title_row = row![bounded_text(
+            shorten(&bookmark.title, 84),
+            16.0,
+            1.2,
+            1,
+            t.text,
+            Length::Fill,
+            true,
+        )]
+        .spacing(8)
+        .align_y(Center)
+        .width(Length::Fill);
+        if read_only {
+            title_row = title_row.push(
+                container(
+                    text(format!("Read-only · v{}", bookmark.schema_version))
+                        .size(10)
+                        .font(bold())
+                        .color(t.danger),
+                )
+                .padding([3, 7])
+                .style(style::pill(t.danger.scale_alpha(0.14)))
+                .boxed(),
+            );
+        }
+
+        let mut details = column![
+            title_row,
+            bounded_text(
+                shorten(&bookmark.description, 150),
+                12.0,
+                1.35,
+                2,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
+            row![
+                kind_badge(t, bookmark.kind),
+                text(shorten(&bookmark.site, 28))
+                    .size(11)
+                    .color(t.text_muted),
+                text("·").size(11).color(t.text_faint),
+                text(compact_url(&bookmark.url))
+                    .size(11)
+                    .color(t.text_faint),
+                text("·").size(11).color(t.text_faint),
+                text(trashed_label).size(11).color(t.text_faint),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+        if !bookmark.tags.is_empty() {
+            let tags = bookmark
+                .tags
+                .iter()
+                .take(4)
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            details = details.push(text(tags).size(11).color(t.text_faint).boxed());
+        }
+
+        let restore_button = button(button_content(
+            row![
+                icon(Icon::RotateCcw, 14.0, t.accent),
+                text("Restore").size(13).font(bold()).color(t.accent),
+            ]
+            .spacing(7)
+            .align_y(Center),
+            CONTROL_HEIGHT,
+        ))
+        .on_press(Message::RestoreFromTrash(id))
+        .height(CONTROL_HEIGHT)
+        .padding([0, 14])
+        .style(style::secondary_button);
+
+        let delete_button: Element<'a, Message> = if read_only {
+            button(button_content(
+                row![
+                    icon(Icon::Trash, 14.0, t.text_faint),
+                    text("Delete forever").size(13).color(t.text_faint),
+                ]
+                .spacing(7)
+                .align_y(Center),
+                CONTROL_HEIGHT,
+            ))
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::secondary_button)
+            .boxed()
+        } else {
+            button(button_content(
+                row![
+                    icon(Icon::Trash, 14.0, t.danger),
+                    text(if pending_delete {
+                        "Delete forever?"
+                    } else {
+                        "Delete forever"
+                    })
+                    .size(13)
+                    .font(bold())
+                    .color(t.danger),
+                ]
+                .spacing(7)
+                .align_y(Center),
+                CONTROL_HEIGHT,
+            ))
+            .on_press(Message::PermanentDeleteFromTrash(id))
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::danger_action_button)
+            .boxed()
+        };
+
+        container(
+            row![
+                container(icon(kind_icon(bookmark.kind), 18.0, accent))
+                    .center(40)
+                    .style(style::round(accent.scale_alpha(0.14))),
+                details,
+                restore_button,
+                delete_button,
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .width(Length::Fill),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(style::panel)
+        .boxed()
+    }
+
     fn settings_view(&self) -> Element<'_, Message> {
         let t = self.tones;
-        let starters = self.library.starter_count();
+        let starters = self
+            .library
+            .bookmarks
+            .iter()
+            .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
+            .count();
         let total = self.library.bookmarks.len();
 
         let back = button(
@@ -1562,7 +2170,7 @@ impl App {
 
         let mut folder_body = column![
             text(
-                "Your bookmark records and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
+                "Your bookmark records, Trash, and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
             )
             .size(12)
             .line_height(1.4)
@@ -1660,7 +2268,7 @@ impl App {
 
         let mut library_body = column![
             text(
-                "bkmrk planted a starter shelf on first launch. Removing the samples deletes their bookmark records; unused sample artwork is removed by a later cleanup, and bookmarks you added are never touched."
+                "bkmrk planted a starter shelf on first launch. Removing the samples moves their bookmark records to Trash, where you can restore them or empty Trash to delete them permanently; unused sample artwork is removed by a later cleanup, and bookmarks you added are never touched."
             )
             .size(12)
             .line_height(1.4)
@@ -3618,6 +4226,7 @@ enum Icon {
     SearchX,
     Eye,
     Pencil,
+    RotateCcw,
 }
 
 fn kind_icon(kind: Kind) -> Icon {
@@ -3668,6 +4277,7 @@ fn icon(kind: Icon, size: f32, color: Color) -> Element<'static, Message> {
         Icon::SearchX => lucide::search_x::<Theme>(),
         Icon::Eye => lucide::eye::<Theme>(),
         Icon::Pencil => lucide::pencil::<Theme>(),
+        Icon::RotateCcw => lucide::rotate_ccw::<Theme>(),
     };
 
     glyph.size(size).line_height(1.0).color(color).boxed()
