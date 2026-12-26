@@ -14,6 +14,16 @@ fn default_schema_version() -> u32 {
     1
 }
 
+/// Outcome of the most recent background metadata fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrichStatus {
+    /// Metadata was fetched successfully (or the source needs no fetch).
+    Done,
+    /// The fetch failed and should be retried on a later launch.
+    Failed,
+}
+
 /// The shape a saved link takes when it is unpacked in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,9 +155,16 @@ pub struct Bookmark {
     /// Compact engagement or reading-time summary.
     #[serde(default)]
     pub stats: Option<String>,
-    /// Whether a metadata fetch has been attempted for this bookmark.
+    /// Whether a metadata fetch has succeeded for this bookmark.
+    ///
+    /// Legacy files only have this boolean: `true` means complete, `false`
+    /// means fetch. New files also record [`Bookmark::enrich_status`].
     #[serde(default)]
     pub enriched: bool,
+    /// Outcome of the most recent fetch, used to retry failures. Older files
+    /// have no status and keep their `enriched` behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrich_status: Option<EnrichStatus>,
     /// Whether the user supplied a custom title that previews must not overwrite.
     #[serde(default)]
     pub title_is_custom: bool,
@@ -163,6 +180,17 @@ impl Bookmark {
     /// Whether this item was written by a newer schema than this build understands.
     pub fn is_read_only(&self) -> bool {
         self.schema_version > CURRENT_SCHEMA_VERSION
+    }
+
+    /// Whether preview completion is recorded (success, including legacy files).
+    pub fn preview_is_complete(&self) -> bool {
+        matches!(self.enrich_status, Some(EnrichStatus::Done))
+            || (self.enrich_status.is_none() && self.enriched)
+    }
+
+    /// Whether this bookmark should queue a background metadata fetch.
+    pub fn needs_preview(&self) -> bool {
+        !self.is_read_only() && self.kind != Kind::Image && !self.preview_is_complete()
     }
 }
 

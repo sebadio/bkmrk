@@ -269,12 +269,20 @@ fn matches_search(bookmark: &Bookmark, terms: &[Term]) -> bool {
             .iter()
             .any(|bookmark_tag| bookmark_tag.eq_ignore_ascii_case(tag)),
         Term::Site(value) => {
-            host == *value || host.ends_with(&format!(".{value}")) || site.contains(value.as_str())
+            host == *value || host.ends_with(&format!(".{value}")) || label_matches(&site, value)
         }
         Term::Kind(kind) => bookmark.kind == *kind,
         Term::Favorite => bookmark.favorite,
         Term::Impossible => false,
     })
+}
+
+fn label_matches(label: &str, value: &str) -> bool {
+    label == value
+        || label
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| word.starts_with(value))
 }
 
 fn url_host(url: &str) -> String {
@@ -423,5 +431,130 @@ mod tests {
         );
         assert_eq!(combined.len(), 1);
         assert_eq!(combined[0].kind, Kind::Tweet);
+    }
+
+    #[test]
+    fn site_label_matching_is_word_prefix_or_exact() {
+        let mut library = library();
+        let labeled = library.add_url("https://example.com/news/launch").unwrap();
+        library
+            .bookmarks
+            .iter_mut()
+            .find(|bookmark| bookmark.id == labeled.id)
+            .unwrap()
+            .site = String::from("The Digital Times");
+        let github = library.add_url("https://github.com/iced-rs/iced").unwrap();
+
+        let digital = select(&library.bookmarks, &View::All, "site:dig", Sort::Newest);
+        assert_eq!(digital.len(), 1);
+        assert_eq!(digital[0].id, labeled.id);
+
+        let mid_word = select(&library.bookmarks, &View::All, "site:ital", Sort::Newest);
+        assert!(mid_word.is_empty());
+
+        let git = select(&library.bookmarks, &View::All, "site:git", Sort::Newest);
+        assert_eq!(git.len(), 1);
+        assert_eq!(git[0].id, github.id);
+
+        let host = select(
+            &library.bookmarks,
+            &View::All,
+            "site:github.com",
+            Sort::Newest,
+        );
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].id, github.id);
+
+        let unknown = select(
+            &library.bookmarks,
+            &View::All,
+            "site:missing.example",
+            Sort::Newest,
+        );
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn impossible_terms_match_nothing() {
+        let library = library();
+        for query in [
+            "is:missing",
+            "type:bogus",
+            "is:favorite type:video",
+            "site:missing.example",
+        ] {
+            let visible = select(&library.bookmarks, &View::All, query, Sort::Newest);
+            assert!(visible.is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn oldest_and_type_sorts_use_timestamps_kinds_and_titles() {
+        let mut library = Library::new();
+        let article_z = library
+            .add_url("https://example.com/blog/zeta-article")
+            .unwrap();
+        let tweet = library.add_url("https://x.com/jack/status/20").unwrap();
+        let link = library.add_url("https://example.com/plain").unwrap();
+        let article_a = library
+            .add_url("https://example.com/blog/alpha-article")
+            .unwrap();
+
+        for (id, title, created_at) in [
+            (&article_z, "Zeta Article", "2024-01-02T00:00:00.000Z"),
+            (&tweet, "Beta Tweet", "2024-01-01T00:00:00.000Z"),
+            (&link, "Alpha Link", "2024-01-03T00:00:00.000Z"),
+            (&article_a, "Alpha Article", "2024-01-04T00:00:00.000Z"),
+        ] {
+            let bookmark = library
+                .bookmarks
+                .iter_mut()
+                .find(|bookmark| bookmark.id == id.id)
+                .unwrap();
+            bookmark.title = String::from(title);
+            bookmark.created_at = String::from(created_at);
+        }
+
+        let oldest = select(&library.bookmarks, &View::All, "", Sort::Oldest);
+        let oldest_titles: Vec<&str> = oldest
+            .iter()
+            .map(|bookmark| bookmark.title.as_str())
+            .collect();
+        assert_eq!(
+            oldest_titles,
+            vec!["Beta Tweet", "Zeta Article", "Alpha Link", "Alpha Article"]
+        );
+
+        let by_type = select(&library.bookmarks, &View::All, "", Sort::Type);
+        let type_titles: Vec<(&str, Kind)> = by_type
+            .iter()
+            .map(|bookmark| (bookmark.title.as_str(), bookmark.kind))
+            .collect();
+        assert_eq!(
+            type_titles,
+            vec![
+                ("Beta Tweet", Kind::Tweet),
+                ("Alpha Article", Kind::Article),
+                ("Zeta Article", Kind::Article),
+                ("Alpha Link", Kind::Link),
+            ]
+        );
+    }
+
+    #[test]
+    fn unterminated_quotes_are_treated_as_phrases() {
+        assert_eq!(
+            lex_search("\"quiet software"),
+            vec![Lexeme::Phrase(String::from("quiet software"))]
+        );
+        let library = library();
+        let visible = select(
+            &library.bookmarks,
+            &View::All,
+            "\"quiet software",
+            Sort::Newest,
+        );
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].title, "A Quiet Software");
     }
 }

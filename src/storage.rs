@@ -1501,6 +1501,7 @@ mod tests {
             meta: None,
             stats: None,
             enriched: true,
+            enrich_status: Some(crate::core::bookmark::EnrichStatus::Done),
             title_is_custom: false,
             starter: false,
             extra: BTreeMap::new(),

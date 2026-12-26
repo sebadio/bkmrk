@@ -187,46 +187,518 @@ pub fn bare_host(host: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostMatch {
+    Exact(&'static str),
+    /// Match the domain itself or any subdomain of it.
+    Domain(&'static str),
+    Prefix(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    Video,
+    DirectImage,
+    Manga,
+    Article,
+}
+
+struct HostRule {
+    matcher: HostMatch,
+    label: Option<&'static str>,
+    kind: Option<HostKind>,
+}
+
+/// Single source of truth for known hosts, their display labels, and their
+/// default kind hints. Path-qualified rules (such as Pixiv Comic) add to a
+/// host's kind in the classifier below.
+const HOST_RULES: &[HostRule] = &[
+    HostRule {
+        matcher: HostMatch::Domain("x.com"),
+        label: Some("X / Twitter"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("twitter.com"),
+        label: Some("X / Twitter"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("youtube.com"),
+        label: Some("YouTube"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("youtube-nocookie.com"),
+        label: Some("YouTube"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("youtu.be"),
+        label: Some("YouTube"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("vimeo.com"),
+        label: Some("Vimeo"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("twitch.tv"),
+        label: Some("Twitch"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("tiktok.com"),
+        label: Some("TikTok"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("bilibili.com"),
+        label: Some("Bilibili"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("streamable.com"),
+        label: Some("Streamable"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("rumble.com"),
+        label: Some("Rumble"),
+        kind: Some(HostKind::Video),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("github.com"),
+        label: Some("GitHub"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("github.io"),
+        label: Some("GitHub Pages"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("reddit.com"),
+        label: Some("Reddit"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("unsplash.com"),
+        label: Some("Unsplash"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Exact("images.unsplash.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("pexels.com"),
+        label: Some("Pexels"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Exact("images.pexels.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("imgur.com"),
+        label: Some("Imgur"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Exact("i.imgur.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("pbs.twimg.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("cdn.pixabay.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("media.giphy.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("media.tenor.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("i.redd.it"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("preview.redd.it"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Exact("cdn.discordapp.com"),
+        label: None,
+        kind: Some(HostKind::DirectImage),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("wikipedia.org"),
+        label: Some("Wikipedia"),
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("medium.com"),
+        label: Some("Medium"),
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("substack.com"),
+        label: Some("Substack"),
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("dev.to"),
+        label: Some("DEV"),
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("dribbble.com"),
+        label: Some("Dribbble"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("behance.net"),
+        label: Some("Behance"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("pinterest.com"),
+        label: Some("Pinterest"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("instagram.com"),
+        label: Some("Instagram"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("spotify.com"),
+        label: Some("Spotify"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("bandcamp.com"),
+        label: Some("Bandcamp"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("pixiv.net"),
+        label: Some("Pixiv"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("artstation.com"),
+        label: Some("ArtStation"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("goodreads.com"),
+        label: Some("Goodreads"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("letterboxd.com"),
+        label: Some("Letterboxd"),
+        kind: None,
+    },
+    HostRule {
+        matcher: HostMatch::Domain("nytimes.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("theverge.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("arstechnica.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("wired.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("theguardian.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("hashnode.dev"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("css-tricks.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("smashingmagazine.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("stephango.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("paulgraham.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("every.to"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("aeon.co"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("longreads.com"),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Prefix("blog."),
+        label: None,
+        kind: Some(HostKind::Article),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangadex.org"),
+        label: Some("MangaDex"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangadex.to"),
+        label: Some("MangaDex"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangaplus.shueisha.co.jp"),
+        label: Some("MANGA Plus"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("viz.com"),
+        label: Some("VIZ"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("shonenjump.com"),
+        label: Some("Shonen Jump"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("webtoons.com"),
+        label: Some("WEBTOON"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("tapas.io"),
+        label: Some("Tapas"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("comikey.com"),
+        label: Some("Comikey"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("bookwalker.jp"),
+        label: Some("BookWalker"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("kodansha.us"),
+        label: Some("Kodansha"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("yenpress.com"),
+        label: Some("Yen Press"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("sevenseasentertainment.com"),
+        label: Some("Seven Seas"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangakakalot.com"),
+        label: Some("MangaKakalot"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("manganato.com"),
+        label: Some("Manganato"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangapark.com"),
+        label: Some("MangaPark"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangapark.net"),
+        label: Some("MangaPark"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangareader.net"),
+        label: Some("MangaReader"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangabat.com"),
+        label: Some("MangaBat"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("mangasee123.com"),
+        label: Some("MangaSee"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("asuracomic.net"),
+        label: Some("Asura Scans"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("asurascans.com"),
+        label: Some("Asura Scans"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("reaperscans.com"),
+        label: Some("Reaper Scans"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("flamescans.org"),
+        label: Some("Flame Scans"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("shonenjumpplus.com"),
+        label: Some("Shonen Jump+"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("tonarinoyj.jp"),
+        label: Some("Tonari no Young Jump"),
+        kind: Some(HostKind::Manga),
+    },
+    HostRule {
+        matcher: HostMatch::Domain("youngjump.jp"),
+        label: Some("Young Jump"),
+        kind: Some(HostKind::Manga),
+    },
+];
+
+fn host_matches(bare: &str, matcher: HostMatch) -> bool {
+    match matcher {
+        HostMatch::Exact(host) => bare == host,
+        HostMatch::Domain(domain) => {
+            bare == domain
+                || bare
+                    .strip_suffix(domain)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        }
+        HostMatch::Prefix(prefix) => bare.starts_with(prefix),
+    }
+}
+
+fn rule_for_kind(host: &str, kind: HostKind) -> Option<&'static HostRule> {
+    let bare = bare_host(host);
+    HOST_RULES
+        .iter()
+        .find(|rule| rule.kind == Some(kind) && host_matches(bare, rule.matcher))
+}
+
+fn host_has_kind(host: &str, kind: HostKind) -> bool {
+    rule_for_kind(host, kind).is_some()
+}
+
+fn host_kind_label(host: &str, kind: HostKind) -> Option<&'static str> {
+    rule_for_kind(host, kind).and_then(|rule| rule.label)
+}
+
+fn known_host(host: &str) -> bool {
+    let bare = bare_host(host);
+    HOST_RULES
+        .iter()
+        .any(|rule| host_matches(bare, rule.matcher))
+}
+
 /// A friendly source name for a host.
 pub fn site_label(host: &str) -> String {
     let bare = bare_host(host);
-    let known = match bare {
-        "github.com" => Some("GitHub"),
-        "x.com" | "twitter.com" | "mobile.x.com" | "mobile.twitter.com" => Some("X / Twitter"),
-        "youtube.com" | "m.youtube.com" | "youtu.be" => Some("YouTube"),
-        "vimeo.com" => Some("Vimeo"),
-        "twitch.tv" => Some("Twitch"),
-        "tiktok.com" => Some("TikTok"),
-        "reddit.com" | "old.reddit.com" => Some("Reddit"),
-        "unsplash.com" | "images.unsplash.com" => Some("Unsplash"),
-        "pexels.com" | "images.pexels.com" => Some("Pexels"),
-        "imgur.com" | "i.imgur.com" => Some("Imgur"),
-        "wikipedia.org" | "en.wikipedia.org" => Some("Wikipedia"),
-        "medium.com" => Some("Medium"),
-        "substack.com" => Some("Substack"),
-        "dev.to" => Some("DEV"),
-        "dribbble.com" => Some("Dribbble"),
-        "behance.net" => Some("Behance"),
-        "pinterest.com" => Some("Pinterest"),
-        "instagram.com" => Some("Instagram"),
-        "spotify.com" | "open.spotify.com" => Some("Spotify"),
-        "bandcamp.com" => Some("Bandcamp"),
-        "pixiv.net" => Some("Pixiv"),
-        "artstation.com" => Some("ArtStation"),
-        "goodreads.com" => Some("Goodreads"),
-        "letterboxd.com" => Some("Letterboxd"),
-        _ if bare.ends_with(".substack.com") => Some("Substack"),
-        _ if bare.ends_with(".medium.com") => Some("Medium"),
-        _ if bare.ends_with(".github.io") => Some("GitHub Pages"),
-        _ => None,
-    };
+    let known = HOST_RULES
+        .iter()
+        .filter(|rule| host_matches(bare, rule.matcher))
+        .find_map(|rule| rule.label);
 
     known.map_or_else(|| bare.to_string(), str::to_string)
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Turn a URL slug or filename into a readable headline.
 pub fn humanize_slug(raw: &str) -> Option<String> {
-    let without_extension = match raw.rsplit_once('.') {
+    let decoded = percent_decode(raw);
+    let without_extension = match decoded.rsplit_once('.') {
         Some((base, extension))
             if !base.is_empty()
                 && extension.len() <= 5
@@ -234,13 +706,13 @@ pub fn humanize_slug(raw: &str) -> Option<String> {
         {
             base
         }
-        _ => raw,
+        _ => decoded.as_str(),
     };
 
     let cleaned: String = without_extension
         .chars()
         .map(|character| {
-            if character.is_ascii_alphanumeric() {
+            if character.is_alphanumeric() {
                 character
             } else {
                 ' '
@@ -260,7 +732,7 @@ pub fn humanize_slug(raw: &str) -> Option<String> {
 
     let mut title = String::new();
     for (index, word) in words.iter().enumerate() {
-        let lower = word.to_ascii_lowercase();
+        let lower: String = word.chars().flat_map(char::to_lowercase).collect();
         let is_stopword = matches!(
             lower.as_str(),
             "a" | "an" | "and" | "at" | "by" | "for" | "in" | "of" | "on" | "the" | "to" | "with"
@@ -284,9 +756,10 @@ pub fn humanize_slug(raw: &str) -> Option<String> {
 }
 
 fn looks_like_identifier(word: &str) -> bool {
+    let char_count = word.chars().count();
     let digit_count = word.chars().filter(char::is_ascii_digit).count();
-    let all_digits = digit_count == word.chars().count();
-    (all_digits && word.len() >= 4) || (word.len() >= 8 && digit_count >= 2)
+    let all_digits = digit_count == char_count;
+    (all_digits && char_count >= 4) || (char_count >= 8 && digit_count >= 2)
 }
 
 fn truncate_at_word(text: &str, limit: usize) -> String {
@@ -365,37 +838,79 @@ fn parse_tweet_target(url: &Url) -> Option<(Option<String>, String)> {
     Some((handle, status_id.to_string()))
 }
 
-fn manga_site<'a>(host: &str, path: &str) -> Option<&'a str> {
+fn manga_site(host: &str, path: &str) -> Option<&'static str> {
     let bare = bare_host(host);
-    match bare {
-        "mangadex.org" | "mangadex.to" => Some("MangaDex"),
-        "mangaplus.shueisha.co.jp" => Some("MANGA Plus"),
-        "viz.com" => Some("VIZ"),
-        "shonenjump.com" => Some("Shonen Jump"),
-        "webtoons.com" | "m.webtoons.com" => Some("WEBTOON"),
-        "tapas.io" => Some("Tapas"),
-        "comikey.com" => Some("Comikey"),
-        "bookwalker.jp" | "global.bookwalker.jp" => Some("BookWalker"),
-        "kodansha.us" => Some("Kodansha"),
-        "yenpress.com" => Some("Yen Press"),
-        "sevenseasentertainment.com" => Some("Seven Seas"),
-        "mangakakalot.com" => Some("MangaKakalot"),
-        "manganato.com" => Some("Manganato"),
-        "mangapark.com" | "mangapark.net" => Some("MangaPark"),
-        "mangareader.net" => Some("MangaReader"),
-        "mangabat.com" => Some("MangaBat"),
-        "mangasee123.com" => Some("MangaSee"),
-        "asuracomic.net" | "asurascans.com" => Some("Asura Scans"),
-        "reaperscans.com" => Some("Reaper Scans"),
-        "flamescans.org" => Some("Flame Scans"),
-        "shonenjumpplus.com" => Some("Shonen Jump+"),
-        "tonarinoyj.jp" => Some("Tonari no Young Jump"),
-        "youngjump.jp" => Some("Young Jump"),
-        "pixiv.net" if path.starts_with("/comic/") => Some("Pixiv Comic"),
-        _ if bare == "crunchyroll.com" && path.starts_with("/manga") => Some("Crunchyroll Manga"),
-        _ if path.starts_with("/manga/") || path.starts_with("/comics/") => Some("Manga"),
-        _ => None,
+    if host_matches(bare, HostMatch::Domain("pixiv.net")) && path.starts_with("/comic/") {
+        return Some("Pixiv Comic");
     }
+    if host_matches(bare, HostMatch::Domain("crunchyroll.com")) && path.starts_with("/manga") {
+        return Some("Crunchyroll Manga");
+    }
+    if let Some(label) = host_kind_label(host, HostKind::Manga) {
+        return Some(label);
+    }
+
+    // Unknown hosts with a manga-shaped path are a heuristic fallback only:
+    // known hosts from the unified table keep their video/article/image kind,
+    // and the segment after `/manga/` or `/comics/` must look like a title or
+    // chapter slug rather than a section, date, or other non-title segment.
+    if known_host(host) {
+        return None;
+    }
+    if manga_path_slug(path).is_some() {
+        return Some("Manga");
+    }
+    None
+}
+
+fn manga_path_slug(path: &str) -> Option<&str> {
+    for prefix in ["/manga/", "/comics/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            let segment = rest.split('/').next().unwrap_or("");
+            if looks_like_title_slug(segment) {
+                return Some(segment);
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_title_slug(segment: &str) -> bool {
+    let decoded = percent_decode(segment);
+    let count = decoded.chars().count();
+    if !(2..=160).contains(&count) {
+        return false;
+    }
+    if !decoded.chars().any(char::is_alphabetic) {
+        return false;
+    }
+    if !decoded
+        .chars()
+        .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | '\''))
+    {
+        return false;
+    }
+    let lower = decoded.to_lowercase();
+    !matches!(
+        lower.as_str(),
+        "index"
+            | "index.html"
+            | "news"
+            | "latest"
+            | "articles"
+            | "article"
+            | "blog"
+            | "posts"
+            | "all"
+            | "list"
+            | "search"
+            | "tag"
+            | "tags"
+            | "category"
+            | "categories"
+            | "manga"
+            | "comics"
+    )
 }
 
 fn manga_title_and_meta(url: &Url, host: &str, site: &str) -> (String, Option<String>) {
@@ -520,21 +1035,7 @@ fn is_image_url(url: &Url, host: &str) -> bool {
         return true;
     }
 
-    let bare = bare_host(host);
-    let direct_host = matches!(
-        bare,
-        "images.unsplash.com"
-            | "images.pexels.com"
-            | "i.imgur.com"
-            | "pbs.twimg.com"
-            | "cdn.pixabay.com"
-            | "media.giphy.com"
-            | "media.tenor.com"
-            | "i.redd.it"
-            | "preview.redd.it"
-            | "cdn.discordapp.com"
-    );
-    if direct_host && url.path().len() > 1 {
+    if host_has_kind(host, HostKind::DirectImage) && url.path().len() > 1 {
         return true;
     }
 
@@ -558,17 +1059,7 @@ fn image_title_from_url(url: &Url) -> Option<String> {
 }
 
 fn video_site(host: &str) -> Option<&'static str> {
-    let bare = bare_host(host);
-    match bare {
-        "youtube.com" | "m.youtube.com" | "youtu.be" => Some("YouTube"),
-        "vimeo.com" => Some("Vimeo"),
-        "twitch.tv" => Some("Twitch"),
-        "tiktok.com" => Some("TikTok"),
-        "bilibili.com" => Some("Bilibili"),
-        "streamable.com" => Some("Streamable"),
-        "rumble.com" => Some("Rumble"),
-        _ => None,
-    }
+    host_kind_label(host, HostKind::Video)
 }
 
 fn youtube_video_id(url: &Url, host: &str) -> Option<String> {
@@ -578,7 +1069,9 @@ fn youtube_video_id(url: &Url, host: &str) -> Option<String> {
         return valid_video_id(id);
     }
 
-    if bare != "youtube.com" && bare != "m.youtube.com" {
+    let youtube_host = host_matches(bare, HostMatch::Domain("youtube.com"))
+        || host_matches(bare, HostMatch::Domain("youtube-nocookie.com"));
+    if !youtube_host {
         return None;
     }
 
@@ -613,32 +1106,7 @@ fn valid_video_id(candidate: &str) -> Option<String> {
 }
 
 fn is_article(url: &Url, host: &str) -> bool {
-    let bare = bare_host(host);
-    let known_host = matches!(
-        bare,
-        "wikipedia.org"
-            | "en.wikipedia.org"
-            | "nytimes.com"
-            | "theverge.com"
-            | "arstechnica.com"
-            | "wired.com"
-            | "theguardian.com"
-            | "medium.com"
-            | "substack.com"
-            | "dev.to"
-            | "hashnode.dev"
-            | "css-tricks.com"
-            | "smashingmagazine.com"
-            | "stephango.com"
-            | "paulgraham.com"
-            | "every.to"
-            | "aeon.co"
-            | "longreads.com"
-    ) || bare.ends_with(".substack.com")
-        || bare.ends_with(".medium.com")
-        || bare.starts_with("blog.");
-
-    if known_host {
+    if host_has_kind(host, HostKind::Article) {
         return true;
     }
 
@@ -729,5 +1197,157 @@ mod tests {
             classify("ftp://example.com/file.zip"),
             Err(AddError::UnsupportedScheme)
         );
+    }
+
+    #[test]
+    fn humanize_slug_keeps_non_ascii_and_decodes_percent_encoding() {
+        assert_eq!(humanize_slug("café").as_deref(), Some("Café"));
+        assert_eq!(humanize_slug("caf%C3%A9").as_deref(), Some("Café"));
+        assert_eq!(humanize_slug("進撃の巨人").as_deref(), Some("進撃の巨人"));
+        assert_eq!(
+            humanize_slug("%E9%80%B2%E6%92%83%E3%81%AE%E5%B7%A8%E4%BA%BA").as_deref(),
+            Some("進撃の巨人")
+        );
+        assert_eq!(
+            humanize_slug("caf%C3%A9-%E9%80%B2%E6%92%83-%C3%89t%C3%A9").as_deref(),
+            Some("Café 進撃 Été")
+        );
+        assert_eq!(
+            humanize_slug("進撃の巨人-第12話").as_deref(),
+            Some("進撃の巨人 第12話")
+        );
+    }
+
+    #[test]
+    fn percent_encoded_paths_produce_readable_titles() {
+        let article = classify("https://example.com/wiki/Caf%C3%A9").unwrap();
+        assert_eq!(article.kind, Kind::Article);
+        assert_eq!(article.title, "Café");
+
+        let manga = classify(
+            "https://mangadex.org/title/a1c7c817-4e59-43b7-9365-09675a149a6f/%E9%80%B2%E6%92%83%E3%81%AE%E5%B7%A8%E4%BA%BA",
+        )
+        .unwrap();
+        assert_eq!(manga.kind, Kind::Manga);
+        assert_eq!(manga.title, "進撃の巨人");
+    }
+
+    #[test]
+    fn unified_host_table_covers_previously_missing_hosts() {
+        assert_eq!(site_label("www.bilibili.com"), "Bilibili");
+        assert_eq!(site_label("streamable.com"), "Streamable");
+        assert_eq!(site_label("rumble.com"), "Rumble");
+        assert_eq!(site_label("np.reddit.com"), "Reddit");
+        assert_eq!(site_label("old.reddit.com"), "Reddit");
+        assert_eq!(site_label("ja.wikipedia.org"), "Wikipedia");
+        assert_eq!(site_label("music.youtube.com"), "YouTube");
+        assert_eq!(site_label("www.youtube-nocookie.com"), "YouTube");
+        assert_eq!(site_label("example.com"), "example.com");
+
+        for (url, label) in [
+            ("https://www.bilibili.com/video/BV1xx411c7mD", "Bilibili"),
+            ("https://streamable.com/abc123", "Streamable"),
+            ("https://rumble.com/v12345-example.html", "Rumble"),
+            ("https://music.youtube.com/watch?v=dQw4w9WgXcQ", "YouTube"),
+            (
+                "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+                "YouTube",
+            ),
+        ] {
+            let parsed = classify(url).unwrap();
+            assert_eq!(parsed.kind, Kind::Video, "{url}");
+            assert_eq!(parsed.site, label, "{url}");
+        }
+
+        let reddit = classify("https://np.reddit.com/r/rust/comments/abc/example").unwrap();
+        assert_eq!(reddit.site, "Reddit");
+
+        let wikipedia = classify("https://ja.wikipedia.org/wiki/Rust").unwrap();
+        assert_eq!(wikipedia.kind, Kind::Article);
+        assert_eq!(wikipedia.site, "Wikipedia");
+    }
+
+    #[test]
+    fn manga_path_catchall_requires_an_unknown_host_and_title_slug() {
+        let manga = classify("https://read.example.com/manga/one-piece").unwrap();
+        assert_eq!(manga.kind, Kind::Manga);
+        assert_eq!(manga.site, "Manga");
+        assert_eq!(manga.title, "One Piece");
+
+        let chapter = classify("https://read.example.com/manga/one-piece/chapter-12").unwrap();
+        assert_eq!(chapter.kind, Kind::Manga);
+        assert_eq!(chapter.meta.as_deref(), Some("Chapter 12"));
+
+        let comics = classify("https://comics.example.com/comics/calvin-and-hobbes").unwrap();
+        assert_eq!(comics.kind, Kind::Manga);
+
+        let news = classify("https://www.theverge.com/manga/manga-boom").unwrap();
+        assert_eq!(news.kind, Kind::Article);
+
+        let dated = classify("https://news.example.com/manga/2024/05/story").unwrap();
+        assert_ne!(dated.kind, Kind::Manga);
+
+        let generic = classify("https://example.com/manga/latest/2024").unwrap();
+        assert_ne!(generic.kind, Kind::Manga);
+
+        let video = classify("https://www.youtube.com/manga/one-piece").unwrap();
+        assert_eq!(video.kind, Kind::Video);
+    }
+
+    #[test]
+    fn article_detection_uses_host_rules_and_path_markers() {
+        let known = Url::parse("https://www.nytimes.com/2024/05/01/example").unwrap();
+        assert!(is_article(&known, known.host_str().unwrap()));
+
+        let blog = Url::parse("https://notes.somewhere.example/").unwrap();
+        assert!(!is_article(&blog, blog.host_str().unwrap()));
+
+        let marker = Url::parse("https://example.com/news/launch").unwrap();
+        assert!(is_article(&marker, marker.host_str().unwrap()));
+
+        let blog_host = Url::parse("https://blog.somewhere.example/notes").unwrap();
+        assert!(is_article(&blog_host, blog_host.host_str().unwrap()));
+    }
+
+    #[test]
+    fn image_url_query_parameters_classify_as_images() {
+        for url in [
+            "https://example.com/photo?format=jpg",
+            "https://example.com/photo?fm=webp",
+            "https://example.com/photo?ext=PNG",
+        ] {
+            let parsed = classify(url).unwrap();
+            assert_eq!(parsed.kind, Kind::Image, "{url}");
+        }
+
+        let not_image = classify("https://example.com/photo?format=gif89a").unwrap();
+        assert_ne!(not_image.kind, Kind::Image);
+
+        let direct = Url::parse("https://images.unsplash.com/photo-abc").unwrap();
+        assert!(is_image_url(&direct, "images.unsplash.com"));
+
+        let empty_path = Url::parse("https://i.imgur.com").unwrap();
+        assert!(!is_image_url(&empty_path, "i.imgur.com"));
+    }
+
+    #[test]
+    fn reserved_and_invalid_tweet_handles_use_the_i_form() {
+        for url in [
+            "https://x.com/i/status/20",
+            "https://twitter.com/web/status/20",
+            "https://x.com/intent/status/20",
+            "https://x.com/share/status/20",
+            "https://x.com/not-valid/status/20",
+        ] {
+            let parsed = classify(url).unwrap();
+            assert_eq!(parsed.kind, Kind::Tweet, "{url}");
+            assert_eq!(parsed.handle, None, "{url}");
+            assert_eq!(parsed.url, "https://x.com/i/status/20", "{url}");
+            assert_eq!(parsed.title, "Post on X", "{url}");
+        }
+
+        let valid = classify("https://x.com/web_dev/status/20").unwrap();
+        assert_eq!(valid.handle.as_deref(), Some("web_dev"));
+        assert_eq!(valid.url, "https://x.com/web_dev/status/20");
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
 use url::Url;
@@ -203,9 +203,7 @@ pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
             "datepublished",
         ],
     )
-    .map(|text| clean_text(&text))
-    .filter(|text| !text.is_empty())
-    .map(|text| truncate_chars(&text, 48));
+    .and_then(|text| parse_published_at(&text));
 
     PreviewData {
         title,
@@ -218,6 +216,48 @@ pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
         meta: None,
         stats: None,
     }
+}
+
+fn parse_published_at(raw: &str) -> Option<String> {
+    let text = clean_text(raw);
+    if text.is_empty() {
+        return None;
+    }
+
+    if let Ok(value) = DateTime::parse_from_rfc3339(&text) {
+        return Some(format_timestamp(value.with_timezone(&Utc)));
+    }
+    if let Ok(value) = DateTime::parse_from_rfc2822(&text) {
+        return Some(format_timestamp(value.with_timezone(&Utc)));
+    }
+
+    const DATETIME_FORMATS: &[&str] = &[
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+    ];
+    for format in DATETIME_FORMATS {
+        if let Ok(value) = NaiveDateTime::parse_from_str(&text, format) {
+            return Some(format_timestamp(value.and_utc()));
+        }
+    }
+
+    const DATE_FORMATS: &[&str] = &["%Y-%m-%d", "%Y/%m/%d"];
+    for format in DATE_FORMATS {
+        if let Ok(value) = NaiveDate::parse_from_str(&text, format)
+            && let Some(value) = value.and_hms_opt(0, 0, 0)
+        {
+            return Some(format_timestamp(value.and_utc()));
+        }
+    }
+
+    None
+}
+
+fn format_timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 fn meta_tags(html: &str) -> HashMap<String, String> {
@@ -486,6 +526,86 @@ mod tests {
         assert_eq!(
             preview.image_url.as_deref(),
             Some("https://example.com/deep.jpg")
+        );
+    }
+
+    #[test]
+    fn published_times_are_validated_and_normalized() {
+        let html = r#"
+            <html><head>
+              <meta property="article:published_time" content="2024-05-06T07:08:09+02:00">
+            </head></html>
+        "#;
+        let preview = parse_page_preview(html, "https://example.com/notes");
+        assert_eq!(
+            preview.published_at.as_deref(),
+            Some("2024-05-06T05:08:09Z")
+        );
+
+        let date_only = parse_page_preview(
+            r#"<meta property="date" content="2024-05-06">"#,
+            "https://example.com/notes",
+        );
+        assert_eq!(
+            date_only.published_at.as_deref(),
+            Some("2024-05-06T00:00:00Z")
+        );
+
+        let rfc2822 = parse_page_preview(
+            r#"<meta property="og:published_time" content="Mon, 06 May 2024 07:08:09 GMT">"#,
+            "https://example.com/notes",
+        );
+        assert_eq!(
+            rfc2822.published_at.as_deref(),
+            Some("2024-05-06T07:08:09Z")
+        );
+
+        let invalid = parse_page_preview(
+            r#"<meta property="article:published_time" content="last Tuesday afternoon">"#,
+            "https://example.com/notes",
+        );
+        assert_eq!(invalid.published_at, None);
+    }
+
+    #[test]
+    fn tweet_error_payloads_return_their_message() {
+        assert_eq!(
+            parse_tweet_json(r#"{"code":404,"message":"That post is unavailable."}"#).unwrap_err(),
+            "That post is unavailable."
+        );
+        assert_eq!(
+            parse_tweet_json(r#"{"code":401}"#).unwrap_err(),
+            "That post is unavailable."
+        );
+    }
+
+    #[test]
+    fn decode_entities_handles_named_numeric_and_malformed_values() {
+        assert_eq!(decode_entities("&amp;&lt;&gt;&quot;&apos;"), "&<>\"'");
+        assert_eq!(decode_entities("&#8217;&#x2014;&#X1F600;"), "’—😀");
+        assert_eq!(
+            decode_entities("&unknown; &#xZZ; &;"),
+            "&unknown; &#xZZ; &;"
+        );
+        assert_eq!(decode_entities("rock &amp roll"), "rock &amp roll");
+        assert_eq!(decode_entities("a & b"), "a & b");
+    }
+
+    #[test]
+    fn resolve_url_rejects_empty_invalid_and_non_http_values() {
+        assert_eq!(resolve_url("https://example.com/posts/1", "  "), None);
+        assert_eq!(
+            resolve_url("https://example.com/posts/1", "javascript:alert(1)"),
+            None
+        );
+        assert_eq!(
+            resolve_url("https://example.com/", "ftp://example.com/image.png"),
+            None
+        );
+        assert_eq!(resolve_url("not a base", "image.png"), None);
+        assert_eq!(
+            resolve_url("https://example.com/posts/1", "../image.png").as_deref(),
+            Some("https://example.com/image.png")
         );
     }
 }

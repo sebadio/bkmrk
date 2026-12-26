@@ -1185,8 +1185,7 @@ impl App {
         let has_image = bookmark.kind == Kind::Image
             || bookmark.image_url.is_some()
             || bookmark.local_image.is_some();
-        let needs_preview =
-            !bookmark.is_read_only() && !bookmark.enriched && bookmark.kind != Kind::Image;
+        let needs_preview = bookmark.needs_preview();
         let mut tasks = Vec::new();
         if has_image {
             tasks.push(self.queue_image_load(id));

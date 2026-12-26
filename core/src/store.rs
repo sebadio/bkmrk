@@ -7,7 +7,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use uuid::Uuid;
 
-use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, Kind, PreviewData};
+use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, EnrichStatus, Kind, PreviewData};
 use crate::classify::{self, AddError, humanize_slug};
 
 /// The whole saved library.
@@ -51,6 +51,7 @@ impl Library {
             meta: parsed.meta,
             stats: None,
             enriched: parsed.kind == Kind::Image,
+            enrich_status: (parsed.kind == Kind::Image).then_some(EnrichStatus::Done),
             title_is_custom: false,
             starter: false,
             extra: BTreeMap::new(),
@@ -86,6 +87,7 @@ impl Library {
             meta: None,
             stats: None,
             enriched: true,
+            enrich_status: Some(EnrichStatus::Done),
             title_is_custom: false,
             starter: false,
             extra: BTreeMap::new(),
@@ -123,6 +125,7 @@ impl Library {
         bookmark.meta = parsed.meta;
         bookmark.stats = None;
         bookmark.enriched = parsed.kind == Kind::Image;
+        bookmark.enrich_status = bookmark.enriched.then_some(EnrichStatus::Done);
         touch(bookmark);
 
         Ok(Some(parsed.kind))
@@ -159,6 +162,7 @@ impl Library {
         bookmark.meta = None;
         bookmark.stats = None;
         bookmark.enriched = true;
+        bookmark.enrich_status = Some(EnrichStatus::Done);
         touch(bookmark);
 
         Some(Kind::Image)
@@ -333,16 +337,18 @@ impl Library {
             bookmark.stats = Some(stats);
         }
         bookmark.enriched = true;
+        bookmark.enrich_status = Some(EnrichStatus::Done);
         touch(bookmark);
     }
 
-    /// Mark a bookmark as attempted even when fetching its preview failed.
+    /// Record a failed preview fetch so the bookmark can be retried later.
     pub fn mark_previewed(&mut self, id: Uuid) {
         if let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id)
             && !bookmark.is_read_only()
-            && !bookmark.enriched
+            && (bookmark.enriched || bookmark.enrich_status != Some(EnrichStatus::Failed))
         {
-            bookmark.enriched = true;
+            bookmark.enriched = false;
+            bookmark.enrich_status = Some(EnrichStatus::Failed);
             touch(bookmark);
         }
     }
@@ -479,6 +485,78 @@ mod tests {
             Some("https://example.com/cover.png")
         );
         assert!(stored.enriched);
+    }
+
+    #[test]
+    fn failed_previews_are_retried_while_successes_and_legacy_items_skip() {
+        let mut library = Library::new();
+        let bookmark = library
+            .add_url("https://example.com/blog/fresh-notes")
+            .unwrap();
+        assert!(bookmark.enrich_status.is_none());
+        assert!(bookmark.needs_preview());
+
+        library.mark_previewed(bookmark.id);
+        let failed = library.find(bookmark.id).unwrap();
+        assert!(!failed.enriched);
+        assert_eq!(failed.enrich_status, Some(EnrichStatus::Failed));
+        assert!(failed.needs_preview());
+
+        library.apply_preview(
+            bookmark.id,
+            PreviewData {
+                title: Some(String::from("Fresh Notes")),
+                description: None,
+                site: None,
+                author: None,
+                handle: None,
+                image_url: None,
+                published_at: None,
+                meta: None,
+                stats: None,
+            },
+        );
+        let done = library.find(bookmark.id).unwrap();
+        assert!(done.enriched);
+        assert_eq!(done.enrich_status, Some(EnrichStatus::Done));
+        assert!(!done.needs_preview());
+
+        library.mark_previewed(bookmark.id);
+        let failed_again = library.find(bookmark.id).unwrap();
+        assert!(!failed_again.enriched);
+        assert_eq!(failed_again.enrich_status, Some(EnrichStatus::Failed));
+        assert!(failed_again.needs_preview());
+
+        let legacy = library
+            .add_url("https://example.com/blog/legacy-notes")
+            .unwrap();
+        {
+            let stored = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == legacy.id)
+                .unwrap();
+            stored.enriched = true;
+            stored.enrich_status = None;
+        }
+        let legacy = library.find(legacy.id).unwrap();
+        assert!(legacy.preview_is_complete());
+        assert!(!legacy.needs_preview());
+
+        let pending = library
+            .add_url("https://example.com/blog/pending-notes")
+            .unwrap();
+        assert!(pending.enrich_status.is_none());
+        assert!(!pending.enriched);
+        assert!(pending.needs_preview());
+
+        let read_only = library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == pending.id)
+            .unwrap();
+        read_only.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        assert!(!read_only.needs_preview());
     }
 
     #[test]
