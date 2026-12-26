@@ -770,7 +770,7 @@ fn now_timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::bookmark::Kind;
+    use crate::core::bookmark::{CURRENT_SCHEMA_VERSION, Kind};
     use crate::core::sample;
 
     fn temp_paths() -> (tempfile::TempDir, Paths) {
@@ -873,6 +873,105 @@ mod tests {
 
         let (_loaded, note) = load_or_seed(&paths);
         assert!(note.is_none());
+    }
+
+    #[test]
+    fn old_items_default_schema_and_preserve_unknown_fields_through_edits() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(paths.library.join("items")).unwrap();
+        let id = Uuid::new_v4();
+        let path = item_path(&paths.library, id);
+        let future = serde_json::json!({"nested": [1, 2, 3], "flag": true});
+        let raw = serde_json::json!({
+            "id": id,
+            "url": "https://example.com/notes",
+            "kind": "link",
+            "title": "Old bookmark",
+            "description": "Old description",
+            "site": "Example",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "future_object": future,
+            "future_flag": true
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let (mut library, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        let bookmark = &library.bookmarks[0];
+        assert_eq!(bookmark.schema_version, 1);
+        assert!(!bookmark.is_read_only());
+        assert_eq!(bookmark.extra.get("future_object"), Some(&future));
+        assert_eq!(
+            bookmark.extra.get("future_flag"),
+            Some(&serde_json::json!(true))
+        );
+
+        assert!(library.set_favorite(id, true));
+        let updated = library.find(id).unwrap().clone();
+        save_bookmark(&paths.library, &updated).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 1);
+        assert_eq!(saved["favorite"], true);
+        assert_eq!(saved["future_object"], future);
+        assert_eq!(saved["future_flag"], true);
+
+        let (reloaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(
+            reloaded.find(id).unwrap().extra.get("future_object"),
+            Some(&future)
+        );
+    }
+
+    #[test]
+    fn conflicts_keep_the_winning_schema_and_unknown_fields() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let base = library.add_url("https://example.com/notes").unwrap();
+
+        let mut older = base.clone();
+        older.title = String::from("Older");
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        older
+            .extra
+            .insert(String::from("old_only"), serde_json::json!("left"));
+        save_bookmark(&paths.library, &older).unwrap();
+
+        let mut newer = base.clone();
+        newer.title = String::from("Newer");
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        newer.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        newer.extra.insert(
+            String::from("future"),
+            serde_json::json!({"nested": [1, 2, 3]}),
+        );
+        let conflict_name = format!("{}.sync-conflict-20260202-120000-ABCDEF.json", base.id);
+        fs::write(
+            paths.library.join("items").join(&conflict_name),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+
+        let (loaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(loaded.bookmarks.len(), 1);
+        let merged = &loaded.bookmarks[0];
+        assert_eq!(merged.title, "Newer");
+        assert_eq!(merged.schema_version, CURRENT_SCHEMA_VERSION + 1);
+        assert!(merged.is_read_only());
+        assert_eq!(
+            merged.extra.get("future"),
+            Some(&serde_json::json!({"nested": [1, 2, 3]}))
+        );
+        assert!(!merged.extra.contains_key("old_only"));
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(item_path(&paths.library, base.id)).unwrap())
+                .unwrap();
+        assert_eq!(saved["schema_version"], CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(saved["future"], serde_json::json!({"nested": [1, 2, 3]}));
+        assert!(saved.get("old_only").is_none());
     }
 
     #[test]
@@ -983,6 +1082,7 @@ mod tests {
 
         let mut library = Library::new();
         library.bookmarks.push(Bookmark {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: Uuid::new_v4(),
             url: referenced.clone(),
             kind: Kind::Image,
@@ -1004,6 +1104,7 @@ mod tests {
             enriched: true,
             title_is_custom: false,
             starter: false,
+            extra: BTreeMap::new(),
         });
         fs::write(paths.cache_dir.join("kept.png"), &png).unwrap();
         fs::write(paths.cache_dir.join("orphan.png"), &png).unwrap();

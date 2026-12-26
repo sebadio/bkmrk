@@ -1,8 +1,10 @@
 //! A small starter shelf so a first launch feels alive and shows every card.
 
+use std::collections::BTreeMap;
+
 use chrono::{Duration, SecondsFormat, Utc};
 
-use crate::bookmark::{Bookmark, Kind};
+use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, Kind};
 use crate::store::Library;
 
 /// Build the starter library. `media_path` maps a bundled artwork filename to
@@ -38,6 +40,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     let kyoto = media_path("kyoto-dusk.png");
@@ -67,6 +71,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     let tidal = media_path("tidal-garden.png");
@@ -96,6 +102,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     let tower = media_path("tower-of-god-cover.png");
@@ -127,6 +135,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     let one_piece = media_path("one-piece-cover.png");
@@ -156,6 +166,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     library.push_ready(Bookmark {
@@ -182,6 +194,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     library.push_ready(Bookmark {
@@ -212,6 +226,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     library.push_ready(Bookmark {
@@ -240,6 +256,8 @@ where
         enriched: true,
         title_is_custom: false,
         starter: true,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        extra: BTreeMap::new(),
     });
 
     library

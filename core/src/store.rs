@@ -1,13 +1,13 @@
 //! The in-memory bookmark collection and its operations.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use uuid::Uuid;
 
-use crate::bookmark::{Bookmark, Kind, PreviewData};
+use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, Kind, PreviewData};
 use crate::classify::{self, AddError, humanize_slug};
 
 /// The whole saved library.
@@ -31,6 +31,7 @@ impl Library {
         let id = Uuid::new_v4();
         let timestamp = now();
         let bookmark = Bookmark {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id,
             url: parsed.url,
             kind: parsed.kind,
@@ -52,6 +53,7 @@ impl Library {
             enriched: parsed.kind == Kind::Image,
             title_is_custom: false,
             starter: false,
+            extra: BTreeMap::new(),
         };
         self.bookmarks.push(bookmark.clone());
         Ok(bookmark)
@@ -64,6 +66,7 @@ impl Library {
         let title = local_image_title(Path::new(source_name));
 
         let bookmark = Bookmark {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id,
             url: media_path.to_string(),
             kind: Kind::Image,
@@ -85,6 +88,7 @@ impl Library {
             enriched: true,
             title_is_custom: false,
             starter: false,
+            extra: BTreeMap::new(),
         };
         self.bookmarks.push(bookmark.clone());
         bookmark
@@ -96,6 +100,9 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return Ok(None);
         };
+        if bookmark.is_read_only() {
+            return Ok(None);
+        }
 
         let custom_title = bookmark.title_is_custom.then(|| bookmark.title.clone());
         bookmark.url = parsed.url;
@@ -132,6 +139,9 @@ impl Library {
             .bookmarks
             .iter_mut()
             .find(|bookmark| bookmark.id == id)?;
+        if bookmark.is_read_only() {
+            return None;
+        }
 
         if !bookmark.title_is_custom {
             bookmark.title = local_image_title(Path::new(source_name));
@@ -168,7 +178,7 @@ impl Library {
         let index = self
             .bookmarks
             .iter()
-            .position(|bookmark| bookmark.id == id)?;
+            .position(|bookmark| bookmark.id == id && !bookmark.is_read_only())?;
         Some(self.bookmarks.remove(index))
     }
 
@@ -185,7 +195,7 @@ impl Library {
         let (starters, others): (Vec<Bookmark>, Vec<Bookmark>) = self
             .bookmarks
             .drain(..)
-            .partition(|bookmark| bookmark.starter);
+            .partition(|bookmark| bookmark.starter && !bookmark.is_read_only());
         self.bookmarks = others;
         starters
     }
@@ -196,6 +206,9 @@ impl Library {
             .bookmarks
             .iter_mut()
             .find(|bookmark| bookmark.id == id)?;
+        if bookmark.is_read_only() {
+            return None;
+        }
         bookmark.favorite = !bookmark.favorite;
         touch(bookmark);
         Some(bookmark.favorite)
@@ -211,6 +224,9 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
+        if bookmark.is_read_only() {
+            return false;
+        }
 
         let mut normalized: Vec<String> = Vec::new();
         for tag in tags {
@@ -239,7 +255,7 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
-        if title.is_empty() {
+        if title.is_empty() || bookmark.is_read_only() {
             return false;
         }
         bookmark.title = title.to_string();
@@ -253,6 +269,9 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
+        if bookmark.is_read_only() {
+            return false;
+        }
         bookmark.favorite = favorite;
         touch(bookmark);
         true
@@ -263,7 +282,7 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
-        if bookmark.preview_hash.as_deref() == Some(hash_name) {
+        if bookmark.is_read_only() || bookmark.preview_hash.as_deref() == Some(hash_name) {
             return false;
         }
         bookmark.preview_hash = Some(hash_name.to_string());
@@ -276,6 +295,9 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return;
         };
+        if bookmark.is_read_only() {
+            return;
+        }
 
         if !bookmark.title_is_custom
             && let Some(title) = preview.title.filter(|value| !value.trim().is_empty())
@@ -317,6 +339,7 @@ impl Library {
     /// Mark a bookmark as attempted even when fetching its preview failed.
     pub fn mark_previewed(&mut self, id: Uuid) {
         if let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id)
+            && !bookmark.is_read_only()
             && !bookmark.enriched
         {
             bookmark.enriched = true;
@@ -329,6 +352,9 @@ impl Library {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return false;
         };
+        if bookmark.is_read_only() {
+            return false;
+        }
         if bookmark.meta.is_none() {
             bookmark.meta = Some(meta.to_string());
             touch(bookmark);
@@ -398,6 +424,8 @@ fn local_image_title(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn starter() -> Library {
@@ -574,6 +602,99 @@ mod tests {
         let folded_right = merge_conflict(&left, &merge_conflict(&right, &third));
         assert_eq!(folded_left, folded_right);
         assert_eq!(folded_left.tags, vec!["alpha", "mike", "zulu"]);
+    }
+
+    #[test]
+    fn conflict_merge_keeps_winning_schema_and_unknown_fields() {
+        let mut library = Library::new();
+        let base = library
+            .add_url("https://example.com/blog/fresh-notes")
+            .unwrap();
+
+        let mut older = base.clone();
+        older.title = String::from("Older");
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        older.schema_version = CURRENT_SCHEMA_VERSION;
+        older.extra.insert(String::from("old_only"), json!("left"));
+
+        let mut newer = base.clone();
+        newer.title = String::from("Newer");
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        newer.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        newer
+            .extra
+            .insert(String::from("future"), json!({"nested": [1, 2, 3]}));
+
+        let merged = merge_conflict(&older, &newer);
+        assert_eq!(merged.title, "Newer");
+        assert_eq!(merged.schema_version, CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(
+            merged.extra.get("future"),
+            Some(&json!({"nested": [1, 2, 3]}))
+        );
+        assert!(!merged.extra.contains_key("old_only"));
+        assert_eq!(merge_conflict(&newer, &older), merged);
+    }
+
+    #[test]
+    fn newer_schema_items_reject_mutations() {
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/original").unwrap();
+        let id = bookmark.id;
+        let original_url = bookmark.url.clone();
+        let stored = library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == id)
+            .unwrap();
+        stored.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        stored.enriched = false;
+        let original_title = stored.title.clone();
+
+        assert!(library.find(id).unwrap().is_read_only());
+        assert_eq!(library.toggle_favorite(id), None);
+        assert!(!library.set_title(id, "Changed"));
+        assert!(!library.set_tags(id, vec![String::from("tag")]));
+        assert!(!library.set_favorite(id, true));
+        assert!(!library.set_preview_hash(id, "preview.png"));
+        library.apply_preview(
+            id,
+            PreviewData {
+                title: Some(String::from("Changed")),
+                description: Some(String::from("Changed")),
+                site: Some(String::from("Changed")),
+                author: None,
+                handle: None,
+                image_url: Some(String::from("https://example.com/image.png")),
+                published_at: None,
+                meta: Some(String::from("Changed")),
+                stats: None,
+            },
+        );
+        library.mark_previewed(id);
+        assert!(!library.set_meta_if_missing(id, "10 × 10"));
+        assert!(
+            library
+                .replace_url(id, "https://example.com/changed")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            library
+                .replace_local_image(id, "media/changed.png", "changed.png")
+                .is_none()
+        );
+        assert!(library.remove(id).is_none());
+
+        let stored = library.find(id).unwrap();
+        assert_eq!(stored.title, original_title);
+        assert_eq!(stored.url, original_url);
+        assert!(!stored.favorite);
+        assert!(stored.tags.is_empty());
+        assert!(!stored.enriched);
+        assert_eq!(stored.preview_hash, None);
+        assert_eq!(stored.meta, None);
+        assert_eq!(stored.image_url, None);
     }
 
     #[test]

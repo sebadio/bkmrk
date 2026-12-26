@@ -1,7 +1,18 @@
 //! The bookmark model shared by the library, classifier, and interface.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
+
+/// Item schema version written by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    // Files written before schema versioning was introduced are version 1.
+    1
+}
 
 /// The shape a saved link takes when it is unpacked in the library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,6 +95,9 @@ impl Kind {
 /// One saved bookmark plus the metadata its card needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
+    /// On-disk schema version. Missing versions default to 1.
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// Stable local identifier.
     pub id: Uuid,
     /// The canonical link, or the library-relative media path for a local image.
@@ -140,6 +154,16 @@ pub struct Bookmark {
     /// Whether this bookmark was planted as part of the starter shelf.
     #[serde(default)]
     pub starter: bool,
+    /// Unknown top-level JSON fields, preserved for newer app versions.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Bookmark {
+    /// Whether this item was written by a newer schema than this build understands.
+    pub fn is_read_only(&self) -> bool {
+        self.schema_version > CURRENT_SCHEMA_VERSION
+    }
 }
 
 /// Metadata learned asynchronously about a bookmark.

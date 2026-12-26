@@ -32,7 +32,7 @@ use iced::{
 use iced_fonts::{LUCIDE_FONT_BYTES, lucide};
 use uuid::Uuid;
 
-use crate::core::bookmark::{Bookmark, Kind, PreviewData};
+use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, Kind, PreviewData};
 use crate::core::query::{self, Sort, View, tag_counts};
 use crate::core::store::Library;
 use crate::storage::Settings;
@@ -424,7 +424,11 @@ impl App {
                 operation::focus(Id::new(URL_INPUT_ID))
             }
             Message::OpenEditModal(id) => {
-                if self.show_add_modal {
+                if let Some(note) = self.read_only_error(id) {
+                    self.pending_delete = None;
+                    self.storage_note = Some(note);
+                    Task::none()
+                } else if self.show_add_modal {
                     Task::none()
                 } else if let Some(bookmark) = self.library.find(id).cloned() {
                     self.reset_add_form();
@@ -510,7 +514,9 @@ impl App {
                 Task::none()
             }
             Message::ToggleFavorite(id) => {
-                if self.library.toggle_favorite(id).is_some() {
+                if let Some(note) = self.read_only_error(id) {
+                    self.storage_note = Some(note);
+                } else if self.library.toggle_favorite(id).is_some() {
                     self.persist_bookmark(id);
                 }
                 Task::none()
@@ -526,6 +532,11 @@ impl App {
                 Task::none()
             }
             Message::Delete(id) => {
+                if let Some(note) = self.read_only_error(id) {
+                    self.pending_delete = None;
+                    self.storage_note = Some(note);
+                    return Task::none();
+                }
                 if self.pending_delete == Some(id) {
                     self.pending_delete = None;
                     self.library.remove(id);
@@ -582,6 +593,13 @@ impl App {
                 }
                 self.preview_versions.remove(&id);
                 self.enriching.remove(&id);
+                if self
+                    .library
+                    .find(id)
+                    .is_some_and(|bookmark| bookmark.is_read_only())
+                {
+                    return Task::none();
+                }
                 match result {
                     Ok(preview) => {
                         self.library.apply_preview(id, preview);
@@ -811,6 +829,10 @@ impl App {
             self.close_add_modal();
             return Task::none();
         };
+        if original.is_read_only() {
+            self.add_error = Some(read_only_message(&original));
+            return Task::none();
+        }
 
         let mut source_changed = false;
         let mut kind = original.kind;
@@ -934,7 +956,8 @@ impl App {
             let has_image = bookmark.kind == Kind::Image
                 || bookmark.image_url.is_some()
                 || bookmark.local_image.is_some();
-            let needs_preview = !bookmark.enriched && bookmark.kind != Kind::Image;
+            let needs_preview =
+                !bookmark.is_read_only() && !bookmark.enriched && bookmark.kind != Kind::Image;
             if has_image {
                 tasks.push(self.queue_image_load(id));
             }
@@ -1037,6 +1060,9 @@ impl App {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
+        if bookmark.is_read_only() {
+            return Task::none();
+        }
         if !self.enriching.insert(id) {
             return Task::none();
         }
@@ -1055,10 +1081,20 @@ impl App {
         )
     }
 
+    fn read_only_error(&self, id: Uuid) -> Option<String> {
+        self.library
+            .find(id)
+            .filter(|bookmark| bookmark.is_read_only())
+            .map(read_only_message)
+    }
+
     fn persist_bookmark(&mut self, id: Uuid) {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return;
         };
+        if bookmark.is_read_only() {
+            return;
+        }
         match storage::save_bookmark(&self.paths.library, &bookmark) {
             Ok(()) => self.storage_note = None,
             Err(error) => {
@@ -2501,7 +2537,27 @@ impl App {
         .width(Length::Fill);
 
         let show_preview_status = !matches!(kind, Kind::Image | Kind::Video);
-        if show_preview_status && self.enriching.contains(&bookmark.id) {
+        if bookmark.is_read_only() {
+            let warning = container(
+                row![
+                    icon(Icon::CircleAlert, 11.0, t.danger),
+                    text(format!("Read-only · v{}", bookmark.schema_version))
+                        .size(10)
+                        .font(bold())
+                        .color(t.danger),
+                ]
+                .spacing(4)
+                .align_y(Center),
+            )
+            .padding([3, 7])
+            .style(style::pill(t.danger.scale_alpha(0.14)));
+            meta = meta.push(
+                tooltip(warning, tooltip_box(read_only_message(bookmark), t))
+                    .position(TooltipPosition::Bottom)
+                    .gap(6)
+                    .boxed(),
+            );
+        } else if show_preview_status && self.enriching.contains(&bookmark.id) {
             meta = meta.push(
                 text("Updating preview…")
                     .size(11)
@@ -2977,31 +3033,61 @@ impl App {
     fn footer<'a>(&'a self, bookmark: &'a Bookmark) -> Element<'a, Message> {
         let t = self.tones;
         let id = bookmark.id;
+        let read_only = bookmark.is_read_only();
         let pending_delete = self.pending_delete == Some(id);
-        let star_color = if bookmark.favorite {
+        let star_color = if read_only {
+            t.text_faint
+        } else if bookmark.favorite {
             t.star
+        } else {
+            t.text_muted
+        };
+        let edit_color = if read_only {
+            t.text_faint
+        } else {
+            t.text_muted
+        };
+        let delete_color = if read_only {
+            t.text_faint
         } else {
             t.text_muted
         };
         let delete_content: Element<'static, Message> = if pending_delete {
             text("Remove?").size(12).color(t.danger).boxed()
         } else {
-            icon(Icon::Trash, 16.0, t.text_muted)
+            icon(Icon::Trash, 16.0, delete_color)
+        };
+
+        let star_button = button(icon(Icon::Star, 17.0, star_color))
+            .padding([4, 8])
+            .style(style::ghost_button);
+        let edit_button = button(icon(Icon::Pencil, 16.0, edit_color))
+            .padding([4, 8])
+            .style(style::ghost_button);
+        let delete_button = button(delete_content)
+            .padding([5, 8])
+            .style(style::danger_button);
+
+        let star_item: Element<'a, Message> = if read_only {
+            star_button.boxed()
+        } else {
+            star_button.on_press(Message::ToggleFavorite(id)).boxed()
+        };
+        let edit_item: Element<'a, Message> = if read_only {
+            edit_button.boxed()
+        } else {
+            edit_button.on_press(Message::OpenEditModal(id)).boxed()
+        };
+        let delete_item: Element<'a, Message> = if read_only {
+            delete_button.boxed()
+        } else {
+            delete_button.on_press(Message::Delete(id)).boxed()
         };
 
         row![
-            button(icon(Icon::Star, 17.0, star_color))
-                .on_press(Message::ToggleFavorite(id))
-                .padding([4, 8])
-                .style(style::ghost_button),
-            button(icon(Icon::Pencil, 16.0, t.text_muted))
-                .on_press(Message::OpenEditModal(id))
-                .padding([4, 8])
-                .style(style::ghost_button),
-            button(delete_content)
-                .on_press(Message::Delete(id))
-                .padding([5, 8])
-                .style(style::danger_button),
+            star_item,
+            edit_item,
+            delete_item,
             space::horizontal(),
             button(
                 row![
@@ -3009,7 +3095,7 @@ impl App {
                     icon(Icon::ExternalLink, 13.0, t.text_soft),
                 ]
                 .spacing(5)
-                .align_y(Center)
+                .align_y(Center),
             )
             .on_press(Message::Open(id))
             .padding([6, 11])
@@ -3199,6 +3285,13 @@ fn pad(top: f32, right: f32, bottom: f32, left: f32) -> Padding {
         bottom,
         left,
     }
+}
+
+fn read_only_message(bookmark: &Bookmark) -> String {
+    format!(
+        "This bookmark uses schema version {}; this app supports version {}. Update bkmrk to edit, refresh, star, or delete it.",
+        bookmark.schema_version, CURRENT_SCHEMA_VERSION
+    )
 }
 
 fn parse_tags(input: &str) -> Vec<String> {

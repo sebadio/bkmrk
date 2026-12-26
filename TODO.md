@@ -137,11 +137,11 @@ Add a **Library** section in Settings showing the current path and a **Change fo
 
 ## 10. Forward-compatible item schema
 
-- [ ] Add `schema_version` to every bookmark JSON; existing files without it default to version 1 and are saved with the current version.
-- [ ] Preserve unknown top-level JSON fields through load, save, edit, and conflict merge.
-- [ ] In conflict merges, keep the winning record's unknown fields and `schema_version`.
-- [ ] Treat items with a `schema_version` newer than supported as read-only: load and display them with a warning, but block edit, refresh, star, delete, and trash actions.
-- [ ] Add tests for unknown-field round-tripping, defaulting old files to version 1, conflict merges preserving unknown keys, and read-only behavior for newer versions.
+- [x] Add `schema_version` to every bookmark JSON; existing files without it default to version 1 and are saved with the current version.
+- [x] Preserve unknown top-level JSON fields through load, save, edit, and conflict merge.
+- [x] In conflict merges, keep the winning record's unknown fields and `schema_version`.
+- [x] Treat items with a `schema_version` newer than supported as read-only: load and display them with a warning, but block edit, refresh, star, delete, and trash actions.
+- [x] Add tests for unknown-field round-tripping, defaulting old files to version 1, conflict merges preserving unknown keys, and read-only behavior for newer versions.
 
 ## 11. Trash and undo
 
