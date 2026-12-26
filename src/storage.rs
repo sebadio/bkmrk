@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::core::bookmark::Bookmark;
 use crate::core::sample;
 use crate::core::store::{Library, merge_conflict};
-use crate::theme;
+use crate::theme::{self, ThemeId};
 
 const SEED_ART: [(&str, &[u8]); 4] = [
     (
@@ -107,20 +107,54 @@ impl Paths {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Display name of the selected theme.
+    /// Stable identifier of the selected theme.
+    pub theme_id: Option<ThemeId>,
+    /// Display name of the selected theme, kept for older versions and as a
+    /// fallback for settings files written before stable ids existed.
     pub theme: String,
     /// Whether the sidebar is collapsed to an icon rail.
     pub sidebar_collapsed: bool,
     /// User-selected library folder; `None` means the default data folder.
     pub library_path: Option<PathBuf>,
+    /// Optional total-size cap for the remote preview cache. `None` keeps the
+    /// strict remove-unreferenced policy; `Some` retains unreferenced entries
+    /// and trims the least-recently-used files once the cap is exceeded.
+    #[serde(default)]
+    pub cache_max_bytes: Option<u64>,
+    /// Optional total-size cap for local media. Referenced files and files
+    /// inside the sync grace period are never removed to satisfy this cap.
+    #[serde(default)]
+    pub media_max_bytes: Option<u64>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            theme_id: None,
             theme: String::from(theme::DEFAULT_NAME),
             sidebar_collapsed: false,
             library_path: None,
+            cache_max_bytes: None,
+            media_max_bytes: None,
+        }
+    }
+}
+
+/// Policy knobs used by startup cleanup. All limits are optional.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CleanupPolicy {
+    /// Maximum total cache size, applied with LRU eviction of unreferenced files.
+    pub cache_max_bytes: Option<u64>,
+    /// Maximum total media size, applied only to unreferenced files past grace.
+    pub media_max_bytes: Option<u64>,
+}
+
+impl CleanupPolicy {
+    /// Derive the cleanup policy from saved settings.
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            cache_max_bytes: settings.cache_max_bytes,
+            media_max_bytes: settings.media_max_bytes,
         }
     }
 }
@@ -588,10 +622,21 @@ pub fn resolve_local_media(library_root: &Path, relative: &str) -> Option<PathBu
 /// If any item JSON cannot be parsed, it is renamed to `<name>.invalid` and
 /// cache/media cleanup is skipped for this launch so unsupported or damaged
 /// items do not lose media that a newer build or repair tool may still need.
+#[cfg(test)]
 pub fn run_startup_cleanup(
     paths: &Paths,
     library: &Library,
     trash: &[TrashItem],
+) -> Option<String> {
+    run_startup_cleanup_with_policy(paths, library, trash, CleanupPolicy::default())
+}
+
+/// Run startup cleanup with optional size caps and LRU cache trimming.
+pub fn run_startup_cleanup_with_policy(
+    paths: &Paths,
+    library: &Library,
+    trash: &[TrashItem],
+    policy: CleanupPolicy,
 ) -> Option<String> {
     let mut notes = Vec::new();
     let mut state = match load_or_create_state(paths) {
@@ -620,13 +665,19 @@ pub fn run_startup_cleanup(
     }
 
     let now = now_timestamp();
-    if let Err(error) = cleanup_cache(paths, library, trash) {
+    if let Err(error) = cleanup_cache_with_limit(paths, library, trash, policy.cache_max_bytes) {
         tracing::warn!(error = %error, "cache cleanup failed");
         notes.push(format!("Cache cleanup failed: {error}."));
     } else {
         state.last_cache_cleanup = Some(now.clone());
     }
-    if let Err(error) = cleanup_media(&paths.library, library, trash, MEDIA_GRACE) {
+    if let Err(error) = cleanup_media_with_limit(
+        &paths.library,
+        library,
+        trash,
+        MEDIA_GRACE,
+        policy.media_max_bytes,
+    ) {
         tracing::warn!(error = %error, "media cleanup failed");
         notes.push(format!("Media cleanup failed: {error}."));
     } else {
@@ -732,8 +783,14 @@ fn all_bookmarks<'a>(
         .chain(trash.iter().map(|item| &item.bookmark))
 }
 
-/// Remove unreferenced cache files and leftover temporary files.
-pub fn cleanup_cache(paths: &Paths, library: &Library, trash: &[TrashItem]) -> io::Result<()> {
+/// Remove unreferenced cache files and leftover temporary files, or trim the
+/// cache to `max_bytes` with LRU eviction of unreferenced files.
+fn cleanup_cache_with_limit(
+    paths: &Paths,
+    library: &Library,
+    trash: &[TrashItem],
+    max_bytes: Option<u64>,
+) -> io::Result<()> {
     let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .filter_map(|bookmark| bookmark.preview_hash.as_deref())
         .collect();
@@ -742,6 +799,16 @@ pub fn cleanup_cache(paths: &Paths, library: &Library, trash: &[TrashItem]) -> i
         fs::create_dir_all(cache_dir)?;
         return Ok(());
     }
+
+    struct CacheEntry {
+        path: PathBuf,
+        modified: SystemTime,
+        len: u64,
+        referenced: bool,
+    }
+
+    let mut entries = Vec::new();
+    let mut total = 0u64;
     for entry in fs::read_dir(cache_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -752,19 +819,58 @@ pub fn cleanup_cache(paths: &Paths, library: &Library, trash: &[TrashItem]) -> i
         if name.starts_with(LOG_FILE_PREFIX) {
             continue;
         }
-        if name.starts_with(".tmp-") || !referenced.contains(name.as_ref()) {
+        if name.starts_with(".tmp-") {
             remove_file_if_exists(&entry.path())?;
+            continue;
+        }
+        let is_referenced = referenced.contains(name.as_ref());
+        if max_bytes.is_none() && !is_referenced {
+            remove_file_if_exists(&entry.path())?;
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let len = metadata.len();
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(len);
+        entries.push(CacheEntry {
+            path: entry.path(),
+            modified,
+            len,
+            referenced: is_referenced,
+        });
+    }
+
+    if let Some(max_bytes) = max_bytes
+        && total > max_bytes
+    {
+        let mut evictable: Vec<&CacheEntry> =
+            entries.iter().filter(|entry| !entry.referenced).collect();
+        evictable.sort_by(|left, right| {
+            left.modified
+                .cmp(&right.modified)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        for entry in evictable {
+            if total <= max_bytes {
+                break;
+            }
+            remove_file_if_exists(&entry.path)?;
+            total = total.saturating_sub(entry.len);
         }
     }
     Ok(())
 }
 
-/// Remove unreferenced media older than `grace`. Referenced files are kept.
-pub fn cleanup_media(
+/// Remove unreferenced media older than `grace` and leftover temporary files.
+/// Referenced files and files younger than `grace` are kept. With a size cap,
+/// older unreferenced files are retained until the total exceeds the cap, then
+/// evicted least-recently-modified first.
+fn cleanup_media_with_limit(
     library_root: &Path,
     library: &Library,
     trash: &[TrashItem],
     grace: Duration,
+    max_bytes: Option<u64>,
 ) -> io::Result<()> {
     let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .flat_map(|bookmark| {
@@ -781,6 +887,16 @@ pub fn cleanup_media(
         return Ok(());
     }
     let now = SystemTime::now();
+
+    struct MediaEntry {
+        path: PathBuf,
+        modified: SystemTime,
+        len: u64,
+        evictable: bool,
+    }
+
+    let mut entries = Vec::new();
+    let mut total = 0u64;
     for entry in fs::read_dir(&media_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -793,12 +909,40 @@ pub fn cleanup_media(
             continue;
         }
         let relative = format!("media/{name}");
-        if referenced.contains(relative.as_str()) {
+        let is_referenced = referenced.contains(relative.as_str());
+        let metadata = entry.metadata()?;
+        let modified = metadata.modified()?;
+        let old_enough = now.duration_since(modified).is_ok_and(|age| age >= grace);
+        if max_bytes.is_none() && !is_referenced && old_enough {
+            remove_file_if_exists(&entry.path())?;
             continue;
         }
-        let modified = entry.metadata()?.modified()?;
-        if now.duration_since(modified).is_ok_and(|age| age >= grace) {
-            remove_file_if_exists(&entry.path())?;
+        let len = metadata.len();
+        total = total.saturating_add(len);
+        entries.push(MediaEntry {
+            path: entry.path(),
+            modified,
+            len,
+            evictable: !is_referenced && old_enough,
+        });
+    }
+
+    if let Some(max_bytes) = max_bytes
+        && total > max_bytes
+    {
+        let mut evictable: Vec<&MediaEntry> =
+            entries.iter().filter(|entry| entry.evictable).collect();
+        evictable.sort_by(|left, right| {
+            left.modified
+                .cmp(&right.modified)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        for entry in evictable {
+            if total <= max_bytes {
+                break;
+            }
+            remove_file_if_exists(&entry.path)?;
+            total = total.saturating_sub(entry.len);
         }
     }
     Ok(())
@@ -1392,17 +1536,36 @@ mod tests {
     fn older_settings_files_default_the_sidebar_and_library_path() {
         let settings: Settings = serde_json::from_str(r#"{"theme":"Light"}"#).unwrap();
         assert_eq!(settings.theme, "Light");
+        assert_eq!(settings.theme_id, None);
+        assert_eq!(
+            theme::resolve_index(settings.theme_id, &settings.theme),
+            ThemeId::Light.index()
+        );
         assert!(!settings.sidebar_collapsed);
         assert_eq!(settings.library_path, None);
+        assert_eq!(settings.cache_max_bytes, None);
+        assert_eq!(settings.media_max_bytes, None);
+        let policy = CleanupPolicy::from_settings(&settings);
+        assert_eq!(policy.cache_max_bytes, None);
+        assert_eq!(policy.media_max_bytes, None);
+        let capped: Settings = serde_json::from_str(
+            r#"{"theme":"Light","cache_max_bytes":2048,"media_max_bytes":4096}"#,
+        )
+        .unwrap();
+        let policy = CleanupPolicy::from_settings(&capped);
+        assert_eq!(policy.cache_max_bytes, Some(2048));
+        assert_eq!(policy.media_max_bytes, Some(4096));
     }
 
     #[test]
     fn settings_and_state_use_the_config_folder() {
         let (_dir, paths) = temp_paths();
         let settings = Settings {
+            theme_id: Some(ThemeId::Light),
             theme: String::from("Light"),
             sidebar_collapsed: true,
             library_path: Some(paths.library.clone()),
+            ..Settings::default()
         };
         save_settings(&paths, &settings).unwrap();
         assert!(paths.config_dir.join("settings.json").exists());
@@ -1920,24 +2083,162 @@ mod tests {
     }
 
     #[test]
+    fn cache_cap_keeps_referenced_files_and_trims_lru_orphans() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        let mut library = Library::new();
+        library.bookmarks.push(Bookmark {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: Uuid::new_v4(),
+            url: String::from("https://example.com/photo"),
+            kind: Kind::Link,
+            title: String::from("Photo"),
+            description: String::new(),
+            site: String::from("Example"),
+            author: None,
+            handle: None,
+            image_url: None,
+            local_image: None,
+            preview_hash: Some(String::from("kept.png")),
+            tags: Vec::new(),
+            favorite: false,
+            created_at: String::from("2026-01-01T00:00:00.000Z"),
+            updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            published_at: None,
+            meta: None,
+            stats: None,
+            enriched: true,
+            enrich_status: Some(crate::core::bookmark::EnrichStatus::Done),
+            title_is_custom: false,
+            starter: false,
+            extra: BTreeMap::new(),
+        });
+        let kept = paths.cache_dir.join("kept.png");
+        let old_orphan = paths.cache_dir.join("old-orphan.png");
+        let young_orphan = paths.cache_dir.join("young-orphan.png");
+        fs::write(&kept, vec![b'k'; 100]).unwrap();
+        fs::write(&old_orphan, vec![b'o'; 100]).unwrap();
+        fs::write(&young_orphan, vec![b'y'; 100]).unwrap();
+        fs::write(paths.cache_dir.join(".tmp-stale"), vec![b't'; 100]).unwrap();
+        fs::write(
+            paths.cache_dir.join("bkmrk.log.2026-12-25"),
+            vec![b'l'; 400],
+        )
+        .unwrap();
+        let now = SystemTime::now();
+        for (path, age_days) in [(&kept, 10), (&old_orphan, 9), (&young_orphan, 1)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_days * 24 * 60 * 60))
+                .unwrap();
+        }
+
+        cleanup_cache_with_limit(&paths, &library, &[], Some(200)).unwrap();
+        assert!(kept.exists(), "referenced cache files are never evicted");
+        assert!(
+            !old_orphan.exists(),
+            "oldest orphan should be evicted first"
+        );
+        assert!(young_orphan.exists(), "newer orphan fits under the cap");
+        assert!(!paths.cache_dir.join(".tmp-stale").exists());
+        assert!(paths.cache_dir.join("bkmrk.log.2026-12-25").exists());
+    }
+
+    #[test]
+    fn media_cap_respects_grace_and_referenced_files() {
+        let (_dir, paths) = temp_paths();
+        let media_dir = paths.library.join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+        let mut library = Library::new();
+        library.bookmarks.push(Bookmark {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id: Uuid::new_v4(),
+            url: String::from("media/kept.png"),
+            kind: Kind::Image,
+            title: String::from("Photo"),
+            description: String::new(),
+            site: String::from("Local file"),
+            author: None,
+            handle: None,
+            image_url: None,
+            local_image: Some(String::from("media/kept.png")),
+            preview_hash: None,
+            tags: Vec::new(),
+            favorite: false,
+            created_at: String::from("2026-01-01T00:00:00.000Z"),
+            updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            published_at: None,
+            meta: None,
+            stats: None,
+            enriched: true,
+            enrich_status: None,
+            title_is_custom: false,
+            starter: false,
+            extra: BTreeMap::new(),
+        });
+        let kept = media_dir.join("kept.png");
+        let old_a = media_dir.join("old-a.png");
+        let old_b = media_dir.join("old-b.png");
+        let young = media_dir.join("young.png");
+        for path in [&kept, &old_a, &old_b, &young] {
+            fs::write(path, vec![b'm'; 100]).unwrap();
+        }
+        fs::write(media_dir.join(".tmp-stale"), vec![b't'; 100]).unwrap();
+        let now = SystemTime::now();
+        for (path, age_days) in [(&kept, 10), (&old_a, 9), (&old_b, 8)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_days * 24 * 60 * 60))
+                .unwrap();
+        }
+
+        cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(300)).unwrap();
+        assert!(kept.exists(), "referenced media is never evicted");
+        assert!(!old_a.exists(), "oldest evictable orphan should go first");
+        assert!(old_b.exists(), "newer old orphan fits once under the cap");
+        assert!(
+            young.exists(),
+            "media inside the grace period is never evicted"
+        );
+        assert!(!media_dir.join(".tmp-stale").exists());
+
+        cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(200)).unwrap();
+        assert!(kept.exists());
+        assert!(
+            !old_b.exists(),
+            "the cap still applies to the remaining old orphan"
+        );
+        assert!(young.exists());
+    }
+
+    #[test]
     fn settings_backup_is_written_and_used_when_primary_is_corrupt() {
         let (_dir, paths) = temp_paths();
         let first = Settings {
+            theme_id: Some(ThemeId::Light),
             theme: String::from("Light"),
             sidebar_collapsed: true,
             library_path: Some(paths.library.clone()),
+            ..Settings::default()
         };
         save_settings(&paths, &first).unwrap();
         let second = Settings {
+            theme_id: Some(ThemeId::Dark),
             theme: String::from("Dark"),
             sidebar_collapsed: false,
             library_path: None,
+            ..Settings::default()
         };
         save_settings(&paths, &second).unwrap();
         assert!(paths.settings_backup().exists());
         let backup: Settings =
             serde_json::from_str(&fs::read_to_string(paths.settings_backup()).unwrap()).unwrap();
         assert_eq!(backup.theme, "Light");
+        assert_eq!(backup.theme_id, Some(ThemeId::Light));
         assert_eq!(backup.library_path, first.library_path);
 
         fs::write(&paths.settings, b"{broken").unwrap();

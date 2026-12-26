@@ -152,7 +152,7 @@ pub async fn load_image(
         let path = crate::storage::resolve_local_media(library_root, local).ok_or_else(|| {
             String::from("That local image path isn't inside the library media folder.")
         })?;
-        let image = load_local_image(&path)?;
+        let image = blocking(move || load_local_image(&path)).await?;
         return Ok(LoadedBookmarkImage {
             image,
             preview_hash: None,
@@ -161,18 +161,25 @@ pub async fn load_image(
 
     if let Some(hash_name) = bookmark.preview_hash.as_deref()
         && let Some(path) = crate::storage::resolve_cache_file(cache_dir, hash_name)
-        && path.exists()
     {
-        match load_local_image(&path) {
-            Ok(image) => {
-                return Ok(LoadedBookmarkImage {
-                    image,
-                    preview_hash: Some(hash_name.to_string()),
-                });
+        let image = blocking(move || {
+            if !path.exists() {
+                return Ok(None);
             }
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
+            match load_local_image(&path) {
+                Ok(image) => Ok(Some(image)),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    Ok(None)
+                }
             }
+        })
+        .await?;
+        if let Some(image) = image {
+            return Ok(LoadedBookmarkImage {
+                image,
+                preview_hash: Some(hash_name.to_string()),
+            });
         }
     }
 
@@ -204,13 +211,28 @@ pub async fn load_image(
     )
     .await?;
 
-    let image = decode_and_resize(&bytes)?;
-    let preview_hash = crate::storage::store_cache_image(cache_dir, &bytes)
-        .map_err(|error| format!("Couldn't cache the preview image: {error}"))?;
+    let cache_dir = cache_dir.to_path_buf();
+    let (image, preview_hash) = blocking(move || {
+        let image = decode_and_resize(&bytes)?;
+        let preview_hash = crate::storage::store_cache_image(&cache_dir, &bytes)
+            .map_err(|error| format!("Couldn't cache the preview image: {error}"))?;
+        Ok((image, preview_hash))
+    })
+    .await?;
     Ok(LoadedBookmarkImage {
         image,
         preview_hash: Some(preview_hash),
     })
+}
+
+async fn blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("Background image task failed: {error}"))?
 }
 
 fn load_local_image(path: &Path) -> Result<LoadedImage, String> {

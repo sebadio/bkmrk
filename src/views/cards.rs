@@ -1,0 +1,944 @@
+//! Kind-aware bookmark cards, previews, metadata rows, and footers.
+
+use std::hash::{Hash, Hasher};
+
+use iced::widget::tooltip::Position as TooltipPosition;
+use iced::widget::{
+    button, column, container, image, mouse_area, row, space, stack, text, tooltip,
+};
+use iced::{Center, Color, ContentFit, Element, Length, Widget};
+use uuid::Uuid;
+
+use crate::core::bookmark::{Bookmark, Kind};
+use crate::core::query::View;
+use crate::style;
+use crate::views::{bounded_text, kind_badge, pad, tooltip_box};
+use crate::widgets::{Icon, icon, kind_icon, spinner};
+use crate::{
+    App, CARD_HEIGHT, IMAGE_PREVIEW_HEIGHT, ImageSlot, Message, VIDEO_PREVIEW_HEIGHT, bold,
+    compact_url, has_restricted_tag, read_only_message, shorten,
+};
+
+/// Owned, hashable snapshot of everything one card needs to render.
+///
+/// `iced::widget::lazy` keeps the cached widget subtree while this hash stays
+/// unchanged, so unrelated state updates do not rebuild every card.
+#[derive(Clone)]
+pub(crate) struct CardDependency {
+    id: Uuid,
+    bookmark: Bookmark,
+    tones: style::Tones,
+    theme_index: usize,
+    image: Option<ImageSlot>,
+    image_version: Option<u64>,
+    enriching: bool,
+    preview_failed: bool,
+    hovered: bool,
+    pending_delete: bool,
+}
+
+impl CardDependency {
+    pub(crate) fn new(app: &App, bookmark: &Bookmark, tones: style::Tones) -> Self {
+        let id = bookmark.id;
+        Self {
+            id,
+            bookmark: bookmark.clone(),
+            tones,
+            theme_index: app.theme_index,
+            image: app.images.get(&id).cloned(),
+            image_version: app.image_versions.get(&id).copied(),
+            enriching: app.enriching.contains(&id),
+            preview_failed: app.preview_failed.contains(&id),
+            hovered: app.hovered_card == Some(id),
+            pending_delete: app.pending_delete == Some(id),
+        }
+    }
+
+    pub(crate) fn view(&self) -> Element<'static, Message> {
+        self.card()
+    }
+}
+
+impl Hash for CardDependency {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let bookmark = &self.bookmark;
+        self.id.hash(state);
+        self.theme_index.hash(state);
+        bookmark.schema_version.hash(state);
+        bookmark.url.hash(state);
+        bookmark.kind.hash(state);
+        bookmark.title.hash(state);
+        bookmark.description.hash(state);
+        bookmark.site.hash(state);
+        bookmark.author.hash(state);
+        bookmark.handle.hash(state);
+        bookmark.image_url.hash(state);
+        bookmark.local_image.hash(state);
+        bookmark.preview_hash.hash(state);
+        bookmark.tags.hash(state);
+        bookmark.favorite.hash(state);
+        bookmark.created_at.hash(state);
+        bookmark.updated_at.hash(state);
+        bookmark.published_at.hash(state);
+        bookmark.meta.hash(state);
+        bookmark.stats.hash(state);
+        bookmark.enriched.hash(state);
+        match bookmark.enrich_status {
+            None => 0u8.hash(state),
+            Some(crate::core::bookmark::EnrichStatus::Done) => 1u8.hash(state),
+            Some(crate::core::bookmark::EnrichStatus::Failed) => 2u8.hash(state),
+        }
+        bookmark.title_is_custom.hash(state);
+        bookmark.starter.hash(state);
+        if bookmark.extra.is_empty() {
+            0u8.hash(state);
+        } else {
+            1u8.hash(state);
+            for (key, value) in &bookmark.extra {
+                key.hash(state);
+                serde_json::to_string(value).unwrap_or_default().hash(state);
+            }
+        }
+        self.image_version.hash(state);
+        match &self.image {
+            None => 0u8.hash(state),
+            Some(ImageSlot::Loading) => 1u8.hash(state),
+            Some(ImageSlot::Failed) => 2u8.hash(state),
+            Some(ImageSlot::Ready { width, height, .. }) => {
+                3u8.hash(state);
+                width.hash(state);
+                height.hash(state);
+            }
+        }
+        self.enriching.hash(state);
+        self.preview_failed.hash(state);
+        self.hovered.hash(state);
+        self.pending_delete.hash(state);
+    }
+}
+
+impl CardDependency {
+    fn card(&self) -> Element<'static, Message> {
+        let kind = self.bookmark.kind;
+        let restricted = has_restricted_tag(&self.bookmark.tags);
+
+        let card: Element<'static, Message> = if restricted && !self.hovered {
+            self.restricted_cover()
+        } else {
+            let main: Element<'static, Message> = match kind {
+                Kind::Tweet => self.tweet_main(),
+                Kind::Image => self.image_main(),
+                Kind::Manga => self.manga_main(),
+                Kind::Video => self.video_main(),
+                Kind::Article | Kind::Link => self.text_main(),
+            };
+
+            let body = column![
+                self.meta_row(),
+                container(main)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true),
+                container(self.tags_row()).width(Length::Fill).clip(true),
+                divider(kind),
+                self.footer(),
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+            let inner: Element<'static, Message> = match kind {
+                Kind::Image | Kind::Video => {
+                    let preview = if kind == Kind::Image {
+                        self.image_preview()
+                    } else {
+                        self.video_preview()
+                    };
+                    column![
+                        container(preview)
+                            .width(Length::Fill)
+                            .padding(pad(10.0, 10.0, 0.0, 10.0)),
+                        container(body)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .padding(pad(12.0, 16.0, 12.0, 16.0)),
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .boxed()
+                }
+                _ => container(body)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(pad(16.0, 18.0, 14.0, 18.0))
+                    .boxed(),
+            };
+
+            container(inner)
+                .width(Length::Fill)
+                .height(CARD_HEIGHT)
+                .clip(true)
+                .style(style::card(kind))
+                .boxed()
+        };
+
+        if restricted {
+            mouse_area(card)
+                .on_enter(Message::CardHovered(self.bookmark.id))
+                .on_exit(Message::CardUnhovered(self.bookmark.id))
+                .boxed()
+        } else {
+            card
+        }
+    }
+
+    fn restricted_cover(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let kind = self.bookmark.kind;
+        let accent = t.kind_accent(kind);
+
+        let background: Element<'static, Message> = match self.image.as_ref() {
+            Some(ImageSlot::Ready { blurred, .. }) => image(blurred.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Cover)
+                .border_radius(18)
+                .boxed(),
+            _ => container(
+                container(icon(kind_icon(kind), 84.0, accent.scale_alpha(0.28))).center(120),
+            )
+            .center(Length::Fill)
+            .boxed(),
+        };
+
+        let veil = container(space())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::restricted_veil);
+
+        let hint = container(
+            column![
+                container(text("+18").size(20).font(bold()).color(t.accent))
+                    .center(64)
+                    .style(style::round(t.accent.scale_alpha(0.22))),
+                text("Hover to reveal").size(13).font(bold()).color(t.text),
+                row![
+                    icon(Icon::Eye, 13.0, t.text_soft),
+                    text("Sensitive content").size(11).color(t.text_soft),
+                ]
+                .spacing(5)
+                .align_y(Center),
+            ]
+            .spacing(9)
+            .align_x(Center),
+        )
+        .center(Length::Fill);
+
+        container(
+            stack![background, veil, hint]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(CARD_HEIGHT)
+        .clip(true)
+        .style(style::card(kind))
+        .boxed()
+    }
+
+    fn meta_row(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let kind = bookmark.kind;
+        let mut meta = row![
+            kind_badge(t, kind),
+            bounded_text(
+                shorten(&bookmark.site, 24),
+                12.0,
+                1.2,
+                1,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let show_preview_status = !matches!(kind, Kind::Image | Kind::Video);
+        if bookmark.is_read_only() {
+            let warning = container(
+                row![
+                    icon(Icon::CircleAlert, 11.0, t.danger),
+                    text(format!("Read-only · v{}", bookmark.schema_version))
+                        .size(10)
+                        .font(bold())
+                        .color(t.danger),
+                ]
+                .spacing(4)
+                .align_y(Center),
+            )
+            .padding([3, 7])
+            .style(style::pill(t.danger.scale_alpha(0.14)));
+            meta = meta.push(
+                tooltip(warning, tooltip_box(read_only_message(bookmark), t))
+                    .position(TooltipPosition::Bottom)
+                    .gap(6)
+                    .boxed(),
+            );
+        } else if show_preview_status && self.enriching {
+            meta = meta.push(
+                text("Updating preview…")
+                    .size(11)
+                    .color(t.text_faint)
+                    .boxed(),
+            );
+        } else if show_preview_status && self.preview_failed {
+            meta = meta.push(
+                text("Preview unavailable")
+                    .size(11)
+                    .color(t.text_faint)
+                    .boxed(),
+            );
+        } else if kind == Kind::Image
+            && let Some(ImageSlot::Ready { width, height, .. }) = self.image.as_ref()
+        {
+            meta = meta.push(
+                text(format!("{width} × {height}"))
+                    .size(11)
+                    .color(t.text_faint)
+                    .boxed(),
+            );
+        }
+
+        meta.boxed()
+    }
+
+    fn tweet_main(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let name = bookmark
+            .author
+            .clone()
+            .or_else(|| bookmark.handle.as_ref().map(|handle| format!("@{handle}")))
+            .unwrap_or_else(|| String::from("X post"));
+        let handle_line = bookmark
+            .handle
+            .as_ref()
+            .map(|handle| format!("@{handle}"))
+            .unwrap_or_else(|| String::from("on X"));
+        let initial = name
+            .chars()
+            .find(|character| character.is_alphanumeric())
+            .map(|character| character.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| String::from("X"));
+
+        let header = row![
+            container(text(initial).size(16).font(bold()).color(t.on_accent))
+                .center(38)
+                .style(style::round(t.kind_accent(Kind::Tweet))),
+            column![
+                bounded_text(shorten(&name, 30), 14.0, 1.2, 1, t.text, Length::Fill, true),
+                bounded_text(handle_line, 12.0, 1.2, 1, t.text_muted, Length::Fill, false,),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let mut main = column![header].spacing(8).width(Length::Fill);
+        let description_lines = if bookmark.image_url.is_some() { 2 } else { 4 };
+
+        main = main.push(bounded_text(
+            shorten(&bookmark.description, 200),
+            13.0,
+            1.4,
+            description_lines,
+            t.text_soft,
+            Length::Fill,
+            false,
+        ));
+
+        if bookmark.image_url.is_some() {
+            match self.image.as_ref() {
+                Some(ImageSlot::Ready { handle, .. }) => {
+                    main = main.push(
+                        image(handle.clone())
+                            .width(Length::Fill)
+                            .height(104)
+                            .content_fit(ContentFit::Cover)
+                            .border_radius(10)
+                            .boxed(),
+                    );
+                }
+                Some(ImageSlot::Loading) => {
+                    main = main.push(
+                        container(
+                            column![
+                                spinner(18.0, t.text_faint),
+                                text("Loading media…").size(11).color(t.text_faint),
+                            ]
+                            .spacing(4)
+                            .align_x(Center),
+                        )
+                        .width(Length::Fill)
+                        .height(64)
+                        .align_x(Center)
+                        .align_y(Center)
+                        .style(style::media(t.kind_accent(Kind::Tweet).scale_alpha(0.08)))
+                        .boxed(),
+                    );
+                }
+                Some(ImageSlot::Failed) => {
+                    main = main.push(retryable(
+                        media_placeholder(
+                            t,
+                            "Media unavailable · Retry",
+                            Icon::ImageOff,
+                            false,
+                            64.0,
+                        ),
+                        bookmark.id,
+                    ));
+                }
+                None => {}
+            }
+        }
+
+        let embed_line = bookmark
+            .stats
+            .clone()
+            .map(|stats| shorten(&stats, 66))
+            .unwrap_or_else(|| compact_url(&bookmark.url));
+        main = main.push(
+            container(
+                row![
+                    container(icon(Icon::Twitter, 14.0, t.kind_accent(Kind::Tweet)))
+                        .center(30)
+                        .style(style::round(t.kind_accent(Kind::Tweet).scale_alpha(0.16))),
+                    column![
+                        text("Embedded post")
+                            .size(11)
+                            .font(bold())
+                            .color(t.text_soft),
+                        bounded_text(embed_line, 11.0, 1.2, 1, t.text_faint, Length::Fill, false,),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(9)
+                .align_y(Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(style::media(t.kind_accent(Kind::Tweet).scale_alpha(0.07)))
+            .boxed(),
+        );
+
+        main.boxed()
+    }
+
+    fn image_main(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        column![
+            bounded_text(
+                shorten(&bookmark.title, 64),
+                17.0,
+                1.2,
+                2,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 110),
+                12.0,
+                1.35,
+                2,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
+        ]
+        .spacing(5)
+        .width(Length::Fill)
+        .boxed()
+    }
+
+    fn video_main(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let mut details = column![
+            bounded_text(
+                shorten(&bookmark.title, 64),
+                17.0,
+                1.2,
+                2,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 110),
+                12.0,
+                1.35,
+                2,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+
+        if let Some(stats) = &bookmark.stats {
+            details = details.push(bounded_text(
+                shorten(stats, 36),
+                11.0,
+                1.2,
+                1,
+                t.text_faint,
+                Length::Fill,
+                false,
+            ));
+        }
+
+        details.boxed()
+    }
+
+    fn manga_main(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let accent = t.kind_accent(Kind::Manga);
+        let cover: Element<'static, Message> = match self.image.as_ref() {
+            Some(ImageSlot::Ready { handle, .. }) => image(handle.clone())
+                .width(104)
+                .height(146)
+                .content_fit(ContentFit::Cover)
+                .border_radius(10)
+                .boxed(),
+            Some(ImageSlot::Loading) => manga_cover_placeholder(t, true, false),
+            Some(ImageSlot::Failed) => {
+                retryable(manga_cover_placeholder(t, false, true), bookmark.id)
+            }
+            None => manga_cover_placeholder(t, false, false),
+        };
+
+        let author_line = bookmark
+            .author
+            .clone()
+            .map(|author| shorten(&author, 34))
+            .unwrap_or_else(|| shorten(&bookmark.site, 34));
+
+        let mut details = column![
+            bounded_text(
+                shorten(&bookmark.title, 56),
+                17.0,
+                1.2,
+                3,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(author_line, 12.0, 1.2, 1, t.text_muted, Length::Fill, false,),
+        ]
+        .spacing(5)
+        .width(Length::Fill);
+
+        if let Some(meta) = &bookmark.meta {
+            details = details.push(
+                container(bounded_text(
+                    shorten(meta, 30),
+                    10.0,
+                    1.2,
+                    1,
+                    accent,
+                    Length::Fit.max(180.0),
+                    true,
+                ))
+                .padding([4, 8])
+                .style(style::pill(accent.scale_alpha(0.14)))
+                .boxed(),
+            );
+        }
+
+        details = details.push(bounded_text(
+            shorten(&bookmark.description, 142),
+            12.0,
+            1.35,
+            4,
+            t.text_soft,
+            Length::Fill,
+            false,
+        ));
+
+        if let Some(stats) = &bookmark.stats {
+            details = details.push(bounded_text(
+                shorten(stats, 34),
+                11.0,
+                1.2,
+                1,
+                t.text_faint,
+                Length::Fill,
+                false,
+            ));
+        }
+
+        row![cover, details]
+            .spacing(12)
+            .width(Length::Fill)
+            .align_y(iced::Top)
+            .boxed()
+    }
+
+    fn text_main(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let kind = bookmark.kind;
+        let accent = t.kind_accent(kind);
+        let host = compact_url(&bookmark.url);
+
+        let source = container(
+            row![
+                container(icon(kind_icon(kind), 13.0, accent))
+                    .center(30)
+                    .style(style::round(accent.scale_alpha(0.16))),
+                column![
+                    bounded_text(
+                        shorten(&bookmark.site, 30),
+                        12.0,
+                        1.2,
+                        1,
+                        t.text_soft,
+                        Length::Fill,
+                        true,
+                    ),
+                    bounded_text(host, 11.0, 1.2, 1, t.text_faint, Length::Fill, false,),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(9)
+            .align_y(Center),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(style::media(accent.scale_alpha(0.07)));
+
+        column![
+            bounded_text(
+                shorten(&bookmark.title, 76),
+                17.0,
+                1.2,
+                3,
+                t.text,
+                Length::Fill,
+                true,
+            ),
+            bounded_text(
+                shorten(&bookmark.description, 190),
+                12.0,
+                1.4,
+                5,
+                t.text_muted,
+                Length::Fill,
+                false,
+            ),
+            space().height(2),
+            source,
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .boxed()
+    }
+
+    fn image_preview(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let id = self.bookmark.id;
+        match self.image.as_ref() {
+            Some(ImageSlot::Ready { handle, .. }) => image(handle.clone())
+                .width(Length::Fill)
+                .height(IMAGE_PREVIEW_HEIGHT)
+                .content_fit(ContentFit::Cover)
+                .border_radius(12)
+                .boxed(),
+            Some(ImageSlot::Failed) => retryable(
+                media_placeholder(
+                    t,
+                    "Image preview unavailable · Retry",
+                    Icon::ImageOff,
+                    false,
+                    IMAGE_PREVIEW_HEIGHT,
+                ),
+                id,
+            ),
+            _ => media_placeholder(
+                t,
+                "Loading image…",
+                Icon::Loader,
+                true,
+                IMAGE_PREVIEW_HEIGHT,
+            ),
+        }
+    }
+
+    fn video_preview(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let id = bookmark.id;
+        match self.image.as_ref() {
+            Some(ImageSlot::Ready { handle, .. }) => container(
+                iced::widget::stack![
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(VIDEO_PREVIEW_HEIGHT)
+                        .content_fit(ContentFit::Cover)
+                        .border_radius(12),
+                    container(
+                        container(icon(Icon::Play, 20.0, t.text))
+                            .center(46)
+                            .style(style::round(Color::from_rgba8(0x08, 0x0D, 0x14, 0.84)))
+                    )
+                    .center(Length::Fill),
+                ]
+                .width(Length::Fill)
+                .height(VIDEO_PREVIEW_HEIGHT),
+            )
+            .boxed(),
+            Some(ImageSlot::Failed) => retryable(
+                media_placeholder(
+                    t,
+                    "Video preview unavailable · Retry",
+                    Icon::VideoOff,
+                    false,
+                    VIDEO_PREVIEW_HEIGHT,
+                ),
+                id,
+            ),
+            Some(ImageSlot::Loading) => media_placeholder(
+                t,
+                "Loading video preview…",
+                Icon::Loader,
+                true,
+                VIDEO_PREVIEW_HEIGHT,
+            ),
+            None if bookmark.image_url.is_some() || self.enriching => media_placeholder(
+                t,
+                "Loading video preview…",
+                Icon::Loader,
+                true,
+                VIDEO_PREVIEW_HEIGHT,
+            ),
+            None => media_placeholder(
+                t,
+                "Video preview unavailable",
+                Icon::VideoOff,
+                false,
+                VIDEO_PREVIEW_HEIGHT,
+            ),
+        }
+    }
+
+    fn tags_row(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let mut tags = row![].spacing(6).align_y(Center).width(Length::Fill);
+        for tag in bookmark.tags.iter().take(3) {
+            tags = tags.push(
+                button(
+                    row![
+                        icon(Icon::Hash, 10.0, t.text_soft),
+                        bounded_text(
+                            shorten(tag, 14),
+                            11.0,
+                            1.2,
+                            1,
+                            t.text_soft,
+                            Length::Fit.max(84.0),
+                            false,
+                        ),
+                    ]
+                    .spacing(3)
+                    .align_y(Center),
+                )
+                .on_press(Message::SelectView(View::Tag(tag.clone())))
+                .padding([3, 7])
+                .style(style::chip_button)
+                .boxed(),
+            );
+        }
+        if bookmark.tags.len() > 3 {
+            tags = tags.push(
+                text(format!("+{}", bookmark.tags.len() - 3))
+                    .size(11)
+                    .color(t.text_faint)
+                    .boxed(),
+            );
+        }
+        tags.boxed()
+    }
+
+    fn footer(&self) -> Element<'static, Message> {
+        let t = self.tones;
+        let bookmark = &self.bookmark;
+        let id = bookmark.id;
+        let read_only = bookmark.is_read_only();
+        let pending_delete = self.pending_delete;
+        let star_color = if read_only {
+            t.text_faint
+        } else if bookmark.favorite {
+            t.star
+        } else {
+            t.text_muted
+        };
+        let edit_color = if read_only {
+            t.text_faint
+        } else {
+            t.text_muted
+        };
+        let delete_color = if read_only {
+            t.text_faint
+        } else {
+            t.text_muted
+        };
+        let delete_content: Element<'static, Message> = if pending_delete {
+            text("Remove?").size(12).color(t.danger).boxed()
+        } else {
+            icon(Icon::Trash, 16.0, delete_color)
+        };
+
+        let star_button = button(icon(Icon::Star, 17.0, star_color))
+            .padding([4, 8])
+            .style(style::ghost_button);
+        let edit_button = button(icon(Icon::Pencil, 16.0, edit_color))
+            .padding([4, 8])
+            .style(style::ghost_button);
+        let delete_button = button(delete_content)
+            .padding([5, 8])
+            .style(style::danger_button);
+
+        let star_item: Element<'static, Message> = if read_only {
+            star_button.boxed()
+        } else {
+            star_button.on_press(Message::ToggleFavorite(id)).boxed()
+        };
+        let edit_item: Element<'static, Message> = if read_only {
+            edit_button.boxed()
+        } else {
+            edit_button
+                .on_press(Message::AddForm(crate::update::AddFormMessage::OpenEdit(
+                    id,
+                )))
+                .boxed()
+        };
+        let delete_item: Element<'static, Message> = if read_only {
+            delete_button.boxed()
+        } else {
+            delete_button.on_press(Message::Delete(id)).boxed()
+        };
+
+        row![
+            star_item,
+            edit_item,
+            delete_item,
+            space::horizontal(),
+            button(
+                row![
+                    text("Open").size(12).font(bold()).color(t.text_soft),
+                    icon(Icon::ExternalLink, 13.0, t.text_soft),
+                ]
+                .spacing(5)
+                .align_y(Center),
+            )
+            .on_press(Message::Open(id))
+            .padding([6, 11])
+            .style(style::secondary_button),
+        ]
+        .spacing(4)
+        .align_y(Center)
+        .width(Length::Fill)
+        .boxed()
+    }
+}
+
+fn divider(kind: Kind) -> Element<'static, Message> {
+    container(space())
+        .width(Length::Fill)
+        .height(1)
+        .style(move |theme| container::Style {
+            background: Some(
+                style::Tones::from_theme(theme)
+                    .kind_border(kind)
+                    .scale_alpha(0.8)
+                    .into(),
+            ),
+            ..container::Style::default()
+        })
+        .boxed()
+}
+
+fn retryable(content: Element<'static, Message>, id: Uuid) -> Element<'static, Message> {
+    mouse_area(content)
+        .on_press(Message::RetryImage(id))
+        .boxed()
+}
+
+fn manga_cover_placeholder(
+    t: style::Tones,
+    loading: bool,
+    failed: bool,
+) -> Element<'static, Message> {
+    let accent = t.kind_accent(Kind::Manga);
+    let glyph: Element<'static, Message> = if loading {
+        spinner(26.0, accent)
+    } else {
+        icon(Icon::BookOpen, 30.0, accent)
+    };
+    let label = if loading {
+        "Loading…"
+    } else if failed {
+        "Retry cover"
+    } else {
+        "No cover"
+    };
+    container(
+        column![glyph, text(label).size(9).color(t.text_faint),]
+            .spacing(4)
+            .align_x(Center),
+    )
+    .width(104)
+    .height(146)
+    .align_x(Center)
+    .align_y(Center)
+    .style(style::media(accent.scale_alpha(0.1)))
+    .boxed()
+}
+
+fn media_placeholder(
+    t: style::Tones,
+    label: &'static str,
+    icon_kind: Icon,
+    loading: bool,
+    height: f32,
+) -> Element<'static, Message> {
+    let glyph: Element<'static, Message> = if loading {
+        spinner(24.0, t.text_faint)
+    } else {
+        icon(icon_kind, 24.0, t.text_faint)
+    };
+    container(
+        column![glyph, text(label).size(12).color(t.text_muted),]
+            .spacing(4)
+            .align_x(Center),
+    )
+    .width(Length::Fill)
+    .height(height)
+    .align_x(Center)
+    .align_y(Center)
+    .style(style::media(t.bg_field))
+    .boxed()
+}

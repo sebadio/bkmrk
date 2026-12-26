@@ -1,0 +1,474 @@
+//! Settings view: themes, library folder switching, and starter clean-up.
+
+use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, space, text};
+use iced::{Center, Element, Font, Length, Theme, Widget};
+
+use crate::core::bookmark::Kind;
+use crate::style;
+use crate::theme;
+use crate::update::{LibrarySwitchMessage, SettingsMessage};
+use crate::views::{button_content, pad};
+use crate::widgets::{Icon, icon};
+use crate::{App, CONTROL_HEIGHT, MODAL_WIDTH, bold, shorten};
+
+impl App {
+    pub(crate) fn settings_view(&self) -> Element<'_, SettingsMessage> {
+        let t = self.tones();
+        let starters = self
+            .library
+            .bookmarks
+            .iter()
+            .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
+            .count();
+        let total = self.library.bookmarks.len();
+
+        let back = button(
+            row![
+                icon(Icon::ArrowLeft, 14.0, t.text_soft),
+                text("Back to bookmarks")
+                    .size(12)
+                    .font(bold())
+                    .color(t.text_soft),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .on_press(SettingsMessage::Close)
+        .padding([8, 12])
+        .style(style::secondary_button);
+
+        let header = row![
+            column![
+                text("Settings").size(30).font(bold()).color(t.text),
+                text("Appearance and library housekeeping.")
+                    .size(13)
+                    .color(t.text_muted),
+            ]
+            .spacing(3),
+            space::horizontal(),
+            back,
+        ]
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let mut theme_rows = column![].spacing(10).width(Length::Fill);
+        for (row_index, chunk) in self.themes.chunks(3).enumerate() {
+            let mut cards = row![].spacing(10).width(Length::Fill);
+            for (column_index, candidate) in chunk.iter().enumerate() {
+                let index = row_index * 3 + column_index;
+                cards = cards.push(self.theme_card(index, candidate));
+            }
+            for _ in chunk.len()..3 {
+                cards = cards.push(space().width(Length::Fill).boxed());
+            }
+            theme_rows = theme_rows.push(cards);
+        }
+
+        let theme_section = container(
+            column![
+                row![
+                    icon(Icon::Palette, 18.0, t.accent),
+                    column![
+                        text("Theme").size(18).font(bold()).color(t.text),
+                        text("Switch between iced's built-in themes or bkmrk's midnight palette.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                    space::horizontal(),
+                    text(format!("{} themes", self.themes.len()))
+                        .size(11)
+                        .color(t.text_faint),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                space().height(2),
+                theme_rows,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
+        let mut folder_body = column![
+            text(
+                "Your bookmark records, Trash, and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
+            )
+            .size(12)
+            .line_height(1.4)
+            .color(t.text_muted),
+            row![
+                icon(Icon::HardDrive, 14.0, t.text_soft),
+                text(self.paths.library.display().to_string())
+                    .size(12)
+                    .color(t.text_soft)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .width(Length::Fill),
+            row![
+                button(
+                    row![
+                        icon(Icon::HardDrive, 14.0, t.accent),
+                        text("Change folder…").size(13).font(bold()).color(t.accent),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .on_press(SettingsMessage::PickLibraryFolder)
+                .padding([9, 14])
+                .style(style::secondary_button),
+                text("Opening or moving into an existing library asks first.")
+                    .size(11)
+                    .color(t.text_faint),
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .boxed(),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+
+        if let Some(notice) = self.notice_for_settings() {
+            let is_error = notice.is_error();
+            let color = if is_error { t.danger } else { t.success };
+            folder_body = folder_body.push(
+                container(
+                    row![
+                        icon(
+                            if is_error {
+                                Icon::CircleAlert
+                            } else {
+                                Icon::CircleCheck
+                            },
+                            14.0,
+                            color,
+                        ),
+                        text(notice.message().to_string())
+                            .size(12)
+                            .font(bold())
+                            .color(color),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(style::notice(color.scale_alpha(0.12)))
+                .boxed(),
+            );
+        }
+
+        let folder_section = container(
+            column![
+                row![
+                    icon(Icon::HardDrive, 18.0, t.accent),
+                    column![
+                        text("Library folder").size(18).font(bold()).color(t.text),
+                        text("Synced with Syncthing; caches and settings stay device-local.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                folder_body,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
+        let mut library_body = column![
+            text(
+                "bkmrk planted a starter shelf on first launch. Removing the samples moves their bookmark records to Trash, where you can restore them or empty Trash to delete them permanently; unused sample artwork is removed by a later cleanup, and bookmarks you added are never touched."
+            )
+            .size(12)
+            .line_height(1.4)
+            .color(t.text_muted),
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+
+        if starters > 0 {
+            library_body = library_body.push(
+                row![
+                    button(
+                        row![
+                            icon(Icon::Trash, 14.0, t.danger),
+                            text(format!(
+                                "Remove {starters} sample {}",
+                                if starters == 1 {
+                                    "bookmark"
+                                } else {
+                                    "bookmarks"
+                                }
+                            ))
+                            .size(13)
+                            .font(bold())
+                            .color(t.danger),
+                        ]
+                        .spacing(7)
+                        .align_y(Center),
+                    )
+                    .on_press(SettingsMessage::RemoveStarterBookmarks)
+                    .padding([9, 14])
+                    .style(style::danger_action_button),
+                    text("One click · no confirmation")
+                        .size(11)
+                        .color(t.text_faint),
+                ]
+                .spacing(12)
+                .align_y(Center)
+                .boxed(),
+            );
+        } else {
+            library_body = library_body.push(
+                row![
+                    icon(Icon::CircleCheck, 14.0, t.success),
+                    text("Starter shelf cleared — this library is entirely yours.")
+                        .size(12)
+                        .font(bold())
+                        .color(t.text_soft),
+                ]
+                .spacing(8)
+                .align_y(Center)
+                .boxed(),
+            );
+        }
+
+        library_body = library_body.push(
+            row![
+                icon(Icon::HardDrive, 12.0, t.text_faint),
+                text(format!(
+                    "{total} {} in the library · {}",
+                    if total == 1 { "bookmark" } else { "bookmarks" },
+                    self.paths.library.display()
+                ))
+                .size(11)
+                .color(t.text_faint),
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .boxed(),
+        );
+
+        let starter_section = container(
+            column![
+                row![
+                    icon(Icon::Sparkles, 18.0, t.accent),
+                    column![
+                        text("Starter bookmarks")
+                            .size(18)
+                            .font(bold())
+                            .color(t.text),
+                        text("A one-click clean-up for the bundled sample shelf.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                    space::horizontal(),
+                    container(
+                        text(format!("{starters} of {total}"))
+                            .size(11)
+                            .font(bold())
+                            .color(if starters > 0 { t.accent } else { t.success }),
+                    )
+                    .padding([4, 9])
+                    .style(style::pill(if starters > 0 {
+                        t.accent.scale_alpha(0.14)
+                    } else {
+                        t.success.scale_alpha(0.14)
+                    },)),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                library_body,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
+        let body = scrollable(
+            column![theme_section, folder_section, starter_section]
+                .spacing(16)
+                .padding(pad(0.0, 4.0, 24.0, 2.0))
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .direction(style::scroll_direction())
+        .style(style::scrollable_style);
+
+        container(
+            column![header, space().height(4), body]
+                .spacing(14)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(pad(24.0, 28.0, 0.0, 28.0))
+        .boxed()
+    }
+
+    pub(crate) fn theme_card<'a>(
+        &'a self,
+        index: usize,
+        candidate: &'a Theme,
+    ) -> Element<'a, SettingsMessage> {
+        let t = self.tones();
+        let selected = index == self.theme_index;
+        let preview = style::Tones::from_theme(candidate);
+        let label = theme::name(candidate);
+        let mark: Element<'a, SettingsMessage> = if selected {
+            icon(Icon::Check, 14.0, t.accent)
+        } else {
+            space().width(0).boxed()
+        };
+
+        let swatches = row![
+            container(space())
+                .width(15)
+                .height(15)
+                .style(style::swatch(preview.bg)),
+            container(space())
+                .width(15)
+                .height(15)
+                .style(style::swatch(preview.bg_panel)),
+            container(space())
+                .width(15)
+                .height(15)
+                .style(style::swatch(preview.accent)),
+            container(space())
+                .width(15)
+                .height(15)
+                .style(style::swatch(preview.kind_accent(Kind::Manga))),
+        ]
+        .spacing(4);
+
+        button(
+            column![
+                row![
+                    text(shorten(&label, 24))
+                        .size(13)
+                        .font(if selected { bold() } else { Font::default() })
+                        .color(t.text),
+                    space::horizontal(),
+                    mark,
+                ]
+                .align_y(Center)
+                .width(Length::Fill),
+                swatches,
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .on_press(SettingsMessage::SetTheme(index))
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(style::theme_card(selected))
+        .boxed()
+    }
+
+    pub(crate) fn library_switch_modal(&self) -> Element<'_, LibrarySwitchMessage> {
+        let t = self.tones();
+        let Some(target) = &self.library_switch else {
+            return space().boxed();
+        };
+        let body = column![
+            row![
+                text("Library folder already in use")
+                    .size(20)
+                    .font(bold())
+                    .color(t.text),
+                space::horizontal(),
+                button(button_content(
+                    icon(Icon::X, 16.0, t.text_soft),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(LibrarySwitchMessage::Cancel)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+            ]
+            .align_y(Center)
+            .width(Length::Fill),
+            text(format!(
+                "{} already contains a bkmrk library.",
+                target.display()
+            ))
+            .size(13)
+            .line_height(1.35)
+            .color(t.text_soft)
+            .width(Length::Fill),
+            text("Open existing switches to that library and leaves your current folder untouched. Move current library here merges your bookmarks into the target without replacing its items, then switches. Both folders stay on disk.")
+                .size(12)
+                .line_height(1.45)
+                .color(t.text_muted)
+                .width(Length::Fill),
+            row![
+                space::horizontal(),
+                button(button_content(
+                    text("Cancel").size(14).color(t.text),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(LibrarySwitchMessage::Cancel)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+                button(button_content(
+                    text("Open existing").size(14).color(t.text),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(LibrarySwitchMessage::OpenExisting)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::secondary_button),
+                button(button_content(
+                    text("Move current library here").size(14).font(bold()).color(t.on_accent),
+                    CONTROL_HEIGHT,
+                ))
+                .on_press(LibrarySwitchMessage::MoveHere)
+                .height(CONTROL_HEIGHT)
+                .padding([0, 14])
+                .style(style::primary_button),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .width(Length::Fill),
+        ]
+        .spacing(16)
+        .width(Length::Fill);
+
+        opaque(
+            mouse_area(
+                container(opaque(
+                    container(body)
+                        .width(MODAL_WIDTH)
+                        .padding(24)
+                        .style(style::modal_dialog),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center(Length::Fill)
+                .style(style::modal_backdrop),
+            )
+            .on_press(LibrarySwitchMessage::Cancel),
+        )
+        .capture_scroll(true)
+        .boxed()
+    }
+}

@@ -1,0 +1,322 @@
+//! Add/Edit bookmark modal update handling.
+
+use std::path::PathBuf;
+
+use iced::Task;
+use iced::widget::{Id, operation};
+use uuid::Uuid;
+
+use crate::core::bookmark::Kind;
+use crate::core::query::View;
+use crate::{AddForm, App, Message, Notice, URL_INPUT_ID, parse_tags, read_only_message};
+use crate::{loader, storage};
+
+#[derive(Debug, Clone)]
+pub(crate) enum AddFormMessage {
+    UrlChanged(String),
+    TitleChanged(String),
+    TagsChanged(String),
+    Open,
+    OpenEdit(Uuid),
+    Close,
+    ToggleFavorite(bool),
+    PickImageFile,
+    ImageFilePicked(Option<PathBuf>),
+    Submit,
+}
+
+impl App {
+    pub(crate) fn handle_add_form(&mut self, message: AddFormMessage) -> Task<Message> {
+        match message {
+            AddFormMessage::UrlChanged(value) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    if !value.trim().is_empty() {
+                        form.image = None;
+                    }
+                    form.url_input = value;
+                }
+                self.clear_notice_for_add_form();
+                Task::none()
+            }
+            AddFormMessage::TitleChanged(value) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.title_input = value;
+                }
+                self.clear_notice_for_add_form();
+                Task::none()
+            }
+            AddFormMessage::TagsChanged(value) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.tags_input = value;
+                }
+                self.clear_notice_for_add_form();
+                Task::none()
+            }
+            AddFormMessage::Open => {
+                if self.add_form.is_none() {
+                    self.add_form = Some(AddForm::new());
+                    self.search_open = false;
+                    self.hovered_card = None;
+                }
+                operation::focus(Id::new(URL_INPUT_ID))
+            }
+            AddFormMessage::OpenEdit(id) => {
+                if let Some(note) = self.read_only_error(id) {
+                    self.pending_delete = None;
+                    self.notice = Some(Notice::Sidebar(note));
+                    Task::none()
+                } else if self.add_form.is_some() {
+                    Task::none()
+                } else if let Some(bookmark) = self.library.find(id).cloned() {
+                    let mut form = AddForm::new();
+                    form.editing = Some(id);
+                    form.image = bookmark.local_image.as_deref().and_then(|relative| {
+                        storage::resolve_local_media(&self.paths.library, relative)
+                    });
+                    form.url_input = if bookmark.local_image.is_some() {
+                        String::new()
+                    } else {
+                        bookmark.url.clone()
+                    };
+                    form.title_input = bookmark.title.clone();
+                    form.tags_input = bookmark.tags.join(", ");
+                    form.favorite = bookmark.favorite;
+                    self.add_form = Some(form);
+                    self.search_open = false;
+                    self.hovered_card = None;
+                    operation::focus(Id::new(URL_INPUT_ID))
+                } else {
+                    Task::none()
+                }
+            }
+            AddFormMessage::Close => {
+                self.close_add_modal();
+                Task::none()
+            }
+            AddFormMessage::ToggleFavorite(checked) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.favorite = checked;
+                }
+                Task::none()
+            }
+            AddFormMessage::PickImageFile => {
+                Task::perform(loader::pick_image_file(), AddFormMessage::ImageFilePicked)
+                    .map(Message::AddForm)
+            }
+            AddFormMessage::ImageFilePicked(Some(path)) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.image = Some(path);
+                    form.url_input.clear();
+                }
+                self.clear_notice_for_add_form();
+                Task::none()
+            }
+            AddFormMessage::ImageFilePicked(None) => Task::none(),
+            AddFormMessage::Submit => self.submit_modal(),
+        }
+    }
+
+    pub(crate) fn close_add_modal(&mut self) {
+        self.add_form = None;
+        self.clear_notice_for_add_form();
+    }
+
+    fn submit_modal(&mut self) -> Task<Message> {
+        let Some(form) = self.add_form.as_ref() else {
+            return Task::none();
+        };
+        if form.image.is_none() && form.url_input.trim().is_empty() {
+            self.notice = Some(Notice::AddForm(String::from(
+                "Paste a link or add an image first.",
+            )));
+            return Task::none();
+        }
+
+        let title = form.title_input.trim().to_string();
+        let tags = parse_tags(&form.tags_input);
+        let favorite = form.favorite;
+        let editing = form.editing;
+        let image = form.image.clone();
+        let url_input = form.url_input.trim().to_string();
+
+        if let Some(id) = editing {
+            return self.submit_edit(id, title, tags, favorite, image, url_input);
+        }
+
+        let bookmark = if let Some(path) = image {
+            let Some(media_path) = self.import_modal_image(&path) else {
+                return Task::none();
+            };
+            let source_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("image");
+            self.library.add_local_image(&media_path, source_name)
+        } else {
+            match self.library.add_url(&url_input) {
+                Ok(bookmark) => bookmark,
+                Err(error) => {
+                    self.notice = Some(Notice::AddForm(error.to_string()));
+                    return Task::none();
+                }
+            }
+        };
+
+        let id = bookmark.id;
+        let kind = bookmark.kind;
+        if !title.is_empty() {
+            self.library.set_title(id, &title);
+        }
+        self.library.set_tags(id, tags);
+        self.library.set_favorite(id, favorite);
+
+        self.close_add_modal();
+        self.trash_open = false;
+        let keeps_view = matches!(self.view, View::All)
+            || matches!(self.view, View::Kind(selected) if selected == kind);
+        if !keeps_view {
+            self.view = View::All;
+        }
+        self.search.clear();
+        self.search_open = false;
+        self.invalidate_visible();
+        let mut tasks = vec![self.persist_bookmark(id)];
+
+        let has_image = self
+            .library
+            .find(id)
+            .is_some_and(|bookmark| bookmark.local_image.is_some() || bookmark.image_url.is_some());
+        if has_image {
+            tasks.push(self.queue_image_load(id));
+        }
+        if kind != Kind::Image {
+            tasks.push(self.queue_preview(id));
+        }
+        Task::batch(tasks)
+    }
+
+    fn submit_edit(
+        &mut self,
+        id: Uuid,
+        title: String,
+        tags: Vec<String>,
+        favorite: bool,
+        modal_image: Option<PathBuf>,
+        url_input: String,
+    ) -> Task<Message> {
+        let Some(original) = self.library.find(id).cloned() else {
+            self.close_add_modal();
+            return Task::none();
+        };
+        if original.is_read_only() {
+            self.notice = Some(Notice::AddForm(read_only_message(&original)));
+            return Task::none();
+        }
+
+        let mut source_changed = false;
+        let mut kind = original.kind;
+        let existing_media = original
+            .local_image
+            .as_deref()
+            .and_then(|relative| storage::resolve_local_media(&self.paths.library, relative));
+        let replacing_image = modal_image
+            .as_ref()
+            .is_some_and(|path| existing_media.as_deref() != Some(path.as_path()));
+
+        if replacing_image {
+            let path = modal_image
+                .clone()
+                .expect("replacing_image requires a picked path");
+            let Some(media_path) = self.import_modal_image(&path) else {
+                return Task::none();
+            };
+            let source_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("image");
+            match self
+                .library
+                .replace_local_image(id, &media_path, source_name)
+            {
+                Some(updated_kind) => {
+                    kind = updated_kind;
+                    source_changed = true;
+                }
+                None => {
+                    self.close_add_modal();
+                    return Task::none();
+                }
+            }
+        } else if modal_image.is_none() {
+            let input = url_input.trim();
+            if original.local_image.is_some() || original.url != input {
+                match self.library.replace_url(id, input) {
+                    Ok(Some(updated_kind)) => {
+                        kind = updated_kind;
+                        source_changed = true;
+                    }
+                    Ok(None) => {
+                        self.close_add_modal();
+                        return Task::none();
+                    }
+                    Err(error) => {
+                        self.notice = Some(Notice::AddForm(error.to_string()));
+                        return Task::none();
+                    }
+                }
+            }
+        }
+
+        if !title.is_empty() && title != original.title {
+            self.library.set_title(id, &title);
+        }
+        self.library.set_tags(id, tags);
+        self.library.set_favorite(id, favorite);
+        self.close_add_modal();
+
+        if source_changed {
+            let keeps_view = matches!(self.view, View::All)
+                || matches!(self.view, View::Kind(selected) if selected == kind);
+            if !keeps_view {
+                self.view = View::All;
+            }
+            self.images.remove(&id);
+            self.image_versions.remove(&id);
+            self.enriching.remove(&id);
+            self.preview_versions.remove(&id);
+            self.preview_failed.remove(&id);
+            if self.hovered_card == Some(id) {
+                self.hovered_card = None;
+            }
+        }
+        self.invalidate_visible();
+        let save_task = self.persist_bookmark(id);
+
+        if source_changed {
+            let has_image = self.library.find(id).is_some_and(|bookmark| {
+                bookmark.local_image.is_some() || bookmark.image_url.is_some()
+            });
+            let mut tasks = vec![save_task];
+            if has_image {
+                tasks.push(self.queue_image_load(id));
+            }
+            if kind != Kind::Image {
+                tasks.push(self.queue_preview(id));
+            }
+            Task::batch(tasks)
+        } else {
+            save_task
+        }
+    }
+
+    fn import_modal_image(&mut self, source: &std::path::Path) -> Option<String> {
+        match storage::import_media(&self.paths.library, source) {
+            Ok(relative) => Some(relative),
+            Err(error) => {
+                tracing::warn!(error = %error, "couldn't import local image");
+                self.notice = Some(Notice::AddForm(format!("Couldn't add that image: {error}")));
+                None
+            }
+        }
+    }
+}

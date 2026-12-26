@@ -8,6 +8,22 @@ use iced::{Border, Color, Shadow, Theme, Vector};
 
 use crate::core::bookmark::Kind;
 
+// Mix ratios between palette roles, grouped here so surface hierarchy stays
+// consistent across the application.
+const ACCENT_HOVER_DARK_MIX: f32 = 0.16;
+const ACCENT_HOVER_LIGHT_MIX: f32 = 0.12;
+const BORDER_MIX: f32 = 0.82;
+const BORDER_STRONG_MIX: f32 = 0.68;
+const TEXT_SOFT_MIX: f32 = 0.18;
+const TEXT_MUTED_MIX: f32 = 0.40;
+const TEXT_FAINT_MIX: f32 = 0.58;
+const KIND_ACCENT_LIGHT_MIX: f32 = 0.42;
+const KIND_TINT_DARK_MIX: f32 = 0.09;
+const KIND_TINT_LIGHT_MIX: f32 = 0.07;
+const KIND_BORDER_DARK_MIX: f32 = 0.34;
+const KIND_BORDER_LIGHT_MIX: f32 = 0.30;
+const DROPDOWN_SURFACE_MIX: f32 = 0.035;
+
 /// Concrete colors derived from the active theme, for use in view code.
 #[derive(Debug, Clone, Copy)]
 pub struct Tones {
@@ -61,9 +77,9 @@ impl Tones {
 
         let accent = palette.primary.base.color;
         let accent_hover = if is_dark {
-            accent.mix(Color::WHITE, 0.16)
+            accent.mix(Color::WHITE, ACCENT_HOVER_DARK_MIX)
         } else {
-            accent.mix(Color::BLACK, 0.12)
+            accent.mix(Color::BLACK, ACCENT_HOVER_LIGHT_MIX)
         };
 
         Self {
@@ -78,12 +94,12 @@ impl Tones {
             },
             bg_hover: palette.background.weak.color,
             bg_chip: palette.background.weak.color,
-            border: text.mix(bg, 0.82),
-            border_strong: text.mix(bg, 0.68),
+            border: text.mix(bg, BORDER_MIX),
+            border_strong: text.mix(bg, BORDER_STRONG_MIX),
             text,
-            text_soft: text.mix(bg, 0.18),
-            text_muted: text.mix(bg, 0.40),
-            text_faint: text.mix(bg, 0.58),
+            text_soft: text.mix(bg, TEXT_SOFT_MIX),
+            text_muted: text.mix(bg, TEXT_MUTED_MIX),
+            text_faint: text.mix(bg, TEXT_FAINT_MIX),
             accent,
             accent_hover,
             on_accent: palette.primary.base.text,
@@ -106,7 +122,7 @@ impl Tones {
         if self.is_dark {
             base
         } else {
-            base.mix(Color::BLACK, 0.42)
+            base.mix(Color::BLACK, KIND_ACCENT_LIGHT_MIX)
         }
     }
 
@@ -114,7 +130,11 @@ impl Tones {
     pub fn kind_tint(&self, kind: Kind) -> Color {
         self.bg_panel.mix(
             self.kind_accent(kind),
-            if self.is_dark { 0.09 } else { 0.07 },
+            if self.is_dark {
+                KIND_TINT_DARK_MIX
+            } else {
+                KIND_TINT_LIGHT_MIX
+            },
         )
     }
 
@@ -122,17 +142,40 @@ impl Tones {
     pub fn kind_border(&self, kind: Kind) -> Color {
         self.bg_panel.mix(
             self.kind_accent(kind),
-            if self.is_dark { 0.34 } else { 0.30 },
+            if self.is_dark {
+                KIND_BORDER_DARK_MIX
+            } else {
+                KIND_BORDER_LIGHT_MIX
+            },
         )
     }
 }
 
-fn shadow(tones: Tones, blur_radius: f32, offset: f32) -> Shadow {
+fn shadow_with_alpha(
+    tones: Tones,
+    blur_radius: f32,
+    offset: f32,
+    dark_alpha: f32,
+    light_alpha: f32,
+) -> Shadow {
     Shadow {
-        color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.30 } else { 0.08 }),
+        color: Color::from_rgba8(
+            0,
+            0,
+            0,
+            if tones.is_dark {
+                dark_alpha
+            } else {
+                light_alpha
+            },
+        ),
         offset: Vector::new(0.0, offset),
         blur_radius,
     }
+}
+
+fn shadow(tones: Tones, blur_radius: f32, offset: f32) -> Shadow {
+    shadow_with_alpha(tones, blur_radius, offset, 0.30, 0.08)
 }
 
 /// Sidebar surface.
@@ -303,18 +346,14 @@ pub fn key_badge(theme: &Theme) -> container::Style {
 pub fn dropdown(theme: &Theme) -> container::Style {
     let tones = Tones::from_theme(theme);
     container::Style {
-        background: Some(tones.bg_panel.mix(tones.text, 0.035).into()),
+        background: Some(tones.bg_panel.mix(tones.text, DROPDOWN_SURFACE_MIX).into()),
         text_color: Some(tones.text),
         border: Border {
             color: tones.border,
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.45 } else { 0.16 }),
-            offset: Vector::new(0.0, 16.0),
-            blur_radius: 40.0,
-        },
+        shadow: shadow_with_alpha(tones, 40.0, 16.0, 0.45, 0.16),
         ..container::Style::default()
     }
 }
@@ -336,10 +375,16 @@ pub fn suggestion_row(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Nocturnal dim layer behind the Add bookmark dialog.
-pub fn modal_backdrop(_theme: &Theme) -> container::Style {
+/// Dim layer behind dialogs, tinted from the active theme.
+pub fn modal_backdrop(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
     container::Style {
-        background: Some(Color::from_rgba8(0x0b, 0x0c, 0x10, 0.72).into()),
+        background: Some(
+            tones
+                .bg
+                .scale_alpha(if tones.is_dark { 0.72 } else { 0.46 })
+                .into(),
+        ),
         ..container::Style::default()
     }
 }
@@ -355,11 +400,7 @@ pub fn modal_dialog(theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 16.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, if tones.is_dark { 0.50 } else { 0.20 }),
-            offset: Vector::new(0.0, 18.0),
-            blur_radius: 48.0,
-        },
+        shadow: shadow_with_alpha(tones, 48.0, 18.0, 0.50, 0.20),
         ..container::Style::default()
     }
 }
@@ -652,8 +693,7 @@ pub fn notice(background: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Soft pill background for a badge.
-pub fn pill(background: Color) -> impl Fn(&Theme) -> container::Style {
+fn rounded_badge(background: Color) -> impl Fn(&Theme) -> container::Style {
     move |theme| container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
@@ -665,17 +705,14 @@ pub fn pill(background: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Soft pill background for a badge.
+pub fn pill(background: Color) -> impl Fn(&Theme) -> container::Style {
+    rounded_badge(background)
+}
+
 /// Round avatar or brand tile.
 pub fn round(background: Color) -> impl Fn(&Theme) -> container::Style {
-    move |theme| container::Style {
-        background: Some(background.into()),
-        text_color: Some(Tones::from_theme(theme).text),
-        border: Border {
-            radius: 100.0.into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    }
+    rounded_badge(background)
 }
 
 /// Small preview dot shown on a theme card.

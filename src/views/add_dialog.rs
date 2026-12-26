@@ -1,0 +1,218 @@
+//! Add/Edit bookmark modal.
+
+use iced::widget::text::LineHeight;
+use iced::widget::{
+    Id, button, checkbox, column, container, mouse_area, opaque, row, space, text, text_input,
+};
+use iced::{Center, Element, Length, Pixels, Widget};
+
+use crate::style;
+use crate::update::AddFormMessage;
+use crate::views::{button_content, pad};
+use crate::widgets::{Icon, icon};
+use crate::{
+    App, CONTROL_HEIGHT, FIELD_LINE_HEIGHT, FIELD_PADDING_Y, FIELD_TEXT_SIZE, MODAL_WIDTH,
+    URL_INPUT_ID, bold, shorten,
+};
+
+impl App {
+    pub(crate) fn add_modal(&self) -> Element<'_, AddFormMessage> {
+        opaque(
+            mouse_area(
+                container(opaque(self.add_dialog()))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center(Length::Fill)
+                    .style(style::modal_backdrop),
+            )
+            .on_press(AddFormMessage::Close),
+        )
+        .capture_scroll(true)
+        .boxed()
+    }
+
+    pub(crate) fn add_dialog(&self) -> Element<'_, AddFormMessage> {
+        let t = self.tones();
+        let Some(form) = self.add_form.as_ref() else {
+            return space().boxed();
+        };
+        let editing = form.editing.is_some();
+
+        let header = row![
+            text(if editing {
+                "Edit bookmark"
+            } else {
+                "Add bookmark"
+            })
+            .size(22)
+            .font(bold())
+            .color(t.text),
+            space::horizontal(),
+            button(button_content(
+                icon(Icon::X, 16.0, t.text_soft),
+                CONTROL_HEIGHT,
+            ))
+            .on_press(AddFormMessage::Close)
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::secondary_button),
+        ]
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let link_field = column![
+            text("Link").size(14).font(bold()).color(t.text),
+            text_input(
+                "Paste a link — X post, image, manga, article…",
+                &form.url_input,
+            )
+            .id(Id::new(URL_INPUT_ID))
+            .on_input(AddFormMessage::UrlChanged)
+            .on_submit(AddFormMessage::Submit)
+            .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+            .size(FIELD_TEXT_SIZE)
+            .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+            .width(Length::Fill)
+            .style(style::field),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        let (upload_label, upload_color) = match &form.image {
+            Some(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("image");
+                (format!("Selected: {}", shorten(name, 34)), t.accent)
+            }
+            None => (
+                String::from(if editing {
+                    "Replace image from your device"
+                } else {
+                    "Add image from your device"
+                }),
+                t.text_soft,
+            ),
+        };
+
+        let upload_button = button(
+            container(
+                row![
+                    icon(Icon::ImagePlus, 18.0, upload_color),
+                    text(upload_label).size(14).color(upload_color),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .width(Length::Fill)
+            .height(80.0)
+            .align_x(Center)
+            .align_y(Center),
+        )
+        .on_press(AddFormMessage::PickImageFile)
+        .width(Length::Fill)
+        .height(80.0)
+        .padding([0, 14])
+        .style(style::upload_button);
+
+        let title_field = column![
+            text("Title").size(14).font(bold()).color(t.text),
+            text_input("Leave blank to use the page title", &form.title_input,)
+                .on_input(AddFormMessage::TitleChanged)
+                .on_submit(AddFormMessage::Submit)
+                .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+                .size(FIELD_TEXT_SIZE)
+                .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+                .width(Length::Fill)
+                .style(style::field),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        let tags_field = column![
+            text("Tags").size(14).font(bold()).color(t.text),
+            text_input("design, reading", &form.tags_input)
+                .on_input(AddFormMessage::TagsChanged)
+                .on_submit(AddFormMessage::Submit)
+                .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+                .size(FIELD_TEXT_SIZE)
+                .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+                .width(Length::Fill)
+                .style(style::field),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        let favorite = container(
+            checkbox(form.favorite)
+                .label("Add to favorites")
+                .on_toggle(AddFormMessage::ToggleFavorite)
+                .size(18.0)
+                .spacing(10.0)
+                .text_size(14.0)
+                .style(style::checkbox_style),
+        )
+        .height(CONTROL_HEIGHT)
+        .align_y(Center);
+
+        let footer = row![
+            space::horizontal(),
+            button(button_content(
+                text("Cancel").size(14).color(t.text),
+                CONTROL_HEIGHT,
+            ))
+            .on_press(AddFormMessage::Close)
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::secondary_button),
+            button(button_content(
+                row![
+                    icon(
+                        if editing { Icon::Check } else { Icon::Plus },
+                        16.0,
+                        t.on_accent,
+                    ),
+                    text(if editing {
+                        "Save changes"
+                    } else {
+                        "Add bookmark"
+                    })
+                    .size(14)
+                    .font(bold())
+                    .color(t.on_accent),
+                ]
+                .spacing(8)
+                .align_y(Center),
+                CONTROL_HEIGHT,
+            ))
+            .on_press(AddFormMessage::Submit)
+            .height(CONTROL_HEIGHT)
+            .padding([0, 14])
+            .style(style::primary_button),
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let mut form =
+            column![header.boxed(), link_field.boxed(), upload_button.boxed()].spacing(16);
+        if let Some(error) = self.notice_for_add_form() {
+            form = form.push(
+                container(text(error).size(12).color(t.danger))
+                    .width(Length::Fill)
+                    .boxed(),
+            );
+        }
+        form = form.push(title_field.boxed());
+        form = form.push(tags_field.boxed());
+        form = form.push(favorite.boxed());
+        form = form.push(footer.boxed());
+
+        container(form.width(Length::Fill))
+            .width(MODAL_WIDTH)
+            .padding(24)
+            .style(style::modal_dialog)
+            .boxed()
+    }
+}
