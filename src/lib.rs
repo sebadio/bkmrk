@@ -62,6 +62,18 @@ const SEARCH_SUGGESTIONS: [(&str, &str); 5] = [
 
 /// Start the desktop application.
 pub fn run() -> iced::Result {
+    let paths = storage::default_paths();
+    let _instance_lock = match storage::acquire_instance_lock(&paths) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("bkmrk: {error}");
+            std::process::exit(1);
+        }
+    };
+    let _log_guard = init_logging(&paths);
+    install_panic_hook();
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting bkmrk");
+
     iced::application(App::new, App::update, App::view)
         .title("bkmrk — bookmarks, unpacked")
         .theme(theme)
@@ -73,6 +85,46 @@ pub fn run() -> iced::Result {
         .antialiasing(true)
         .subscription(App::subscription)
         .run()
+}
+
+fn init_logging(paths: &storage::Paths) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    if let Err(error) = std::fs::create_dir_all(&paths.cache_dir) {
+        eprintln!(
+            "bkmrk: couldn't create the cache/log folder {}: {error}",
+            paths.cache_dir.display()
+        );
+        return None;
+    }
+    let appender = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(storage::LOG_FILE_PREFIX)
+        .max_log_files(7)
+        .build(&paths.cache_dir)
+    {
+        Ok(appender) => appender,
+        Err(error) => {
+            eprintln!(
+                "bkmrk: couldn't open the log file in {}: {error}",
+                paths.cache_dir.display()
+            );
+            return None;
+        }
+    };
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let _ = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    Some(guard)
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, "application panicked");
+        default_hook(info);
+    }));
 }
 
 fn theme(state: &App) -> Theme {
@@ -161,6 +213,8 @@ struct UndoTrash {
 
 struct App {
     library: Library,
+    saved_hashes: HashMap<Uuid, String>,
+    network_enabled: bool,
     paths: storage::Paths,
     view: View,
     sort: Sort,
@@ -205,15 +259,10 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let mut paths = storage::default_paths();
         let mut startup_notes = Vec::new();
-        let settings = match storage::load_settings(&paths) {
-            Ok(settings) => settings,
-            Err(error) => {
-                startup_notes.push(format!(
-                    "Couldn't read saved settings ({error}); using defaults."
-                ));
-                Settings::default()
-            }
-        };
+        let (settings, settings_note) = storage::load_settings_with_note(&paths);
+        if let Some(note) = settings_note {
+            startup_notes.push(note);
+        }
         if let Some(library_path) = &settings.library_path {
             paths = paths.with_library(library_path.clone());
         }
@@ -228,7 +277,20 @@ impl App {
         if let Some(note) = storage::run_startup_cleanup(&paths, &library, &trash) {
             startup_notes.push(note);
         }
+        let network_enabled = match loader::network_status() {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(error = %error, "HTTP client unavailable; enrichment disabled");
+                startup_notes.push(format!("Network previews are disabled: {error}"));
+                false
+            }
+        };
         let storage_note = (!startup_notes.is_empty()).then(|| startup_notes.join(" "));
+        let saved_hashes = library
+            .bookmarks
+            .iter()
+            .map(|bookmark| (bookmark.id, storage::bookmark_hash(bookmark)))
+            .collect();
         let themes = theme::catalog();
         let theme_index = themes
             .iter()
@@ -240,6 +302,8 @@ impl App {
 
         let mut app = Self {
             library,
+            saved_hashes,
+            network_enabled,
             paths,
             view: View::All,
             sort: Sort::Newest,
@@ -425,7 +489,14 @@ impl App {
                                 self.clear_bookmark_state(bookmark.id);
                                 removed += 1;
                             }
-                            Err(error) => delete_error = Some(error),
+                            Err(error) => {
+                                tracing::warn!(
+                                    bookmark = %bookmark.id,
+                                    error = %error,
+                                    "couldn't move sample bookmark to Trash"
+                                );
+                                delete_error = Some(error);
+                            }
                         }
                     }
                     if removed > 0 {
@@ -545,6 +616,7 @@ impl App {
                         return self.switch_library(target, LibrarySwitchAction::MoveToEmpty);
                     }
                     Err(error) => {
+                        tracing::warn!(error = %error, "couldn't inspect library target");
                         self.settings_error =
                             Some(format!("Couldn't inspect that folder: {error}"));
                     }
@@ -617,6 +689,11 @@ impl App {
                             });
                         }
                         Err(error) => {
+                            tracing::warn!(
+                                bookmark = %id,
+                                error = %error,
+                                "couldn't move bookmark to Trash"
+                            );
                             self.storage_note =
                                 Some(format!("Couldn't move that bookmark to Trash: {error}"));
                         }
@@ -656,6 +733,11 @@ impl App {
                         Task::none()
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            bookmark = %id,
+                            error = %error,
+                            "couldn't restore bookmark from Trash"
+                        );
                         self.storage_note =
                             Some(format!("Couldn't restore that bookmark: {error}"));
                         Task::none()
@@ -690,6 +772,11 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            bookmark = %id,
+                            error = %error,
+                            "couldn't permanently delete bookmark from Trash"
+                        );
                         self.storage_note = Some(format!(
                             "Couldn't permanently delete that bookmark: {error}"
                         ));
@@ -734,6 +821,7 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(error = %error, "couldn't empty Trash");
                         self.storage_note = Some(format!("Couldn't empty Trash: {error}"));
                     }
                 }
@@ -764,6 +852,11 @@ impl App {
                         Task::none()
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            bookmark = %undo.id,
+                            error = %error,
+                            "couldn't undo move to Trash"
+                        );
                         self.storage_note =
                             Some(format!("Couldn't restore that bookmark: {error}"));
                         Task::none()
@@ -794,9 +887,24 @@ impl App {
                                 }
                             }
                         }
-                        None => PathBuf::from(bookmark.url),
+                        None => {
+                            if let Err(error) =
+                                crate::core::classify::validate_web_url(&bookmark.url)
+                            {
+                                let message = error.to_string();
+                                self.storage_note = Some(message.clone());
+                                self.add_error = Some(message);
+                                return Task::none();
+                            }
+                            PathBuf::from(bookmark.url)
+                        }
                     };
                     if let Err(error) = open::that(&target) {
+                        tracing::warn!(
+                            bookmark = %id,
+                            error = %error,
+                            "couldn't open bookmark target"
+                        );
                         self.add_error = Some(format!("Couldn't open that bookmark: {error}"));
                     }
                 }
@@ -1158,6 +1266,7 @@ impl App {
         match storage::import_media(&self.paths.library, source) {
             Ok(relative) => Some(relative),
             Err(error) => {
+                tracing::warn!(error = %error, "couldn't import local image");
                 self.add_error = Some(format!("Couldn't add that image: {error}"));
                 None
             }
@@ -1197,16 +1306,19 @@ impl App {
     }
 
     fn upsert_bookmark(&mut self, bookmark: Bookmark) {
+        let id = bookmark.id;
+        let hash = storage::bookmark_hash(&bookmark);
         if let Some(existing) = self
             .library
             .bookmarks
             .iter_mut()
-            .find(|candidate| candidate.id == bookmark.id)
+            .find(|candidate| candidate.id == id)
         {
             *existing = bookmark;
         } else {
             self.library.bookmarks.push(bookmark);
         }
+        self.saved_hashes.insert(id, hash);
     }
 
     fn refresh_trash(&mut self) -> Option<String> {
@@ -1216,6 +1328,7 @@ impl App {
     }
 
     fn clear_bookmark_state(&mut self, id: Uuid) {
+        self.saved_hashes.remove(&id);
         self.images.remove(&id);
         self.enriching.remove(&id);
         self.preview_failed.remove(&id);
@@ -1247,6 +1360,7 @@ impl App {
         };
         self.library_switch = None;
         if let Err(error) = result {
+            tracing::warn!(error = %error, "couldn't switch libraries");
             self.settings_error = Some(format!("Couldn't switch libraries: {error}"));
             return Task::none();
         }
@@ -1255,6 +1369,7 @@ impl App {
         let mut settings = self.settings.clone();
         settings.library_path = Some(target);
         if let Err(error) = storage::save_settings(&new_paths, &settings) {
+            tracing::warn!(error = %error, "couldn't save the new library location");
             self.settings_error = Some(format!("Couldn't save the new library location: {error}"));
             return Task::none();
         }
@@ -1264,6 +1379,12 @@ impl App {
         let (library, load_note) = storage::load_or_seed(&self.paths);
         let (trash, trash_note) = storage::load_trash(&self.paths.library);
         self.library = library;
+        self.saved_hashes = self
+            .library
+            .bookmarks
+            .iter()
+            .map(|bookmark| (bookmark.id, storage::bookmark_hash(bookmark)))
+            .collect();
         self.trash = trash;
         self.storage_note = match (load_note, trash_note) {
             (Some(left), Some(right)) => Some(format!("{left} {right}")),
@@ -1335,7 +1456,7 @@ impl App {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
-        if bookmark.is_read_only() {
+        if bookmark.is_read_only() || !self.network_enabled {
             return Task::none();
         }
         if !self.enriching.insert(id) {
@@ -1370,9 +1491,27 @@ impl App {
         if bookmark.is_read_only() {
             return;
         }
-        match storage::save_bookmark(&self.paths.library, &bookmark) {
-            Ok(()) => self.storage_note = None,
+        let expected = self.saved_hashes.get(&id).cloned();
+        match storage::save_bookmark_checked(&self.paths.library, &bookmark, expected.as_deref()) {
+            Ok(outcome) => {
+                if outcome.merged_from_disk {
+                    let title = outcome.bookmark.title.clone();
+                    tracing::warn!(
+                        bookmark = %id,
+                        "merged on-disk bookmark changes during save"
+                    );
+                    self.upsert_bookmark(outcome.bookmark);
+                    self.storage_note = Some(format!(
+                        "Merged changes saved by another copy of bkmrk into \"{title}\"."
+                    ));
+                } else {
+                    self.saved_hashes
+                        .insert(id, storage::bookmark_hash(&outcome.bookmark));
+                    self.storage_note = None;
+                }
+            }
             Err(error) => {
+                tracing::warn!(bookmark = %id, error = %error, "autosave failed");
                 self.storage_note = Some(format!("Autosave failed: {error}"));
             }
         }
@@ -1380,6 +1519,7 @@ impl App {
 
     fn persist_settings(&mut self) {
         if let Err(error) = storage::save_settings(&self.paths, &self.settings) {
+            tracing::warn!(error = %error, "couldn't save settings");
             self.storage_note = Some(format!("Couldn't save settings: {error}"));
         }
     }

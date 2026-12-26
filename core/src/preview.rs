@@ -1,10 +1,9 @@
 //! Parse rich previews from X / Twitter JSON and ordinary HTML pages.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
-use regex::Regex;
+use scraper::{Html, Selector};
 use serde_json::Value;
 use url::Url;
 
@@ -160,11 +159,12 @@ fn compact_count(value: u64) -> String {
 
 /// Extract Open Graph, Twitter Card, and `<title>` metadata from an HTML page.
 pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
-    let head = slice_head(body, 2_000_000);
-    let metas = meta_tags(head);
+    let head = slice_head(body, RAW_PREVIEW_HTML_LIMIT);
+    let document = Html::parse_document(head);
+    let metas = meta_tags(&document);
 
     let title = first_meta(&metas, &["og:title", "twitter:title"])
-        .or_else(|| title_tag(head))
+        .or_else(|| title_tag(&document))
         .map(|text| clean_text(&text))
         .filter(|text| !text.is_empty())
         .map(|text| truncate_chars(&text, 140));
@@ -194,6 +194,11 @@ pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
     )
     .and_then(|raw| resolve_url(base_url, &raw));
 
+    let author = first_meta(&metas, &["author", "article:author", "og:article:author"])
+        .map(|text| clean_text(&text))
+        .filter(|text| !text.is_empty())
+        .map(|text| truncate_chars(&text, 100));
+
     let published_at = first_meta(
         &metas,
         &[
@@ -209,7 +214,7 @@ pub fn parse_page_preview(body: &str, base_url: &str) -> PreviewData {
         title,
         description,
         site,
-        author: None,
+        author,
         handle: None,
         image_url,
         published_at,
@@ -260,66 +265,36 @@ fn format_timestamp(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn meta_tags(html: &str) -> HashMap<String, String> {
-    static META_TAG: OnceLock<Regex> = OnceLock::new();
-    static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
-    let meta_tag = META_TAG.get_or_init(|| {
-        Regex::new(r"(?is)<meta\b[^>]*>").expect("invariant: meta tag regex is valid")
-    });
-    let attribute = ATTRIBUTE.get_or_init(|| {
-        Regex::new(r#"(?is)([a-z_:][-a-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
-            .expect("invariant: attribute regex is valid")
-    });
+/// Maximum number of leading HTML bytes scanned for preview metadata.
+const RAW_PREVIEW_HTML_LIMIT: usize = 2_000_000;
 
+fn meta_tags(document: &Html) -> HashMap<String, String> {
+    let selector = Selector::parse("meta").expect("invariant: meta selector is valid");
     let mut map = HashMap::new();
 
-    for tag in meta_tag.find_iter(html) {
-        let mut key = None;
-        let mut content = None;
-
-        for capture in attribute.captures_iter(tag.as_str()) {
-            let Some(name) = capture.get(1) else {
-                continue;
-            };
-            let value = capture
-                .get(2)
-                .or_else(|| capture.get(3))
-                .or_else(|| capture.get(4))
-                .map(|value| value.as_str())
-                .unwrap_or("");
-            let name = name.as_str().to_ascii_lowercase();
-            match name.as_str() {
-                "property" | "name" | "itemprop" => {
-                    if key.is_none() {
-                        key = Some(value.to_ascii_lowercase());
-                    }
-                }
-                "content" if content.is_none() => {
-                    content = Some(value.to_string());
-                }
-                _ => {}
+    for element in document.select(&selector) {
+        let key = element
+            .attr("property")
+            .or_else(|| element.attr("name"))
+            .or_else(|| element.attr("itemprop"));
+        let content = element.attr("content");
+        if let (Some(key), Some(content)) = (key, content) {
+            let key = key.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                map.entry(key).or_insert_with(|| content.to_string());
             }
-        }
-
-        if let (Some(key), Some(content)) = (key, content)
-            && !key.is_empty()
-        {
-            map.entry(key).or_insert(content);
         }
     }
 
     map
 }
 
-fn title_tag(html: &str) -> Option<String> {
-    static TITLE: OnceLock<Regex> = OnceLock::new();
-    let title = TITLE.get_or_init(|| {
-        Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").expect("invariant: title regex is valid")
-    });
-    title
-        .captures(html)
-        .and_then(|captures| captures.get(1))
-        .map(|capture| capture.as_str().to_string())
+fn title_tag(document: &Html) -> Option<String> {
+    let selector = Selector::parse("title").expect("invariant: title selector is valid");
+    document
+        .select(&selector)
+        .next()
+        .map(|element| element.text().collect())
 }
 
 fn first_meta(map: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
@@ -527,6 +502,43 @@ mod tests {
             preview.image_url.as_deref(),
             Some("https://example.com/deep.jpg")
         );
+    }
+
+    #[test]
+    fn html_meta_parsing_handles_angle_brackets_and_extracts_authors() {
+        let html = r#"
+            <html><head>
+              <meta property="og:title" content="A > B &amp; C">
+              <meta name="author" content="Ada Lovelace">
+              <meta property="article:author" content="Grace Hopper">
+              <meta property="og:image" content="https://example.com/cover.png">
+            </head></html>
+        "#;
+
+        let preview = parse_page_preview(html, "https://example.com/posts/1");
+        assert_eq!(preview.title.as_deref(), Some("A > B & C"));
+        assert_eq!(preview.author.as_deref(), Some("Ada Lovelace"));
+        assert_eq!(
+            preview.image_url.as_deref(),
+            Some("https://example.com/cover.png")
+        );
+
+        let fallback_author = parse_page_preview(
+            r#"<meta property="article:author" content="Grace Hopper">"#,
+            "https://example.com/posts/1",
+        );
+        assert_eq!(fallback_author.author.as_deref(), Some("Grace Hopper"));
+    }
+
+    #[test]
+    fn og_image_after_the_first_two_megabytes_is_ignored() {
+        let mut html = String::from(r#"<meta property="og:title" content="Head title">"#);
+        html.push_str(&" ".repeat(2_000_000));
+        html.push_str(r#"<meta property="og:image" content="https://example.com/late.png">"#);
+
+        let preview = parse_page_preview(&html, "https://example.com/posts/1");
+        assert_eq!(preview.title.as_deref(), Some("Head title"));
+        assert_eq!(preview.image_url, None);
     }
 
     #[test]

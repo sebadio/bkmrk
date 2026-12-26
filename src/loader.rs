@@ -6,13 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use reqwest::Client;
 
 use crate::core::bookmark::{Bookmark, Kind, PreviewData};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) bkmrk/0.1 Safari/537.36";
-const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 1400;
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 const BLUR_MAX_EDGE: u32 = 180;
 
 /// A decoded image ready for iced, with its original dimensions for captions.
@@ -41,19 +45,47 @@ async fn fetch_tweet_preview(bookmark: &Bookmark) -> Result<PreviewData, String>
         .ok_or_else(|| String::from("That X link doesn't contain a post id."))?;
     let endpoint = format!("https://api.fxtwitter.com/status/{status_id}");
 
-    let response = client()
+    let fx_error = match fetch_fxtwitter(&endpoint).await {
+        Ok(preview) => return Ok(preview),
+        Err(error) => error,
+    };
+    tracing::warn!(
+        url = %bookmark.url,
+        error = %fx_error,
+        "FxTwitter preview failed; falling back to page HTML"
+    );
+
+    match fetch_page_preview(bookmark).await {
+        Ok(preview) => Ok(preview),
+        Err(page_error) => Err(format!("{fx_error} {page_error}")),
+    }
+}
+
+async fn fetch_fxtwitter(endpoint: &str) -> Result<PreviewData, String> {
+    let response = client()?
         .get(endpoint)
         .header("Accept", "application/json")
         .send()
         .await
         .map_err(describe_request_error)?;
-    let body = response.text().await.map_err(describe_request_error)?;
-
+    if !response.status().is_success() {
+        return Err(format!(
+            "FxTwitter answered with HTTP {}.",
+            response.status().as_u16()
+        ));
+    }
+    let bytes = read_body_limited(
+        response,
+        MAX_HTML_BYTES,
+        "The X preview response is too large.",
+    )
+    .await?;
+    let body = String::from_utf8_lossy(&bytes);
     crate::core::preview::parse_tweet_json(&body)
 }
 
 async fn fetch_page_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
-    let response = client()
+    let response = client()?
         .get(&bookmark.url)
         .header(
             "Accept",
@@ -70,7 +102,12 @@ async fn fetch_page_preview(bookmark: &Bookmark) -> Result<PreviewData, String> 
         ));
     }
 
-    let bytes = response.bytes().await.map_err(describe_request_error)?;
+    let bytes = read_body_limited(
+        response,
+        MAX_HTML_BYTES,
+        "That page is too large for a preview.",
+    )
+    .await?;
     if bytes.is_empty() {
         return Err(String::from("The site returned an empty page."));
     }
@@ -144,7 +181,7 @@ pub async fn load_image(
         .as_deref()
         .ok_or_else(|| String::from("This bookmark has no image to load."))?;
 
-    let response = client()
+    let response = client()?
         .get(url)
         .header(
             "Accept",
@@ -160,16 +197,12 @@ pub async fn load_image(
             response.status().as_u16()
         ));
     }
-    if let Some(length) = response.content_length()
-        && length > MAX_IMAGE_BYTES
-    {
-        return Err(String::from("That image is too large to preview."));
-    }
-
-    let bytes = response.bytes().await.map_err(describe_request_error)?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(String::from("That image is too large to preview."));
-    }
+    let bytes = read_body_limited(
+        response,
+        MAX_IMAGE_BYTES,
+        "That image is too large to preview.",
+    )
+    .await?;
 
     let image = decode_and_resize(&bytes)?;
     let preview_hash = crate::storage::store_cache_image(cache_dir, &bytes)
@@ -181,14 +214,32 @@ pub async fn load_image(
 }
 
 fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Couldn't read the local image: {error}"))?;
+    if metadata.len() > crate::storage::MAX_LOCAL_IMAGE_BYTES {
+        return Err(String::from("That local image is larger than 64 MiB."));
+    }
     let bytes =
         std::fs::read(path).map_err(|error| format!("Couldn't read the local image: {error}"))?;
+    if bytes.len() as u64 > crate::storage::MAX_LOCAL_IMAGE_BYTES {
+        return Err(String::from("That local image is larger than 64 MiB."));
+    }
     decode_and_resize(&bytes)
 }
 
 fn decode_and_resize(bytes: &[u8]) -> Result<LoadedImage, String> {
-    let decoded = image::load_from_memory(bytes)
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
         .map_err(|_| String::from("That image format couldn't be decoded."))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|error| match error {
+        image::ImageError::Limits(_) => String::from("That image is too large to decode."),
+        _ => String::from("That image format couldn't be decoded."),
+    })?;
     let width = decoded.width();
     let height = decoded.height();
 
@@ -254,24 +305,56 @@ pub async fn pick_library_folder() -> Option<PathBuf> {
         .map(|handle| handle.path().to_path_buf())
 }
 
-fn client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .timeout(Duration::from_secs(15))
-            .connect_timeout(Duration::from_secs(8))
-            .user_agent(USER_AGENT)
-            .build()
-            .expect("invariant: HTTP client configuration is valid")
-    })
+async fn read_body_limited(
+    response: reqwest::Response,
+    limit: usize,
+    too_large_message: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(length) = response.content_length()
+        && length > limit as u64
+    {
+        return Err(too_large_message.to_string());
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(describe_request_error)?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large_message.to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Whether the shared HTTP client could be built without panicking.
+pub fn network_status() -> Result<(), String> {
+    client().map(|_| ())
+}
+
+fn client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(8))
+                .user_agent(USER_AGENT)
+                .build()
+                .map_err(|error| format!("Couldn't set up the HTTP client: {error}"))
+        })
+        .as_ref()
+        .map_err(|error| error.to_string())
 }
 
 fn describe_request_error(error: reqwest::Error) -> String {
-    if error.is_timeout() {
+    let message = if error.is_timeout() {
         String::from("The preview request timed out.")
     } else if error.is_connect() {
         String::from("Couldn't reach that site.")
     } else {
         format!("Preview request failed: {error}")
-    }
+    };
+    tracing::warn!(error = %error, message = %message, "preview request failed");
+    message
 }

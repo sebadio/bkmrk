@@ -58,11 +58,7 @@ pub fn classify(input: &str) -> Result<ParsedLink, AddError> {
         format!("https://{trimmed}")
     };
     let mut url = Url::parse(&candidate).map_err(|_| AddError::Invalid)?;
-
-    match url.scheme() {
-        "http" | "https" => {}
-        _ => return Err(AddError::UnsupportedScheme),
-    }
+    validate_scheme(&url)?;
 
     let host = url
         .host_str()
@@ -174,6 +170,19 @@ pub fn classify(input: &str) -> Result<ParsedLink, AddError> {
         image_url: None,
         meta: None,
     })
+}
+
+/// Verify that a stored URL still uses an allowed web scheme before opening it.
+pub fn validate_web_url(input: &str) -> Result<(), AddError> {
+    let url = Url::parse(input.trim()).map_err(|_| AddError::Invalid)?;
+    validate_scheme(&url)
+}
+
+fn validate_scheme(url: &Url) -> Result<(), AddError> {
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        _ => Err(AddError::UnsupportedScheme),
+    }
 }
 
 /// Extract the numeric status id from an X / Twitter post URL.
@@ -1197,6 +1206,25 @@ mod tests {
             classify("ftp://example.com/file.zip"),
             Err(AddError::UnsupportedScheme)
         );
+    }
+
+    #[test]
+    fn open_validation_rejects_non_web_schemes() {
+        assert!(validate_web_url("https://example.com/notes").is_ok());
+        assert!(validate_web_url("http://localhost:8080/").is_ok());
+        assert_eq!(
+            validate_web_url("file:///etc/passwd"),
+            Err(AddError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_web_url("javascript:alert(1)"),
+            Err(AddError::UnsupportedScheme)
+        );
+        assert_eq!(
+            validate_web_url("ftp://example.com/file.zip"),
+            Err(AddError::UnsupportedScheme)
+        );
+        assert_eq!(validate_web_url("not a link"), Err(AddError::Invalid));
     }
 
     #[test]

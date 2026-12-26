@@ -43,6 +43,12 @@ const SEED_ART: [(&str, &[u8]); 4] = [
 /// How long unreferenced media waits before cleanup, to let Syncthing settle.
 pub const MEDIA_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Maximum size of a local image accepted from disk.
+pub const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Prefix used by rolling diagnostic log files in the cache folder.
+pub const LOG_FILE_PREFIX: &str = "bkmrk.log";
+
 /// A bookmark waiting in `trash/` for restore or permanent deletion.
 #[derive(Debug, Clone)]
 pub struct TrashItem {
@@ -84,6 +90,16 @@ impl Paths {
     /// Return a copy of these paths pointed at another library folder.
     pub fn with_library(&self, library: PathBuf) -> Self {
         Self::new(self.config_dir.clone(), self.cache_dir.clone(), library)
+    }
+
+    /// Backup copy of the settings file.
+    pub fn settings_backup(&self) -> PathBuf {
+        self.settings.with_extension("json.bak")
+    }
+
+    /// Lock file preventing two live instances from sharing this config folder.
+    pub fn lock_file(&self) -> PathBuf {
+        self.config_dir.join("bkmrk.lock")
     }
 }
 
@@ -146,20 +162,94 @@ pub fn default_paths() -> Paths {
     Paths::new(config_dir, cache_dir, library)
 }
 
-/// Read saved preferences. A missing file means defaults.
-pub fn load_settings(paths: &Paths) -> io::Result<Settings> {
-    if !paths.settings.exists() {
-        return Ok(Settings::default());
-    }
-    let contents = fs::read_to_string(&paths.settings)?;
+fn read_settings_file(path: &Path) -> io::Result<Option<Settings>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     serde_json::from_str(&contents)
+        .map(Some)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 
-/// Write saved preferences atomically.
+/// Read saved preferences. A missing file means defaults; an unreadable primary
+/// file falls back to `settings.json.bak` when available.
+#[allow(dead_code)]
+pub fn load_settings(paths: &Paths) -> io::Result<Settings> {
+    match read_settings_file(&paths.settings) {
+        Ok(Some(settings)) => Ok(settings),
+        Ok(None) => Ok(Settings::default()),
+        Err(primary_error) => {
+            tracing::warn!(
+                path = %paths.settings.display(),
+                error = %primary_error,
+                "couldn't read settings; trying backup"
+            );
+            match read_settings_file(&paths.settings_backup()) {
+                Ok(Some(settings)) => Ok(settings),
+                _ => Err(primary_error),
+            }
+        }
+    }
+}
+
+/// Load preferences with a user-facing note explaining any backup or default fallback.
+pub fn load_settings_with_note(paths: &Paths) -> (Settings, Option<String>) {
+    match read_settings_file(&paths.settings) {
+        Ok(Some(settings)) => (settings, None),
+        Ok(None) => (Settings::default(), None),
+        Err(primary_error) => {
+            tracing::warn!(
+                path = %paths.settings.display(),
+                error = %primary_error,
+                "couldn't read settings; trying backup"
+            );
+            match read_settings_file(&paths.settings_backup()) {
+                Ok(Some(settings)) => {
+                    let note = format!(
+                        "Couldn't read settings.json ({primary_error}); restored settings from settings.json.bak."
+                    );
+                    tracing::warn!(note = %note, "restored settings from backup");
+                    (settings, Some(note))
+                }
+                Ok(None) => {
+                    let note =
+                        format!("Couldn't read settings.json ({primary_error}); using defaults.");
+                    tracing::warn!(note = %note, "settings unreadable; using defaults");
+                    (Settings::default(), Some(note))
+                }
+                Err(backup_error) => {
+                    let note = format!(
+                        "Couldn't read settings.json ({primary_error}) or settings.json.bak ({backup_error}); using defaults."
+                    );
+                    tracing::warn!(note = %note, "settings and backup unreadable; using defaults");
+                    (Settings::default(), Some(note))
+                }
+            }
+        }
+    }
+}
+
+/// Write saved preferences atomically, keeping the previous valid file as a backup.
 pub fn save_settings(paths: &Paths, settings: &Settings) -> io::Result<()> {
     let json =
         serde_json::to_vec_pretty(settings).map_err(|error| io::Error::other(error.to_string()))?;
+    let backup = paths.settings_backup();
+    match fs::read_to_string(&paths.settings) {
+        Ok(contents) => {
+            if serde_json::from_str::<Settings>(&contents).is_ok() {
+                atomic_write(&backup, contents.as_bytes())?;
+            } else {
+                tracing::warn!(
+                    path = %paths.settings.display(),
+                    "existing settings are unreadable; leaving the previous backup untouched"
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     atomic_write(&paths.settings, &json)
 }
 
@@ -232,6 +322,59 @@ pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
 /// Save one bookmark atomically to `items/<uuid>.json`.
 pub fn save_bookmark(library_root: &Path, bookmark: &Bookmark) -> io::Result<()> {
     save_record_in_dir(&library_root.join("items"), bookmark)
+}
+
+/// Hash the canonical bookmark content used to detect on-disk edits between saves.
+pub fn bookmark_hash(bookmark: &Bookmark) -> String {
+    sha256_hex(canonical_json(bookmark).as_bytes())
+}
+
+/// Result of a conflict-aware save.
+#[derive(Debug, Clone)]
+pub struct SaveOutcome {
+    /// Bookmark content now on disk (possibly merged with another writer).
+    pub bookmark: Bookmark,
+    /// Whether on-disk changes were merged into the in-memory bookmark.
+    pub merged_from_disk: bool,
+}
+
+/// Save one bookmark, re-reading the disk first when a baseline hash exists.
+///
+/// If another process or synced copy changed the item since it was loaded,
+/// the disk copy and the in-memory copy are merged with [`merge_conflict`]
+/// before writing, and the merged result is returned.
+pub fn save_bookmark_checked(
+    library_root: &Path,
+    bookmark: &Bookmark,
+    expected_hash: Option<&str>,
+) -> io::Result<SaveOutcome> {
+    let path = item_path(library_root, bookmark.id);
+    let mut result = bookmark.clone();
+    let mut merged_from_disk = false;
+
+    if let Some(expected_hash) = expected_hash {
+        match read_bookmark(&path, bookmark.id) {
+            Ok(disk) => {
+                if bookmark_hash(&disk) != expected_hash {
+                    result = merge_conflict(&disk, &result);
+                    result.id = bookmark.id;
+                    merged_from_disk = true;
+                    tracing::warn!(
+                        bookmark = %bookmark.id,
+                        "on-disk bookmark changed since load; merging before save"
+                    );
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    save_record_in_dir(&library_root.join("items"), &result)?;
+    Ok(SaveOutcome {
+        bookmark: result,
+        merged_from_disk,
+    })
 }
 
 fn save_record_in_dir(items_dir: &Path, bookmark: &Bookmark) -> io::Result<()> {
@@ -370,7 +513,28 @@ pub fn empty_trash(library_root: &Path) -> io::Result<usize> {
 
 /// Copy a picked image into `media/` as `media/<sha256>.<ext>`.
 pub fn import_media(library_root: &Path, source: &Path) -> io::Result<String> {
+    let metadata = fs::metadata(source)?;
+    if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "that image is {} bytes; the maximum local image size is {} MiB",
+                metadata.len(),
+                MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     let bytes = fs::read(source)?;
+    if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "that image is {} bytes; the maximum local image size is {} MiB",
+                bytes.len(),
+                MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     store_media_bytes(library_root, &bytes)
 }
 
@@ -380,9 +544,7 @@ pub fn store_media_bytes(library_root: &Path, bytes: &[u8]) -> io::Result<String
     let hash = sha256_hex(bytes);
     let relative = format!("media/{hash}.{ext}");
     let path = library_root.join(&relative);
-    if !path.exists() {
-        atomic_write(&path, bytes)?;
-    }
+    atomic_write(&path, bytes)?;
     Ok(relative)
 }
 
@@ -422,6 +584,10 @@ pub fn resolve_local_media(library_root: &Path, relative: &str) -> Option<PathBu
 }
 
 /// Run cleanup on every launch and record the dates in `state.json`.
+///
+/// If any item JSON cannot be parsed, it is renamed to `<name>.invalid` and
+/// cache/media cleanup is skipped for this launch so unsupported or damaged
+/// items do not lose media that a newer build or repair tool may still need.
 pub fn run_startup_cleanup(
     paths: &Paths,
     library: &Library,
@@ -431,31 +597,129 @@ pub fn run_startup_cleanup(
     let mut state = match load_or_create_state(paths) {
         Ok(state) => state,
         Err(error) => {
+            tracing::warn!(error = %error, "couldn't read device state");
             notes.push(format!("Couldn't read device state ({error})."));
             let state = State::default();
             if let Err(error) = save_state(paths, &state) {
+                tracing::warn!(error = %error, "couldn't save fresh device state");
                 notes.push(format!("Couldn't save device state ({error})."));
             }
             state
         }
     };
 
+    let (skip_cleanup, quarantine_notes) = quarantine_invalid_items(&paths.library);
+    notes.extend(quarantine_notes);
+
+    if skip_cleanup {
+        if let Err(error) = save_state(paths, &state) {
+            tracing::warn!(error = %error, "couldn't save device state");
+            notes.push(format!("Couldn't save device state ({error})."));
+        }
+        return Some(notes.join(" "));
+    }
+
     let now = now_timestamp();
     if let Err(error) = cleanup_cache(paths, library, trash) {
+        tracing::warn!(error = %error, "cache cleanup failed");
         notes.push(format!("Cache cleanup failed: {error}."));
     } else {
         state.last_cache_cleanup = Some(now.clone());
     }
     if let Err(error) = cleanup_media(&paths.library, library, trash, MEDIA_GRACE) {
+        tracing::warn!(error = %error, "media cleanup failed");
         notes.push(format!("Media cleanup failed: {error}."));
     } else {
         state.last_media_cleanup = Some(now);
     }
     if let Err(error) = save_state(paths, &state) {
+        tracing::warn!(error = %error, "couldn't save device state");
         notes.push(format!("Couldn't save device state ({error})."));
     }
 
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+fn quarantine_invalid_items(library_root: &Path) -> (bool, Vec<String>) {
+    let mut quarantine = false;
+    let mut notes = Vec::new();
+    for folder in ["items", "trash"] {
+        let directory = library_root.join(folder);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                quarantine = true;
+                let note = format!(
+                    "Couldn't check the library {folder} for unreadable items ({error}); skipped cleanup this launch."
+                );
+                tracing::warn!(folder, error = %error, "couldn't scan folder for unreadable items");
+                notes.push(note);
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    quarantine = true;
+                    let note = format!(
+                        "Couldn't read a library {folder} entry ({error}); skipped cleanup this launch."
+                    );
+                    tracing::warn!(folder, error = %error, "couldn't read library entry");
+                    notes.push(note);
+                    continue;
+                }
+            };
+            if !matches!(entry.file_type(), Ok(kind) if kind.is_file()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if parse_item_filename(file_name).is_none() {
+                continue;
+            }
+            let path = entry.path();
+            let parsed = fs::read_to_string(&path).and_then(|contents| {
+                serde_json::from_str::<Bookmark>(&contents)
+                    .map(|_| ())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+            });
+            if parsed.is_ok() {
+                continue;
+            }
+            quarantine = true;
+            let invalid_name = format!("{file_name}.invalid");
+            let invalid_path = directory.join(&invalid_name);
+            match fs::rename(&path, &invalid_path) {
+                Ok(()) => {
+                    let note = format!(
+                        "Moved unreadable item {file_name} to {invalid_name}; skipped cache and media cleanup this launch."
+                    );
+                    tracing::warn!(
+                        path = %path.display(),
+                        quarantined = %invalid_path.display(),
+                        "quarantined unreadable item JSON"
+                    );
+                    notes.push(note);
+                }
+                Err(error) => {
+                    let note = format!(
+                        "Couldn't quarantine unreadable item {file_name} ({error}); skipped cache and media cleanup this launch."
+                    );
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "couldn't quarantine unreadable item JSON"
+                    );
+                    notes.push(note);
+                }
+            }
+        }
+    }
+    (quarantine, notes)
 }
 
 fn all_bookmarks<'a>(
@@ -485,6 +749,9 @@ pub fn cleanup_cache(paths: &Paths, library: &Library, trash: &[TrashItem]) -> i
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name.starts_with(LOG_FILE_PREFIX) {
+            continue;
+        }
         if name.starts_with(".tmp-") || !referenced.contains(name.as_ref()) {
             remove_file_if_exists(&entry.path())?;
         }
@@ -688,6 +955,7 @@ fn load_records_in_dir(
             return (Vec::new(), notes);
         }
         Err(error) => {
+            tracing::warn!(folder, error = %error, "couldn't read library folder");
             notes.push(format!("Couldn't read the library {folder} ({error})."));
             return (Vec::new(), notes);
         }
@@ -697,6 +965,7 @@ fn load_records_in_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
+                tracing::warn!(folder, error = %error, "couldn't read library entry");
                 notes.push(format!("Couldn't read a library entry ({error})."));
                 continue;
             }
@@ -725,10 +994,12 @@ fn load_records_in_dir(
     let mut records = Vec::new();
     for (uuid, group) in groups {
         if let Some((_, Err(error))) = &group.canonical {
+            tracing::warn!(bookmark = %uuid, error = %error, "couldn't load bookmark");
             notes.push(error.clone());
             continue;
         }
         if let Some((_, Err(error))) = group.conflicts.iter().find(|(_, result)| result.is_err()) {
+            tracing::warn!(bookmark = %uuid, error = %error, "couldn't load conflict copy");
             notes.push(error.clone());
             continue;
         }
@@ -776,6 +1047,11 @@ fn load_records_in_dir(
         merged.id = uuid;
 
         if let Err(error) = save_record_in_dir(&records_dir, &merged) {
+            tracing::warn!(
+                bookmark = %uuid,
+                error = %error,
+                "couldn't save merged bookmark; conflict copies left in place"
+            );
             notes.push(format!(
                 "Couldn't save merged bookmark {} ({error}); conflict copies were left in place.",
                 uuid
@@ -786,6 +1062,12 @@ fn load_records_in_dir(
         }
         for path in conflict_paths {
             if let Err(error) = remove_file_if_exists(&path) {
+                tracing::warn!(
+                    bookmark = %uuid,
+                    path = %path.display(),
+                    error = %error,
+                    "merged bookmark but couldn't remove conflict copy"
+                );
                 notes.push(format!(
                     "Merged bookmark {} but couldn't remove {} ({error}).",
                     uuid,
@@ -945,7 +1227,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = fs::File::create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, path)
+        fs::rename(&temp, path)?;
+        // Best effort: persist the directory entry so the rename survives a crash.
+        let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -959,6 +1244,115 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Guard returned while this process owns the single-instance lock.
+#[derive(Debug)]
+pub struct InstanceLock {
+    path: PathBuf,
+    pid: u32,
+    _file: fs::File,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if let Ok(contents) = fs::read_to_string(&self.path)
+            && contents.trim().parse::<u32>().ok() == Some(self.pid)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Acquire the per-config-folder lock, reclaiming a lock left by a dead PID.
+pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, String> {
+    fs::create_dir_all(&paths.config_dir).map_err(|error| {
+        format!(
+            "Couldn't create the config folder {}: {error}",
+            paths.config_dir.display()
+        )
+    })?;
+    let lock_path = paths.lock_file();
+    let pid = std::process::id();
+
+    for _ in 0..3 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let contents = format!("{pid}\n");
+                if let Err(error) = file
+                    .write_all(contents.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    return Err(format!(
+                        "Couldn't write the instance lock {}: {error}",
+                        lock_path.display()
+                    ));
+                }
+                return Ok(InstanceLock {
+                    path: lock_path,
+                    pid,
+                    _file: file,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = fs::read_to_string(&lock_path).unwrap_or_default();
+                let existing_pid = existing.trim().parse::<u32>().ok();
+                if let Some(existing_pid) = existing_pid
+                    && pid_is_running(existing_pid)
+                {
+                    return Err(format!(
+                        "Another bkmrk window is already running (PID {existing_pid}). Close it first."
+                    ));
+                }
+                tracing::warn!(
+                    path = %lock_path.display(),
+                    pid = ?existing_pid,
+                    "reclaiming stale instance lock"
+                );
+                if let Err(error) = remove_file_if_exists(&lock_path) {
+                    return Err(format!(
+                        "Couldn't remove the stale instance lock {}: {error}",
+                        lock_path.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Couldn't acquire the instance lock {}: {error}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "bkmrk is already running; couldn't lock {}.",
+        lock_path.display()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn pid_is_running(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pid_is_running(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn pid_is_running(_pid: u32) -> bool {
+    true
 }
 
 fn now_timestamp() -> String {
@@ -1509,6 +1903,7 @@ mod tests {
         fs::write(paths.cache_dir.join("kept.png"), &png).unwrap();
         fs::write(paths.cache_dir.join("orphan.png"), &png).unwrap();
         fs::write(paths.cache_dir.join(".tmp-stale"), &png).unwrap();
+        fs::write(paths.cache_dir.join("bkmrk.log.2026-12-25"), b"log").unwrap();
 
         assert!(run_startup_cleanup(&paths, &library, &[]).is_none());
         assert!(paths.library.join(&referenced).exists());
@@ -1517,10 +1912,183 @@ mod tests {
         assert!(paths.cache_dir.join("kept.png").exists());
         assert!(!paths.cache_dir.join("orphan.png").exists());
         assert!(!paths.cache_dir.join(".tmp-stale").exists());
+        assert!(paths.cache_dir.join("bkmrk.log.2026-12-25").exists());
 
         let state = load_or_create_state(&paths).unwrap();
         assert!(state.last_cache_cleanup.is_some());
         assert!(state.last_media_cleanup.is_some());
+    }
+
+    #[test]
+    fn settings_backup_is_written_and_used_when_primary_is_corrupt() {
+        let (_dir, paths) = temp_paths();
+        let first = Settings {
+            theme: String::from("Light"),
+            sidebar_collapsed: true,
+            library_path: Some(paths.library.clone()),
+        };
+        save_settings(&paths, &first).unwrap();
+        let second = Settings {
+            theme: String::from("Dark"),
+            sidebar_collapsed: false,
+            library_path: None,
+        };
+        save_settings(&paths, &second).unwrap();
+        assert!(paths.settings_backup().exists());
+        let backup: Settings =
+            serde_json::from_str(&fs::read_to_string(paths.settings_backup()).unwrap()).unwrap();
+        assert_eq!(backup.theme, "Light");
+        assert_eq!(backup.library_path, first.library_path);
+
+        fs::write(&paths.settings, b"{broken").unwrap();
+        let (loaded, note) = load_settings_with_note(&paths);
+        assert_eq!(loaded.theme, "Light");
+        assert_eq!(loaded.library_path, first.library_path);
+        assert!(note.unwrap().contains("settings.json.bak"));
+        assert_eq!(load_settings(&paths).unwrap().theme, "Light");
+
+        fs::write(paths.settings_backup(), b"{also broken").unwrap();
+        let (loaded, note) = load_settings_with_note(&paths);
+        assert_eq!(loaded.theme, Settings::default().theme);
+        assert!(note.unwrap().contains("defaults"));
+    }
+
+    #[test]
+    fn malformed_items_are_quarantined_and_cleanup_is_skipped() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let valid = library.add_url("https://example.com/valid").unwrap();
+        save_bookmark(&paths.library, &valid).unwrap();
+        let broken_id = Uuid::new_v4();
+        let broken_path = item_path(&paths.library, broken_id);
+        fs::write(&broken_path, b"{not json").unwrap();
+
+        fs::create_dir_all(paths.library.join("media")).unwrap();
+        fs::create_dir_all(&paths.cache_dir).unwrap();
+        let png = tiny_png();
+        let media_orphan = paths.library.join("media").join("old-orphan.png");
+        let cache_orphan = paths.cache_dir.join("orphan.png");
+        fs::write(&media_orphan, &png).unwrap();
+        fs::write(&cache_orphan, &png).unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&media_orphan)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let (loaded, load_note) = load_or_seed(&paths);
+        assert!(load_note.is_some());
+        let (trash, _) = load_trash(&paths.library);
+        let cleanup_note =
+            run_startup_cleanup(&paths, &loaded, &trash).expect("quarantine should be noted");
+        assert!(cleanup_note.contains("invalid"));
+        assert!(!broken_path.exists());
+        let invalid_path = paths
+            .library
+            .join("items")
+            .join(format!("{broken_id}.json.invalid"));
+        assert!(invalid_path.exists());
+        assert!(media_orphan.exists());
+        assert!(cache_orphan.exists());
+        let state = load_or_create_state(&paths).unwrap();
+        assert!(state.last_cache_cleanup.is_none());
+        assert!(state.last_media_cleanup.is_none());
+
+        assert!(run_startup_cleanup(&paths, &loaded, &trash).is_none());
+        assert!(!media_orphan.exists());
+        assert!(!cache_orphan.exists());
+    }
+
+    #[test]
+    fn save_time_conflicts_merge_disk_and_memory() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let (loaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        let mut memory = loaded.find(bookmark.id).unwrap().clone();
+        let baseline = bookmark_hash(&memory);
+
+        let mut disk = memory.clone();
+        disk.title = String::from("Disk title");
+        disk.tags = vec![String::from("disk")];
+        disk.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        save_bookmark(&paths.library, &disk).unwrap();
+
+        memory.title = String::from("Local title");
+        memory.tags = vec![String::from("local")];
+        memory.favorite = true;
+        memory.updated_at = String::from("2026-03-01T00:00:00.000Z");
+        let outcome = save_bookmark_checked(&paths.library, &memory, Some(&baseline)).unwrap();
+        assert!(outcome.merged_from_disk);
+        assert_eq!(outcome.bookmark.title, "Local title");
+        assert!(outcome.bookmark.favorite);
+        assert_eq!(outcome.bookmark.tags, vec!["disk", "local"]);
+        let on_disk = read_bookmark(&item_path(&paths.library, bookmark.id), bookmark.id).unwrap();
+        assert_eq!(on_disk, outcome.bookmark);
+
+        let mut clean = outcome.bookmark.clone();
+        clean.favorite = false;
+        clean.updated_at = String::from("2026-04-01T00:00:00.000Z");
+        let next =
+            save_bookmark_checked(&paths.library, &clean, Some(&bookmark_hash(&on_disk))).unwrap();
+        assert!(!next.merged_from_disk);
+        assert!(!next.bookmark.favorite);
+
+        let baseline = bookmark_hash(&next.bookmark);
+        let mut local = next.bookmark.clone();
+        local.title = String::from("Stale local");
+        local.tags = vec![String::from("zeta")];
+        local.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        let mut newer_disk = next.bookmark.clone();
+        newer_disk.title = String::from("Disk newer");
+        newer_disk.tags = vec![String::from("alpha")];
+        newer_disk.updated_at = String::from("2026-05-01T00:00:00.000Z");
+        save_bookmark(&paths.library, &newer_disk).unwrap();
+
+        let merged = save_bookmark_checked(&paths.library, &local, Some(&baseline)).unwrap();
+        assert!(merged.merged_from_disk);
+        assert_eq!(merged.bookmark.title, "Disk newer");
+        assert_eq!(merged.bookmark.tags, vec!["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn import_media_rejects_files_over_64_mib_before_reading() {
+        let (_dir, paths) = temp_paths();
+        let source = _dir.path().join("huge.png");
+        let file = fs::File::create(&source).unwrap();
+        file.set_len(MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        let error = import_media(&paths.library, &source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("maximum local image size"));
+    }
+
+    #[test]
+    fn instance_lock_blocks_live_process_and_reclaims_stale_pid() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let lock_path = paths.lock_file();
+        fs::write(&lock_path, "4294967295\n").unwrap();
+
+        let lock = acquire_instance_lock(&paths).expect("stale PID should be reclaimed");
+        assert_eq!(
+            fs::read_to_string(&lock_path)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap(),
+            std::process::id()
+        );
+        let error = acquire_instance_lock(&paths).unwrap_err();
+        assert!(error.contains("already running"));
+        drop(lock);
+        assert!(!lock_path.exists());
+
+        drop(acquire_instance_lock(&paths).unwrap());
+        assert!(!lock_path.exists());
     }
 
     #[test]
