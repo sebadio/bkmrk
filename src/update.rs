@@ -62,6 +62,7 @@ impl App {
             Message::DragStart(id) => self.handle_drag_start(id),
             Message::DragOver(id) => self.handle_drag_over(id),
             Message::DragLeave(id) => self.handle_drag_leave(id),
+            Message::CursorMoved(position) => self.handle_cursor_moved(position),
             Message::Drop => self.handle_drop(),
             Message::Delete(id) => self.handle_delete(id),
             Message::Open(id) => self.handle_open(id),

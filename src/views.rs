@@ -8,13 +8,16 @@ mod sidebar;
 mod toolbar;
 
 use iced::widget::text::{Ellipsis, Wrapping};
-use iced::widget::{column, container, mouse_area, opaque, row, space, stack, text};
+use iced::widget::{column, container, mouse_area, opaque, pin, row, space, stack, text};
 use iced::{Center, Color, Element, Length, Padding, Theme, Widget};
+use uuid::Uuid;
 
 use crate::core::bookmark::Kind;
 use crate::style;
 use crate::widgets::{Icon, icon, kind_icon, spinner};
-use crate::{App, CONTROL_HEIGHT, DROPDOWN_OFFSET, DROPDOWN_WIDTH, Message, TOOLBAR_TOP, bold};
+use crate::{
+    App, CONTROL_HEIGHT, DROPDOWN_OFFSET, DROPDOWN_WIDTH, Message, TOOLBAR_TOP, bold, compact_url,
+};
 
 /// Root application view.
 pub(crate) fn view(app: &App) -> Element<'_, Message> {
@@ -32,19 +35,58 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
     .style(style::canvas)
     .boxed();
 
+    // Keep the stack as the root widget even without overlays so switching
+    // into and out of a drag never replaces the scrollable subtree.
+    let mut layers = stack![base];
     if app.add_form.is_some() {
-        stack![base, app.add_modal().map(Message::AddForm)]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .boxed()
+        layers = layers.push(app.add_modal().map(Message::AddForm).boxed());
     } else if app.library_switch.is_some() {
-        stack![base, app.library_switch_modal().map(Message::LibrarySwitch)]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .boxed()
-    } else {
-        base
+        layers = layers.push(
+            app.library_switch_modal()
+                .map(Message::LibrarySwitch)
+                .boxed(),
+        );
     }
+    if let (Some(id), Some(cursor)) = (app.dragging, app.cursor)
+        && let Some(ghost) = drag_ghost(app, id)
+    {
+        layers = layers.push(pin(ghost).x(cursor.x + 12.0).y(cursor.y + 12.0).boxed());
+    }
+    layers.width(Length::Fill).height(Length::Fill).boxed()
+}
+
+fn drag_ghost(app: &App, id: Uuid) -> Option<Element<'static, Message>> {
+    let bookmark = app.library.find(id)?;
+    let t = app.tones();
+    let kind = bookmark.kind;
+    let content = column![
+        row![
+            kind_badge(t, kind),
+            space::horizontal(),
+            text(compact_url(&bookmark.url))
+                .size(11)
+                .color(t.text_muted),
+        ]
+        .width(Length::Fill)
+        .align_y(Center),
+        bounded_text(
+            bookmark.title.clone(),
+            14.0,
+            1.25,
+            2,
+            t.text,
+            Length::Fill,
+            true,
+        ),
+    ]
+    .spacing(8);
+    Some(
+        container(content)
+            .width(280)
+            .padding(pad(12.0, 14.0, 12.0, 14.0))
+            .style(style::card(kind, false))
+            .boxed(),
+    )
 }
 
 fn loading_view(app: &App) -> Element<'_, Message> {

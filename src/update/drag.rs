@@ -1,6 +1,6 @@
 //! Drag-to-reorder handling for the custom feed order.
 
-use iced::Task;
+use iced::{Point, Task};
 use uuid::Uuid;
 
 use crate::core::query::{self, Sort};
@@ -10,6 +10,7 @@ impl App {
     pub(crate) fn handle_drag_start(&mut self, id: Uuid) -> Task<Message> {
         self.drag_over = None;
         self.dragging = None;
+        self.cursor = None;
         if self.sort != Sort::Custom {
             return Task::none();
         }
@@ -44,7 +45,15 @@ impl App {
         Task::none()
     }
 
+    pub(crate) fn handle_cursor_moved(&mut self, position: Point) -> Task<Message> {
+        if self.dragging.is_some() {
+            self.cursor = Some(position);
+        }
+        Task::none()
+    }
+
     pub(crate) fn handle_drop(&mut self) -> Task<Message> {
+        self.cursor = None;
         let Some(from) = self.dragging.take() else {
             self.drag_over = None;
             return Task::none();
@@ -315,6 +324,33 @@ mod tests {
         let _ = app.dispatch(Message::Drop);
         assert_eq!(ordered_ids(&app), expected_top);
         assert_strict_positions(&app);
+    }
+
+    #[test]
+    fn cursor_follows_drag_without_reordering_until_drop_and_clears_on_cancel() {
+        let (mut app, first, second, third) = app_with_three_bookmarks();
+        let before = ordered_ids(&app);
+        let _ = app.dispatch(Message::CursorMoved(Point::new(1.0, 2.0)));
+        assert_eq!(app.cursor, None);
+
+        let _ = app.dispatch(Message::DragStart(first));
+        assert_eq!(app.cursor, None);
+        let _ = app.dispatch(Message::CursorMoved(Point::new(40.0, 50.0)));
+        assert_eq!(app.cursor, Some(Point::new(40.0, 50.0)));
+        assert_eq!(ordered_ids(&app), before);
+
+        let _ = app.dispatch(Message::DragOver(third));
+        let _ = app.dispatch(Message::Drop);
+        assert_eq!(app.cursor, None);
+        assert_eq!(ordered_ids(&app), vec![second, third, first]);
+
+        let _ = app.dispatch(Message::DragStart(first));
+        let _ = app.dispatch(Message::CursorMoved(Point::new(70.0, 80.0)));
+        assert_eq!(app.cursor, Some(Point::new(70.0, 80.0)));
+        let _ = app.dispatch(Message::Dismiss);
+        assert_eq!(app.dragging, None);
+        assert_eq!(app.drag_over, None);
+        assert_eq!(app.cursor, None);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::time::{Duration as StdDuration, Instant};
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::image::Handle;
-use iced::{Element, Size, Subscription, Task, Theme, time, window};
+use iced::{Element, Point, Size, Subscription, Task, Theme, time, window};
 use iced_fonts::LUCIDE_FONT_BYTES;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -247,6 +247,7 @@ pub(crate) enum Message {
     DragStart(Uuid),
     DragOver(Uuid),
     DragLeave(Uuid),
+    CursorMoved(Point),
     Drop,
     Delete(Uuid),
     Open(Uuid),
@@ -317,6 +318,7 @@ pub(crate) struct App {
     pub(crate) hovered_card: Option<Uuid>,
     pub(crate) dragging: Option<Uuid>,
     pub(crate) drag_over: Option<Uuid>,
+    pub(crate) cursor: Option<Point>,
     pub(crate) pending_delete: Option<Uuid>,
     pub(crate) trash: Vec<storage::TrashItem>,
     pub(crate) trash_open: bool,
@@ -369,6 +371,7 @@ impl App {
             hovered_card: None,
             dragging: None,
             drag_over: None,
+            cursor: None,
             pending_delete: None,
             trash: Vec::new(),
             trash_open: false,
@@ -449,7 +452,7 @@ impl App {
 
         let mut subscriptions = vec![keys];
         if self.dragging.is_some() {
-            subscriptions.push(iced::event::listen_with(drag_release));
+            subscriptions.push(iced::event::listen_with(drag_events));
         }
         if self.undo_trash.is_some() {
             subscriptions
@@ -465,6 +468,7 @@ impl App {
     pub(crate) fn clear_drag(&mut self) {
         self.dragging = None;
         self.drag_over = None;
+        self.cursor = None;
     }
 
     pub(crate) fn invalidate_visible(&mut self) {
@@ -540,12 +544,15 @@ impl App {
     }
 }
 
-fn drag_release(
+fn drag_events(
     event: iced::Event,
     _status: iced::event::Status,
     _window: window::Id,
 ) -> Option<Message> {
     match event {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            Some(Message::CursorMoved(position))
+        }
         iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
             Some(Message::Drop)
         }
@@ -1307,12 +1314,23 @@ mod tests {
     }
 
     #[test]
-    fn left_button_release_emits_drop() {
+    fn drag_events_track_cursor_and_left_button_release() {
+        let moved = iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: Point::new(12.5, 34.0),
+        });
+        assert!(matches!(
+            drag_events(
+                moved,
+                iced::event::Status::Ignored,
+                window::Id::unique()
+            ),
+            Some(Message::CursorMoved(position)) if position == Point::new(12.5, 34.0)
+        ));
         let left_release = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
             iced::mouse::Button::Left,
         ));
         assert!(matches!(
-            drag_release(
+            drag_events(
                 left_release,
                 iced::event::Status::Ignored,
                 window::Id::unique()
@@ -1323,7 +1341,7 @@ mod tests {
             iced::mouse::Button::Right,
         ));
         assert!(
-            drag_release(
+            drag_events(
                 right_release,
                 iced::event::Status::Ignored,
                 window::Id::unique()

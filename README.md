@@ -128,7 +128,7 @@ If both the Link is blank and no image is selected, the dialog reports “Paste 
 
 Each card's footer has, from left to right:
 
-- **Grip** — drag handle shown in Custom sort (hidden on read-only cards): press and drag onto another card to reorder, then release the mouse button; releasing outside a card cancels the move. The card under the pointer is highlighted as the drop target. Dragging works within the currently built feed window, so there is no auto-scroll or floating preview.
+- **Grip** — drag handle shown in Custom sort (hidden on read-only cards): press and drag onto another card to reorder, then release the mouse button; releasing outside a card or pressing Esc cancels the move. A floating copy of the card follows the pointer while the original stays in place, and the card under the pointer is highlighted as the drop target. Dragging works within the currently built feed window, so there is no auto-scroll.
 - **Star** — toggle favorite immediately.
 - **Pencil** — open the **Edit bookmark** modal, prefilled with the current link (or selected local image), title, tags, position, and favorite state. The same modal is reused; the primary button reads **Save changes**.
 - **Trash** — removing takes two clicks: the first turns the button into **Remove?**, the second moves the item JSON into the synced `trash/` folder. Clicking anywhere else cancels the confirmation. A brief **Undo** banner appears after moving an item and lets you restore it without opening Trash; the banner disappears after a few seconds.
@@ -246,7 +246,7 @@ The current item schema version is **2**. Existing files without `schema_version
 - Page previews rely on server-delivered HTML metadata; JavaScript-rendered pages, login walls, and bot-blocked sites may only show classifier fallbacks.
 - Tweets depend on FxTwitter's availability and its access to X; when FxTwitter fails or returns an error, bkmrk falls back to generic page HTML metadata, but deleted, protected, or unavailable posts still cannot be fully enriched.
 - A card shows at most three tag chips (with `+N` for the rest), and a bookmark stores at most eight tags.
-- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Remote preview images are loaded lazily for that same window. Drag reordering works on the visible cards without auto-scroll or a floating preview. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
+- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Remote preview images are loaded lazily for that same window. Drag reordering works on the visible cards with a non-interactive floating card copy following the pointer and without auto-scroll. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
 - `+18`/`18+` cards are blurred as a visual convenience only; they are still stored in plain text in the bookmark JSON files.
 
 ## Project layout
