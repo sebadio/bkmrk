@@ -196,19 +196,6 @@ impl App {
             .center(38)
             .style(style::round(t.accent));
 
-        let footer_note: Element<'_, Message> = if let Some(note) = self.notice_for_sidebar() {
-            text(shorten(note, 130))
-                .size(11)
-                .line_height(1.3)
-                .color(t.danger)
-                .boxed()
-        } else {
-            text(format!("{total} bookmarks · autosaved"))
-                .size(11)
-                .color(t.text_faint)
-                .boxed()
-        };
-
         let content: Element<'_, Message> = if collapsed {
             let sidebar_notice = self.notice_for_sidebar();
             let footer_tip = sidebar_notice
@@ -263,36 +250,13 @@ impl App {
         } else {
             let brand = row![
                 brand_tile,
-                column![
-                    text("bkmrk").size(24).font(bold()).color(t.text),
-                    text("bookmarks, unpacked").size(11).color(t.text_muted),
-                ]
-                .spacing(1),
+                text("bkmrk").size(24).font(bold()).color(t.text),
                 space::horizontal(),
                 sidebar_toggle_button(t, false),
             ]
             .spacing(11)
             .align_y(Center)
             .width(Length::Fill);
-
-            let footer = container(
-                column![
-                    row![
-                        icon(Icon::CircleCheck, 14.0, t.success),
-                        text("Stored locally")
-                            .size(12)
-                            .font(bold())
-                            .color(t.text_soft),
-                    ]
-                    .spacing(8)
-                    .align_y(Center),
-                    footer_note,
-                ]
-                .spacing(6),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(style::panel);
 
             let settings_item = container(nav_item(
                 t,
@@ -314,8 +278,6 @@ impl App {
                     .direction(style::scroll_direction())
                     .style(style::scrollable_style),
                 settings_item,
-                space().height(8),
-                footer,
             ]
             .height(Length::Fill)
             .width(Length::Fill)
@@ -355,9 +317,12 @@ pub(crate) fn nav_item(
     message: Message,
 ) -> Element<'static, Message> {
     let mut row = row![
-        container(icon(icon_kind, 13.0, accent))
-            .center(24)
-            .style(style::round(accent.scale_alpha(0.16))),
+        container(icon(
+            icon_kind,
+            18.0,
+            if selected { accent } else { t.text_muted },
+        ))
+        .center(24),
         text(label)
             .size(14)
             .font(if selected { bold() } else { Font::default() })
@@ -395,8 +360,8 @@ pub(crate) fn nav_item_collapsed(
 ) -> Element<'static, Message> {
     let mut content = column![icon(
         icon_kind,
-        18.0,
-        if selected { accent } else { t.text_soft },
+        20.0,
+        if selected { accent } else { t.text_muted },
     )]
     .align_x(Center)
     .spacing(2)
