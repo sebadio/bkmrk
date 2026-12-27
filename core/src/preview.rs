@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::bookmark::PreviewData;
 
-/// Parse the JSON returned by the public FxTwitter status endpoint.
+/// Parse the JSON returned by the public FxTwitter status or thread endpoint.
 pub fn parse_tweet_json(body: &str) -> Result<PreviewData, String> {
     let root: Value = serde_json::from_str(body)
         .map_err(|_| String::from("X returned an unreadable preview."))?;
@@ -17,16 +17,18 @@ pub fn parse_tweet_json(body: &str) -> Result<PreviewData, String> {
     if let Some(code) = root.get("code").and_then(Value::as_u64)
         && code != 200
     {
-        let message = root
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("That post is unavailable.");
-        return Err(message.to_string());
+        return Err(tweet_error_message(&root));
     }
 
-    let tweet = root
-        .get("tweet")
-        .ok_or_else(|| String::from("That post is unavailable."))?;
+    let tweet = match root.get("status") {
+        Some(status) if status.get("type").and_then(Value::as_str) == Some("tombstone") => {
+            return Err(tweet_error_message(&root));
+        }
+        Some(status) if status.is_object() => status,
+        _ => root
+            .get("tweet")
+            .ok_or_else(|| tweet_error_message(&root))?,
+    };
     let author = tweet.get("author");
 
     let author_name = author
@@ -72,47 +74,126 @@ pub fn parse_tweet_json(body: &str) -> Result<PreviewData, String> {
     Ok(preview)
 }
 
-fn tweet_media_image(tweet: &Value) -> Option<String> {
-    let media = tweet.get("media")?;
+fn tweet_error_message(root: &Value) -> String {
+    root.get("message")
+        .and_then(Value::as_str)
+        .or_else(|| root.pointer("/status/message").and_then(Value::as_str))
+        .or_else(|| root.pointer("/status/reason").and_then(Value::as_str))
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("That post is unavailable.")
+        .to_string()
+}
 
-    if let Some(items) = media.get("all").and_then(Value::as_array) {
-        for item in items {
-            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-            let candidate = match kind {
-                "photo" => item.get("url").and_then(Value::as_str),
-                "video" | "gif" => item.get("thumbnail_url").and_then(Value::as_str),
-                _ => None,
-            };
-            if let Some(candidate) = candidate
-                && candidate.starts_with("http")
+fn tweet_media_image(tweet: &Value) -> Option<String> {
+    tweet
+        .get("media")
+        .and_then(media_image)
+        .or_else(|| {
+            tweet.get("quote").and_then(|quote| {
+                quote.get("media").and_then(media_image).or_else(|| {
+                    quote
+                        .pointer("/card/image/url")
+                        .and_then(Value::as_str)
+                        .and_then(image_url_candidate)
+                })
+            })
+        })
+        .or_else(|| {
+            tweet
+                .pointer("/card/image/url")
+                .and_then(Value::as_str)
+                .and_then(image_url_candidate)
+        })
+}
+
+fn media_image(media: &Value) -> Option<String> {
+    if let Some(items) = media.get("all").and_then(Value::as_array)
+        && let Some(candidate) = items.iter().find_map(media_item_image)
+    {
+        return Some(candidate);
+    }
+
+    if let Some(candidate) = media.get("external").and_then(media_item_image) {
+        return Some(candidate);
+    }
+
+    if let Some(broadcast) = media.get("broadcast")
+        && let Some(thumbnail) = broadcast.get("thumbnail")
+    {
+        for key in ["x_large", "large", "medium", "small", "original"] {
+            if let Some(candidate) = thumbnail
+                .get(key)
+                .and_then(|size| size.get("url"))
+                .and_then(Value::as_str)
+                .and_then(image_url_candidate)
             {
-                return Some(candidate.to_string());
+                return Some(candidate);
             }
         }
     }
 
-    for key in ["photos", "videos"] {
-        if let Some(items) = media.get(key).and_then(Value::as_array) {
-            for item in items {
-                let candidate = item
-                    .get("url")
-                    .or_else(|| item.get("thumbnail_url"))
-                    .and_then(Value::as_str);
-                if let Some(candidate) = candidate
-                    && candidate.starts_with("http")
-                {
-                    return Some(candidate.to_string());
-                }
-            }
+    if let Some(candidate) = media.get("mosaic").and_then(media_item_image) {
+        return Some(candidate);
+    }
+
+    for key in ["videos", "photos"] {
+        if let Some(items) = media.get(key).and_then(Value::as_array)
+            && let Some(candidate) = items.iter().find_map(media_item_image)
+        {
+            return Some(candidate);
         }
     }
 
     None
 }
 
+fn media_item_image(item: &Value) -> Option<String> {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let candidate = match kind {
+        "video" | "gif" | "animated_gif" => item.get("thumbnail_url").and_then(Value::as_str),
+        "photo" => item
+            .get("url")
+            .and_then(Value::as_str)
+            .or_else(|| mosaic_jpeg(item)),
+        "mosaic_photo" => mosaic_jpeg(item).or_else(|| item.get("url").and_then(Value::as_str)),
+        _ => None,
+    }?;
+    image_url_candidate(candidate)
+}
+
+fn mosaic_jpeg(item: &Value) -> Option<&str> {
+    item.pointer("/formats/jpeg").and_then(Value::as_str)
+}
+
+fn image_url_candidate(candidate: &str) -> Option<String> {
+    let candidate = candidate.trim();
+    let url = Url::parse(candidate).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("video.twimg.com"))
+    {
+        return None;
+    }
+    let path = url.path().to_ascii_lowercase();
+    if [".mp4", ".m3u8", ".webm", ".mov", ".m4v"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+    {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
 fn tweet_stats(tweet: &Value) -> Option<String> {
     let likes = tweet.get("likes").and_then(Value::as_u64).unwrap_or(0);
-    let reposts = tweet.get("retweets").and_then(Value::as_u64).unwrap_or(0);
+    let reposts = tweet
+        .get("reposts")
+        .and_then(Value::as_u64)
+        .or_else(|| tweet.get("retweets").and_then(Value::as_u64))
+        .unwrap_or(0);
     let replies = tweet.get("replies").and_then(Value::as_u64).unwrap_or(0);
 
     let mut parts = Vec::new();
@@ -456,6 +537,190 @@ mod tests {
             Some("12.4K likes · 1.2K reposts · 48 replies")
         );
         assert!(preview.published_at.is_some());
+    }
+
+    #[test]
+    fn tweet_v2_thread_payload_uses_video_thumbnail_and_reposts() {
+        let json = serde_json::json!({
+            "code": 200,
+            "status": {
+                "type": "status",
+                "text": "A new animation.",
+                "author": {"name": "Jakada", "screen_name": "jakada_ani"},
+                "likes": 5939,
+                "reposts": 570,
+                "replies": 12,
+                "created_timestamp": 1798402275,
+                "media": {
+                    "all": [{
+                        "type": "video",
+                        "url": "https://video.twimg.com/amplify_video/1/vid/avc1/3840x2160/clip.mp4?tag=29",
+                        "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/1/img/poster.jpg"
+                    }]
+                }
+            },
+            "thread": []
+        })
+        .to_string();
+
+        let preview = parse_tweet_json(&json).unwrap();
+        assert_eq!(preview.title.as_deref(), Some("Post by Jakada"));
+        assert_eq!(preview.description.as_deref(), Some("A new animation."));
+        assert_eq!(preview.handle.as_deref(), Some("jakada_ani"));
+        assert_eq!(
+            preview.image_url.as_deref(),
+            Some("https://pbs.twimg.com/amplify_video_thumb/1/img/poster.jpg")
+        );
+        assert_eq!(
+            preview.stats.as_deref(),
+            Some("5.9K likes · 570 reposts · 12 replies")
+        );
+        assert!(preview.published_at.is_some());
+    }
+
+    #[test]
+    fn tweet_video_fallbacks_never_use_video_container_urls() {
+        let without_thumbnail = serde_json::json!({
+            "code": 200,
+            "status": {
+                "type": "status",
+                "media": {
+                    "videos": [{
+                        "type": "video",
+                        "url": "https://video.twimg.com/amplify_video/1/vid/clip.mp4?tag=29"
+                    }]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_tweet_json(&without_thumbnail).unwrap().image_url,
+            None
+        );
+
+        let with_thumbnail = serde_json::json!({
+            "code": 200,
+            "status": {
+                "type": "status",
+                "media": {
+                    "videos": [{
+                        "type": "video",
+                        "url": "https://video.twimg.com/amplify_video/1/vid/clip.mp4?tag=29",
+                        "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/1/img/poster.jpg"
+                    }]
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_tweet_json(&with_thumbnail)
+                .unwrap()
+                .image_url
+                .as_deref(),
+            Some("https://pbs.twimg.com/amplify_video_thumb/1/img/poster.jpg")
+        );
+    }
+
+    #[test]
+    fn tweet_media_fallbacks_cover_external_broadcast_mosaic_quote_and_card() {
+        let image_for = |status: Value| {
+            let body = serde_json::json!({"code": 200, "status": status}).to_string();
+            parse_tweet_json(&body).unwrap().image_url
+        };
+
+        assert_eq!(
+            image_for(serde_json::json!({
+                "type": "status",
+                "media": {
+                    "external": {
+                        "type": "video",
+                        "url": "https://video.example.com/clip.mp4",
+                        "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1.jpg"
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("https://pbs.twimg.com/ext_tw_video_thumb/1.jpg")
+        );
+
+        assert_eq!(
+            image_for(serde_json::json!({
+                "type": "status",
+                "media": {
+                    "broadcast": {
+                        "thumbnail": {
+                            "large": {"url": "https://pbs.twimg.com/broadcast/large.jpg"},
+                            "original": {"url": "https://pbs.twimg.com/broadcast/original.jpg"}
+                        }
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("https://pbs.twimg.com/broadcast/large.jpg")
+        );
+
+        assert_eq!(
+            image_for(serde_json::json!({
+                "type": "status",
+                "media": {
+                    "all": [{
+                        "type": "mosaic_photo",
+                        "formats": {
+                            "jpeg": "https://pbs.twimg.com/media/mosaic.jpg",
+                            "webp": "https://pbs.twimg.com/media/mosaic.webp"
+                        }
+                    }]
+                }
+            }))
+            .as_deref(),
+            Some("https://pbs.twimg.com/media/mosaic.jpg")
+        );
+
+        assert_eq!(
+            image_for(serde_json::json!({
+                "type": "status",
+                "media": null,
+                "quote": {
+                    "media": {
+                        "all": [{
+                            "type": "video",
+                            "url": "https://video.twimg.com/amplify_video/2/vid/clip.mp4",
+                            "thumbnail_url": "https://pbs.twimg.com/amplify_video_thumb/2/img/poster.jpg"
+                        }]
+                    }
+                }
+            }))
+            .as_deref(),
+            Some("https://pbs.twimg.com/amplify_video_thumb/2/img/poster.jpg")
+        );
+
+        assert_eq!(
+            image_for(serde_json::json!({
+                "type": "status",
+                "card": {
+                    "image": {"url": "https://pbs.twimg.com/card_img/1.jpg"}
+                }
+            }))
+            .as_deref(),
+            Some("https://pbs.twimg.com/card_img/1.jpg")
+        );
+    }
+
+    #[test]
+    fn tweet_v2_tombstone_errors_use_status_message() {
+        let json = serde_json::json!({
+            "code": 404,
+            "status": {
+                "type": "tombstone",
+                "reason": "unavailable",
+                "message": "This post is unavailable"
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_tweet_json(&json).unwrap_err(),
+            "This post is unavailable"
+        );
     }
 
     #[test]

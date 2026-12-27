@@ -788,6 +788,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bookmark::TWEET_FALLBACK_DESCRIPTION;
     use crate::query::{Sort, View, select};
 
     fn starter() -> Library {
@@ -953,6 +954,69 @@ mod tests {
             .unwrap();
         read_only.schema_version = CURRENT_SCHEMA_VERSION + 1;
         assert!(!read_only.needs_preview());
+    }
+
+    #[test]
+    fn poisoned_x_page_fallbacks_are_retried_but_real_tweets_are_complete() {
+        let mut library = Library::new();
+        let poisoned = library
+            .add_url("https://x.com/jakada_ani/status/2137280167672504497")
+            .unwrap();
+        assert_eq!(poisoned.description, TWEET_FALLBACK_DESCRIPTION);
+        assert!(poisoned.needs_preview());
+
+        library.apply_preview(
+            poisoned.id,
+            PreviewData {
+                title: Some(String::from("X")),
+                description: None,
+                site: None,
+                author: None,
+                handle: None,
+                image_url: None,
+                published_at: None,
+                meta: None,
+                stats: None,
+            },
+        );
+        let stored = library.find(poisoned.id).unwrap();
+        assert_eq!(stored.enrich_status, Some(EnrichStatus::Done));
+        assert!(stored.needs_preview());
+
+        library.apply_preview(
+            poisoned.id,
+            PreviewData {
+                title: Some(String::from("Post by Jakada")),
+                description: Some(String::from("A new animation.")),
+                site: Some(String::from("X / Twitter")),
+                author: Some(String::from("Jakada")),
+                handle: Some(String::from("jakada_ani")),
+                image_url: Some(String::from(
+                    "https://pbs.twimg.com/amplify_video_thumb/1/img/poster.jpg",
+                )),
+                published_at: None,
+                meta: None,
+                stats: Some(String::from("5.9K likes · 570 reposts · 12 replies")),
+            },
+        );
+        assert!(!library.find(poisoned.id).unwrap().needs_preview());
+
+        let text_only = library.add_url("https://x.com/jack/status/20").unwrap();
+        library.apply_preview(
+            text_only.id,
+            PreviewData {
+                title: Some(String::from("Post by jack")),
+                description: Some(String::from("just setting up my twttr")),
+                site: Some(String::from("X / Twitter")),
+                author: Some(String::from("jack")),
+                handle: Some(String::from("jack")),
+                image_url: None,
+                published_at: None,
+                meta: None,
+                stats: None,
+            },
+        );
+        assert!(!library.find(text_only.id).unwrap().needs_preview());
     }
 
     #[test]

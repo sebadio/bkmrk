@@ -10,6 +10,9 @@ use uuid::Uuid;
 /// Item schema version written by this build.
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
+/// Placeholder description saved for X posts until a tweet preview fills it in.
+pub const TWEET_FALLBACK_DESCRIPTION: &str = "Open on X to view this post.";
+
 fn default_schema_version() -> u32 {
     // Files written before schema versioning was introduced are version 1.
     1
@@ -201,7 +204,17 @@ impl Bookmark {
 
     /// Whether this bookmark should queue a background metadata fetch.
     pub fn needs_preview(&self) -> bool {
-        !self.is_read_only() && self.kind != Kind::Image && !self.preview_is_complete()
+        !self.is_read_only()
+            && self.kind != Kind::Image
+            && (!self.preview_is_complete() || self.has_poisoned_x_fallback())
+    }
+
+    /// An older empty X page-shell preview could mark a tweet done without
+    /// filling in either the post text or an image. Retry those once.
+    fn has_poisoned_x_fallback(&self) -> bool {
+        self.kind == Kind::Tweet
+            && self.image_url.is_none()
+            && self.description == TWEET_FALLBACK_DESCRIPTION
     }
 }
 

@@ -43,7 +43,7 @@ pub async fn fetch_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
 async fn fetch_tweet_preview(bookmark: &Bookmark) -> Result<PreviewData, String> {
     let status_id = crate::core::classify::tweet_status_id(&bookmark.url)
         .ok_or_else(|| String::from("That X link doesn't contain a post id."))?;
-    let endpoint = format!("https://api.fxtwitter.com/status/{status_id}");
+    let endpoint = format!("https://api.fxtwitter.com/2/thread/{status_id}");
 
     let fx_error = match fetch_fxtwitter(&endpoint).await {
         Ok(preview) => return Ok(preview),
@@ -56,9 +56,34 @@ async fn fetch_tweet_preview(bookmark: &Bookmark) -> Result<PreviewData, String>
     );
 
     match fetch_page_preview(bookmark).await {
-        Ok(preview) => Ok(preview),
+        Ok(preview) if tweet_page_preview_is_useful(&preview) => Ok(preview),
+        Ok(_) => Err(format!(
+            "{fx_error} The X page did not include usable preview metadata."
+        )),
         Err(page_error) => Err(format!("{fx_error} {page_error}")),
     }
+}
+
+/// X serves logged-out requests a JavaScript shell whose only metadata is
+/// `<title>X</title>`. Do not treat that empty shell as a finished preview.
+fn tweet_page_preview_is_useful(preview: &PreviewData) -> bool {
+    if preview.image_url.is_some()
+        || preview.description.is_some()
+        || preview.author.is_some()
+        || preview.handle.is_some()
+        || preview.site.is_some()
+        || preview.published_at.is_some()
+        || preview.meta.is_some()
+        || preview.stats.is_some()
+    {
+        return true;
+    }
+    preview.title.as_deref().is_some_and(|title| {
+        let title = title.trim();
+        !title.is_empty()
+            && !title.eq_ignore_ascii_case("x")
+            && !title.eq_ignore_ascii_case("twitter")
+    })
 }
 
 async fn fetch_fxtwitter(endpoint: &str) -> Result<PreviewData, String> {
@@ -399,6 +424,27 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    #[test]
+    fn empty_x_page_shell_is_not_a_useful_fallback() {
+        let shell = crate::core::preview::parse_page_preview(
+            "<!doctype html><html><head><title>X</title></head><body></body></html>",
+            "https://x.com/jakada_ani/status/2137280167672504497",
+        );
+        assert!(!tweet_page_preview_is_useful(&shell));
+
+        let titled = crate::core::preview::parse_page_preview(
+            "<html><head><title>Jakada on X</title></head></html>",
+            "https://x.com/jakada_ani/status/2137280167672504497",
+        );
+        assert!(tweet_page_preview_is_useful(&titled));
+
+        let with_image = crate::core::preview::parse_page_preview(
+            r#"<html><head><title>X</title><meta property="og:image" content="https://pbs.twimg.com/amplify_video_thumb/1.jpg"></head></html>"#,
+            "https://x.com/jakada_ani/status/2137280167672504497",
+        );
+        assert!(tweet_page_preview_is_useful(&with_image));
     }
 
     #[test]

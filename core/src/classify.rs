@@ -6,7 +6,7 @@ use regex::Regex;
 use thiserror::Error;
 use url::Url;
 
-use crate::bookmark::Kind;
+use crate::bookmark::{Kind, TWEET_FALLBACK_DESCRIPTION};
 
 /// Why a pasted link could not be saved.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub fn classify(input: &str) -> Result<ParsedLink, AddError> {
             url: canonical,
             kind: Kind::Tweet,
             title,
-            description: String::from("Open on X to view this post."),
+            description: String::from(TWEET_FALLBACK_DESCRIPTION),
             site: String::from("X / Twitter"),
             author: None,
             handle,
