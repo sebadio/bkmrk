@@ -3,7 +3,7 @@
 //! Every style closure reads the active iced theme, so switching themes updates
 //! the whole interface — including the custom cards and sidebar.
 
-use iced::widget::{button, checkbox, container, scrollable, text_input};
+use iced::widget::{button, checkbox, container, scrollable, text_input, toggler};
 use iced::{Border, Color, Shadow, Theme, Vector};
 
 use crate::core::bookmark::Kind;
@@ -455,6 +455,46 @@ pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Styl
             radius: 5.0.into(),
         },
         text_color: Some(tones.text_soft),
+    }
+}
+
+/// Switch styling for Settings toggles.
+pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let tones = Tones::from_theme(theme);
+    let (is_toggled, hot) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+        toggler::Status::Disabled { is_toggled } => (is_toggled, false),
+    };
+
+    toggler::Style {
+        background: if is_toggled {
+            tones.accent
+        } else if hot {
+            tones.bg_hover
+        } else {
+            tones.bg_field
+        }
+        .into(),
+        background_border_width: 1.0,
+        background_border_color: if is_toggled {
+            tones.accent
+        } else if hot {
+            tones.border_strong
+        } else {
+            tones.border
+        },
+        foreground: if is_toggled {
+            tones.on_accent
+        } else {
+            tones.text_muted
+        }
+        .into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(tones.text),
+        border_radius: Some(10.0.into()),
+        padding_ratio: 0.18,
     }
 }
 

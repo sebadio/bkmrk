@@ -45,6 +45,53 @@ pub struct ParsedLink {
     pub meta: Option<String>,
 }
 
+const GLOBAL_TRACKING_PARAMS: &[&str] = &[
+    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "twclid", "yclid", "igshid",
+    "mc_cid", "mc_eid", "_hsenc", "_hsmi",
+];
+
+fn is_tracking_param(host: &str, key: &str) -> bool {
+    if key.starts_with("utm_") || GLOBAL_TRACKING_PARAMS.contains(&key) {
+        return true;
+    }
+    let on = |domain: &str| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+
+    (key == "si" && (on("youtube.com") || on("youtu.be") || on("open.spotify.com")))
+        || (matches!(key, "s" | "t") && (on("x.com") || on("twitter.com")))
+        || (key == "igsh" && on("instagram.com"))
+}
+
+/// Remove tracking query parameters from a parsed URL while keeping any
+/// meaningful parameters intact.
+pub fn strip_tracking(url: &mut Url) {
+    let Some(query) = url.query() else {
+        return;
+    };
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+
+    let kept = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !is_tracking_param(&host, &key.to_ascii_lowercase())
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+
+    url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+}
+
+/// Return the canonical form of a pasted link.
+pub fn canonical_url(input: &str) -> Result<String, AddError> {
+    classify(input).map(|parsed| parsed.url)
+}
+
 /// Detect the kind of a pasted link and derive a fallback preview.
 pub fn classify(input: &str) -> Result<ParsedLink, AddError> {
     let trimmed = input.trim();
@@ -69,6 +116,7 @@ pub fn classify(input: &str) -> Result<ParsedLink, AddError> {
     }
 
     url.set_fragment(None);
+    strip_tracking(&mut url);
 
     if let Some((handle, status_id)) = parse_tweet_target(&url) {
         let canonical = match &handle {
@@ -1148,6 +1196,105 @@ mod tests {
         assert_eq!(parsed.handle.as_deref(), Some("jack"));
         assert_eq!(parsed.url, "https://x.com/jack/status/20");
         assert_eq!(parsed.site, "X / Twitter");
+    }
+
+    #[test]
+    fn tracking_parameters_are_stripped_but_meaningful_queries_remain() {
+        let article = classify(
+            "https://example.com/watch?v=abc123&utm_source=newsletter&UTM_MEDIUM=email&fbclid=xyz&gclid=123#top",
+        )
+        .unwrap();
+        assert_eq!(article.url, "https://example.com/watch?v=abc123");
+
+        let youtube =
+            classify("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=share&t=42").unwrap();
+        assert_eq!(
+            youtube.url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42"
+        );
+
+        let spotify = classify("https://open.spotify.com/track/abc?si=share").unwrap();
+        assert_eq!(spotify.url, "https://open.spotify.com/track/abc");
+
+        let twitter = classify("https://twitter.com/jack/status/20?s=20&t=share").unwrap();
+        assert_eq!(twitter.url, "https://x.com/jack/status/20");
+
+        let instagram =
+            classify("https://www.instagram.com/p/abc/?igsh=share&img_index=2").unwrap();
+        assert_eq!(
+            instagram.url,
+            "https://www.instagram.com/p/abc/?img_index=2"
+        );
+
+        let non_x = classify("https://example.com/page?s=20&t=share&igsh=keep").unwrap();
+        assert_eq!(non_x.url, "https://example.com/page?s=20&t=share&igsh=keep");
+
+        let all_tracking =
+            classify("https://example.com/page?utm_campaign=x&mc_cid=1&mc_eid=2&_hsenc=3&_hsmi=4")
+                .unwrap();
+        assert_eq!(all_tracking.url, "https://example.com/page");
+
+        assert_eq!(
+            canonical_url("EXAMPLE.COM/notes?utm_source=mail#frag").unwrap(),
+            "https://example.com/notes"
+        );
+    }
+
+    #[test]
+    fn tracking_parameter_rules_cover_global_and_host_scoped_keys() {
+        let global = [
+            "utm_source",
+            "UTM_CAMPAIGN",
+            "fbclid",
+            "gclid",
+            "dclid",
+            "gbraid",
+            "wbraid",
+            "msclkid",
+            "twclid",
+            "yclid",
+            "igshid",
+            "mc_cid",
+            "mc_eid",
+            "_hsenc",
+            "_hsmi",
+        ];
+        for key in global {
+            let input = format!("https://example.com/page?keep=1&{key}=tracking#frag");
+            assert_eq!(
+                classify(&input).unwrap().url,
+                "https://example.com/page?keep=1",
+                "{key} should be stripped"
+            );
+        }
+
+        for (host, key) in [
+            ("youtube.com", "si"),
+            ("music.youtube.com", "si"),
+            ("youtu.be", "si"),
+            ("open.spotify.com", "si"),
+            ("x.com", "s"),
+            ("mobile.x.com", "s"),
+            ("twitter.com", "t"),
+            ("instagram.com", "igsh"),
+        ] {
+            let input = format!("https://{host}/item?keep=1&{key}=share");
+            assert_eq!(
+                classify(&input).unwrap().url,
+                format!("https://{host}/item?keep=1"),
+                "{key} should be stripped on {host}"
+            );
+        }
+
+        for input in [
+            "https://example.com/item?si=keep",
+            "https://spotify.com/item?si=keep",
+            "https://notx.com/item?s=keep",
+            "https://x.com.evil.example/item?s=keep",
+            "https://example.com/item?igsh=keep",
+        ] {
+            assert_eq!(classify(input).unwrap().url, input);
+        }
     }
 
     #[test]

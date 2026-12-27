@@ -8,6 +8,7 @@ use iced::Task;
 use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind, PreviewData};
+use crate::feed_window::{columns_for_feed_width, visible_ids_in_viewport, visible_ids_in_window};
 use crate::{App, ImageSlot, Message, Notice, UndoTrash};
 use crate::{loader, storage};
 
@@ -141,6 +142,7 @@ impl App {
         id: Uuid,
         version: u64,
         result: Result<PreviewData, String>,
+        manual: bool,
     ) -> Task<Message> {
         if self.preview_versions.get(&id) != Some(&version) {
             return Task::none();
@@ -152,19 +154,75 @@ impl App {
             .find(id)
             .is_some_and(|bookmark| bookmark.is_read_only())
         {
+            if manual {
+                self.set_refresh_form_state(
+                    id,
+                    false,
+                    Notice::AddForm(crate::read_only_message(
+                        self.library
+                            .find(id)
+                            .expect("read-only bookmark checked above"),
+                    )),
+                );
+            }
+            return Task::none();
+        }
+        if !manual && !self.settings.auto_previews {
+            self.invalidate_visible();
             return Task::none();
         }
         match result {
             Ok(preview) => {
-                self.library.apply_preview(id, preview);
+                if manual {
+                    self.library.apply_refreshed_preview(id, preview);
+                } else {
+                    self.library.apply_preview(id, preview);
+                }
                 self.preview_failed.remove(&id);
                 self.invalidate_visible();
-                Task::batch([self.persist_bookmark(id), self.queue_image_load(id)])
+                let has_image = self.library.find(id).is_some_and(|bookmark| {
+                    bookmark.local_image.is_some() || bookmark.image_url.is_some()
+                });
+                let mut tasks = vec![self.persist_bookmark(id)];
+                if manual {
+                    if has_image {
+                        self.set_refresh_form_state(
+                            id,
+                            true,
+                            Notice::AddFormStatus(String::from(
+                                "Preview metadata updated. Refreshing image…",
+                            )),
+                        );
+                        tasks.push(self.queue_image_load(id, true));
+                    } else {
+                        self.set_refresh_form_state(
+                            id,
+                            false,
+                            Notice::AddFormStatus(String::from("Preview refreshed.")),
+                        );
+                    }
+                }
+                Task::batch(tasks)
             }
-            Err(_) => {
+            Err(error) => {
                 self.library.mark_previewed(id);
                 self.preview_failed.insert(id);
-                Task::batch([self.persist_bookmark(id), self.queue_image_load(id)])
+                self.invalidate_visible();
+                let has_image = self.library.find(id).is_some_and(|bookmark| {
+                    bookmark.local_image.is_some() || bookmark.image_url.is_some()
+                });
+                let mut tasks = vec![self.persist_bookmark(id)];
+                if manual {
+                    self.set_refresh_form_state(
+                        id,
+                        false,
+                        Notice::AddForm(format!("Couldn't refresh preview: {error}")),
+                    );
+                    if has_image {
+                        tasks.push(self.queue_image_load(id, true));
+                    }
+                }
+                Task::batch(tasks)
             }
         }
     }
@@ -174,9 +232,26 @@ impl App {
         id: Uuid,
         version: u64,
         result: Result<loader::LoadedBookmarkImage, String>,
+        manual: bool,
     ) -> Task<Message> {
         if self.image_versions.get(&id) != Some(&version) {
             return Task::none();
+        }
+        if !manual && !self.settings.auto_previews {
+            let offline_source = self.library.find(id).is_some_and(|bookmark| {
+                let local = bookmark.local_image.is_some();
+                let cached = bookmark.preview_hash.as_deref().is_some_and(|hash| {
+                    storage::resolve_cache_file(&self.paths.cache_dir, hash)
+                        .is_some_and(|path| path.exists())
+                });
+                local || cached
+            });
+            if !offline_source {
+                if matches!(self.images.get(&id), Some(ImageSlot::Loading)) {
+                    self.images.insert(id, ImageSlot::Deferred);
+                }
+                return Task::none();
+            }
         }
         match result {
             Ok(outcome) => {
@@ -196,29 +271,167 @@ impl App {
                     .library
                     .find(id)
                     .is_some_and(|bookmark| bookmark.kind == Kind::Image)
-                    && self.library.set_meta_if_missing(id, &dimensions)
                 {
-                    changed = true;
-                    self.invalidate_visible();
+                    let meta_changed = if manual {
+                        self.library.set_meta(id, &dimensions)
+                    } else {
+                        self.library.set_meta_if_missing(id, &dimensions)
+                    };
+                    if meta_changed {
+                        changed = true;
+                        self.invalidate_visible();
+                    }
                 }
                 if let Some(hash_name) = outcome.preview_hash.as_deref()
                     && self.library.set_preview_hash(id, hash_name)
                 {
                     changed = true;
                 }
+                if manual && self.refresh_form_editing(id) {
+                    let refreshing = self
+                        .add_form
+                        .as_ref()
+                        .is_some_and(|form| form.refreshing_preview);
+                    if refreshing {
+                        self.set_refresh_form_state(
+                            id,
+                            false,
+                            Notice::AddFormStatus(String::from("Preview refreshed.")),
+                        );
+                    }
+                }
                 if changed {
                     return self.persist_bookmark(id);
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 self.images.insert(id, ImageSlot::Failed);
+                if manual && self.refresh_form_editing(id) {
+                    let refreshing = self
+                        .add_form
+                        .as_ref()
+                        .is_some_and(|form| form.refreshing_preview);
+                    if refreshing {
+                        self.set_refresh_form_state(
+                            id,
+                            false,
+                            Notice::AddForm(format!("Couldn't refresh preview image: {error}")),
+                        );
+                    } else if matches!(self.notice, Some(Notice::AddFormStatus(_))) {
+                        self.set_refresh_form_state(
+                            id,
+                            false,
+                            Notice::AddForm(format!(
+                                "Metadata refreshed, but the preview image couldn't be updated: {error}"
+                            )),
+                        );
+                    }
+                }
             }
         }
         Task::none()
     }
 
     pub(crate) fn handle_retry_image(&mut self, id: Uuid) -> Task<Message> {
-        self.queue_image_load(id)
+        self.queue_image_load(id, true)
+    }
+
+    fn refresh_form_editing(&self, id: Uuid) -> bool {
+        self.add_form
+            .as_ref()
+            .is_some_and(|form| form.editing == Some(id))
+    }
+
+    fn set_refresh_form_state(&mut self, id: Uuid, refreshing: bool, notice: Notice) {
+        if !self.refresh_form_editing(id) {
+            return;
+        }
+        if let Some(form) = self.add_form.as_mut() {
+            form.refreshing_preview = refreshing;
+        }
+        self.notice = Some(notice);
+    }
+
+    pub(crate) fn handle_feed_scrolled(
+        &mut self,
+        offset_y: f32,
+        width: f32,
+        height: f32,
+    ) -> Task<Message> {
+        if offset_y.is_finite() {
+            self.feed_scroll_y = offset_y.max(0.0);
+        }
+        self.set_feed_size(width, height);
+        Task::none()
+    }
+
+    pub(crate) fn handle_feed_resized(&mut self, width: f32, height: f32) -> Task<Message> {
+        self.set_feed_size(width, height);
+        Task::none()
+    }
+
+    fn set_feed_size(&mut self, width: f32, height: f32) {
+        if width.is_finite() && width > 0.0 {
+            self.feed_width = width;
+        }
+        if height.is_finite() && height > 0.0 {
+            self.feed_height = height;
+        }
+    }
+
+    /// Queue image loads only for cards whose rows are visible or within the
+    /// overscan margin. Cards entering the window get a loading placeholder
+    /// while their image decodes off the UI thread.
+    pub(crate) fn schedule_visible_images(&mut self) -> Task<Message> {
+        if self.loading || self.trash_open || self.show_settings {
+            self.hovered_card = None;
+            return Task::none();
+        }
+        let columns = columns_for_feed_width(self.feed_width).max(1);
+        let ids = visible_ids_in_window(
+            &self.visible_ids,
+            columns,
+            self.feed_scroll_y,
+            self.feed_height,
+        );
+        if let Some(hovered) = self.hovered_card
+            && self.feed_width > 0.0
+        {
+            let viewport_ids = visible_ids_in_viewport(
+                &self.visible_ids,
+                columns,
+                self.feed_scroll_y,
+                self.feed_height,
+            );
+            if !viewport_ids.contains(&hovered) {
+                self.hovered_card = None;
+            }
+        }
+        let mut tasks = Vec::new();
+        for id in ids {
+            if self.images.contains_key(&id) {
+                continue;
+            }
+            let Some(bookmark) = self.library.find(id) else {
+                continue;
+            };
+            let has_local = bookmark.local_image.is_some();
+            let has_remote = bookmark.image_url.is_some();
+            let has_preview = bookmark.preview_hash.is_some();
+            if !has_local && !has_remote && !has_preview {
+                continue;
+            }
+            let cached = bookmark.preview_hash.as_deref().is_some_and(|hash| {
+                storage::resolve_cache_file(&self.paths.cache_dir, hash)
+                    .is_some_and(|path| path.exists())
+            });
+            if has_local || cached || self.settings.auto_previews {
+                tasks.push(self.queue_image_load(id, false));
+            } else {
+                self.images.insert(id, ImageSlot::Deferred);
+            }
+        }
+        Task::batch(tasks)
     }
 
     pub(crate) fn handle_font_loaded(
@@ -228,17 +441,22 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn queue_image_load(&mut self, id: Uuid) -> Task<Message> {
+    pub(crate) fn queue_image_load(&mut self, id: Uuid, manual: bool) -> Task<Message> {
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
-        if bookmark.local_image.is_none() && bookmark.image_url.is_none() {
+        if bookmark.local_image.is_none()
+            && bookmark.image_url.is_none()
+            && bookmark.preview_hash.is_none()
+        {
             return Task::none();
         }
-        if matches!(
-            self.images.get(&id),
-            Some(ImageSlot::Loading | ImageSlot::Ready { .. })
-        ) {
+        if !manual
+            && matches!(
+                self.images.get(&id),
+                Some(ImageSlot::Loading | ImageSlot::Ready { .. })
+            )
+        {
             return Task::none();
         }
 
@@ -249,30 +467,46 @@ impl App {
         let library_root = self.paths.library.clone();
         let cache_dir = self.paths.cache_dir.clone();
         let semaphore = Arc::clone(&self.enrich_semaphore);
+        let allow_network = manual || self.settings.auto_previews;
         Task::perform(
             async move {
                 let Ok(_permit) = semaphore.acquire_owned().await else {
                     return Err(String::from("Image loading is unavailable."));
                 };
-                loader::load_image(&bookmark, &library_root, &cache_dir).await
+                loader::load_image(&bookmark, &library_root, &cache_dir, allow_network).await
             },
             move |result| Message::ImageLoaded {
                 id,
                 version,
                 result,
+                manual,
             },
         )
     }
 
     pub(crate) fn queue_preview(&mut self, id: Uuid) -> Task<Message> {
+        self.queue_preview_with_mode(id, false)
+    }
+
+    pub(crate) fn queue_preview_manual(&mut self, id: Uuid) -> Task<Message> {
+        self.queue_preview_with_mode(id, true)
+    }
+
+    fn queue_preview_with_mode(&mut self, id: Uuid, manual: bool) -> Task<Message> {
+        if !manual && (!self.settings.auto_previews || !self.network_enabled) {
+            return Task::none();
+        }
         let Some(bookmark) = self.library.find(id).cloned() else {
             return Task::none();
         };
-        if bookmark.is_read_only() || !self.network_enabled {
+        if bookmark.is_read_only() {
             return Task::none();
         }
-        if !self.enriching.insert(id) {
+        if !manual && !self.enriching.insert(id) {
             return Task::none();
+        }
+        if manual {
+            self.enriching.insert(id);
         }
         self.preview_failed.remove(&id);
 
@@ -291,6 +525,7 @@ impl App {
                 id,
                 version,
                 result,
+                manual,
             },
         )
     }

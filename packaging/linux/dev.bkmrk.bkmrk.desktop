@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=bkmrk
+GenericName=Bookmark Shelf
+Comment=Local-first bookmark shelf
+Exec=bkmrk
+Icon=dev.bkmrk.bkmrk
+Terminal=false
+Categories=Utility;
+Keywords=bookmarks;links;reading;shelf;
+StartupNotify=true
+StartupWMClass=bkmrk

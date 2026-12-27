@@ -1,37 +1,23 @@
 //! Feed grid, empty states, Trash view, and undo banner.
 
-use iced::widget::{button, column, container, lazy, responsive, row, scrollable, space, text};
+use iced::widget::{
+    button, column, container, keyed_column, lazy, responsive, row, scrollable, sensor, space, text,
+};
 use iced::{Center, Element, Length, Widget};
 
 use crate::core::query::View;
+use crate::feed_window::{
+    FEED_OVERSCAN_ROWS, FEED_PADDING_LEFT, FEED_PADDING_RIGHT, effective_scroll_y, feed_grid_width,
+    grid_metrics, row_spacers, visible_row_range,
+};
 use crate::style;
 use crate::views::cards::CardDependency;
 use crate::views::{bounded_text, button_content, kind_badge, pad};
 use crate::widgets::{Icon, icon, kind_icon};
 use crate::{
-    App, CARD_GAP, CARD_HEIGHT, CARD_MAX_COLUMNS, CARD_MAX_WIDTH, CARD_MIN_WIDTH, CONTROL_HEIGHT,
-    Message, UndoTrash, bold, compact_url, shorten, storage,
+    App, CARD_GAP, CARD_HEIGHT, CONTROL_HEIGHT, Message, UndoTrash, bold, compact_url, shorten,
+    storage,
 };
-
-const FEED_PADDING_LEFT: f32 = 2.0;
-const FEED_PADDING_RIGHT: f32 = 4.0;
-/// Width reserved by the slim vertical scrollbar when it is visible.
-const SCROLLBAR_GUTTER: f32 = 13.0;
-
-/// Width available to the card grid after the feed padding and scrollbar gutter.
-fn feed_grid_width(outer_width: f32) -> f32 {
-    (outer_width - FEED_PADDING_LEFT - FEED_PADDING_RIGHT - SCROLLBAR_GUTTER).max(0.0)
-}
-
-/// Choose a 1–3 column grid and clamp each card width so cards stay readable
-/// without stretching across very wide windows.
-fn grid_metrics(available_width: f32) -> (usize, f32) {
-    let available = available_width.max(0.0);
-    let columns = (((available + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor() as usize)
-        .clamp(1, CARD_MAX_COLUMNS);
-    let fitted = (available - CARD_GAP * columns.saturating_sub(1) as f32) / columns as f32;
-    (columns, fitted.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH))
-}
 
 impl App {
     pub(crate) fn undo_banner<'a>(&'a self, undo: &'a UndoTrash) -> Element<'a, Message> {
@@ -324,45 +310,88 @@ impl App {
     }
 
     pub(crate) fn feed(&self) -> Element<'_, Message> {
-        let visible = self.visible();
-
-        if visible.is_empty() {
+        if self.visible_ids.is_empty() {
             return self.empty_state();
         }
 
         let tones = self.tones();
-        responsive(move |size| {
+        let visible_ids = &self.visible_ids;
+        let scroll_y = self.feed_scroll_y;
+        let feed = responsive(move |size| {
             let (columns, card_width) = grid_metrics(feed_grid_width(size.width));
+            let columns = columns.max(1);
+            let total_rows = visible_ids.len().div_ceil(columns);
+            let scroll_y = effective_scroll_y(scroll_y, total_rows, size.height);
+            let rows_range =
+                visible_row_range(total_rows, scroll_y, size.height, FEED_OVERSCAN_ROWS);
+            let (top_space, bottom_space) =
+                row_spacers(total_rows, rows_range.start, rows_range.end);
             let grid_width =
                 columns as f32 * card_width + CARD_GAP * columns.saturating_sub(1) as f32;
-            let mut rows = column![].spacing(CARD_GAP).width(Length::Fill);
-            for chunk in visible.chunks(columns) {
+            let visible_rows = keyed_column(rows_range.clone().filter_map(|row_index| {
+                let start = row_index * columns;
+                if start >= visible_ids.len() {
+                    return None;
+                }
+                let end = (start + columns).min(visible_ids.len());
                 let mut items = row![].spacing(CARD_GAP).width(Length::Fixed(grid_width));
-                for bookmark in chunk {
+                for id in &visible_ids[start..end] {
+                    let bookmark = self.library.find(*id)?;
                     items = items.push(
                         container(self.lazy_card(bookmark, tones))
                             .width(Length::Fixed(card_width))
                             .height(Length::Fixed(CARD_HEIGHT)),
                     );
                 }
-                rows = rows.push(container(items).width(Length::Fill).center_x(Length::Fill));
-            }
+                let row: Element<'_, Message> = container(items)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(CARD_HEIGHT))
+                    .center_x(Length::Fill)
+                    .boxed();
+                Some((row_index, row))
+            }))
+            .spacing(CARD_GAP)
+            .width(Length::Fill);
 
-            scrollable(container(rows).padding(pad(
+            let content = column![
+                space().height(Length::Fixed(top_space)),
+                visible_rows,
+                space().height(Length::Fixed(bottom_space)),
+            ]
+            .spacing(0)
+            .width(Length::Fill);
+
+            scrollable(container(content).padding(pad(
                 0.0,
                 FEED_PADDING_RIGHT,
-                24.0,
+                0.0,
                 FEED_PADDING_LEFT,
             )))
             .height(Length::Fill)
             .width(Length::Fill)
             .direction(style::scroll_direction())
             .style(style::scrollable_style)
+            .on_scroll(|scroll| {
+                let viewport = scroll.viewport;
+                let offset = viewport.absolute_offset();
+                Message::FeedScrolled {
+                    offset_y: offset.y,
+                    width: viewport.bounds.width,
+                    height: viewport.bounds.height,
+                }
+            })
             .boxed()
         })
         .width(Length::Fill)
         .height(Length::Fill)
-        .boxed()
+        .boxed();
+
+        sensor(feed)
+            .on_resize(|size| Message::FeedResized {
+                width: size.width,
+                height: size.height,
+            })
+            .boxed()
     }
 
     fn lazy_card(
@@ -463,34 +492,42 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use uuid::Uuid;
+
     use super::*;
+    use crate::core::query::{self, Sort};
+    use crate::core::store::Library;
+    use crate::feed_window::{ROW_PITCH, visible_ids_in_window};
 
     #[test]
-    fn grid_uses_between_one_and_three_clamped_cards() {
-        assert_eq!(grid_metrics(0.0), (1, CARD_MIN_WIDTH));
-        assert_eq!(grid_metrics(CARD_MIN_WIDTH), (1, CARD_MIN_WIDTH));
-        assert_eq!(
-            grid_metrics(CARD_MIN_WIDTH * 2.0 + CARD_GAP),
-            (2, CARD_MIN_WIDTH)
-        );
-        assert_eq!(
-            grid_metrics(CARD_MIN_WIDTH * 3.0 + CARD_GAP * 2.0),
-            (3, CARD_MIN_WIDTH)
-        );
-        assert_eq!(
-            grid_metrics(CARD_MIN_WIDTH * 5.0 + CARD_GAP * 4.0),
-            (CARD_MAX_COLUMNS, CARD_MAX_WIDTH)
-        );
-    }
+    fn large_library_only_builds_a_small_row_window() {
+        let mut library = Library::new();
+        let base = library
+            .add_url("https://example.com/blog/a-quiet-software")
+            .unwrap();
+        let mut bookmarks = Vec::with_capacity(4_000);
+        for index in 0..4_000u128 {
+            let mut bookmark = base.clone();
+            bookmark.id = Uuid::from_u128(index + 1);
+            bookmark.title = format!("Bookmark {index}");
+            bookmark.tags = vec![format!("tag-{}", index % 12)];
+            bookmarks.push(bookmark);
+        }
 
-    #[test]
-    fn grid_at_minimum_window_fits_sidebar_and_a_card() {
-        // Expanded sidebar + main padding + scrollable inner padding/scrollbar.
-        let available =
-            crate::MIN_WINDOW_WIDTH - crate::SIDEBAR_WIDTH - 28.0 * 2.0 - 4.0 - 2.0 - 13.0;
-        let (columns, width) = grid_metrics(available);
-        assert!((1..=CARD_MAX_COLUMNS).contains(&columns));
-        assert!((CARD_MIN_WIDTH..=CARD_MAX_WIDTH).contains(&width));
-        assert!(columns as f32 * width + CARD_GAP * (columns - 1) as f32 <= available + 0.01);
+        let started = Instant::now();
+        let selected = query::select(&bookmarks, &View::All, "", Sort::Newest);
+        let ids: Vec<Uuid> = selected.iter().map(|bookmark| bookmark.id).collect();
+        let window = visible_ids_in_window(&ids, 3, ROW_PITCH * 1_000.0, 880.0);
+        let elapsed = started.elapsed();
+
+        assert_eq!(selected.len(), 4_000);
+        assert!(!window.is_empty());
+        assert!(window.len() <= 5 * 3);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "large-library selection and windowing took {elapsed:?}"
+        );
     }
 }

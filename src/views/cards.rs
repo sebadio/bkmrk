@@ -2,11 +2,12 @@
 
 use std::hash::{Hash, Hasher};
 
+use iced::widget::text::{Ellipsis, Wrapping};
 use iced::widget::tooltip::Position as TooltipPosition;
 use iced::widget::{
-    button, column, container, image, mouse_area, row, space, stack, text, tooltip,
+    button, column, container, image, mouse_area, rich_text, row, space, span, stack, text, tooltip,
 };
-use iced::{Center, Color, ContentFit, Element, Length, Widget};
+use iced::{Center, Color, ContentFit, Element, Length, Theme, Widget};
 use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind};
@@ -33,6 +34,7 @@ pub(crate) struct CardDependency {
     image_version: Option<u64>,
     enriching: bool,
     preview_failed: bool,
+    auto_previews: bool,
     hovered: bool,
     pending_delete: bool,
 }
@@ -49,6 +51,7 @@ impl CardDependency {
             image_version: app.image_versions.get(&id).copied(),
             enriching: app.enriching.contains(&id),
             preview_failed: app.preview_failed.contains(&id),
+            auto_previews: app.settings.auto_previews,
             hovered: app.hovered_card == Some(id),
             pending_delete: app.pending_delete == Some(id),
         }
@@ -104,6 +107,7 @@ impl Hash for CardDependency {
             None => 0u8.hash(state),
             Some(ImageSlot::Loading) => 1u8.hash(state),
             Some(ImageSlot::Failed) => 2u8.hash(state),
+            Some(ImageSlot::Deferred) => 4u8.hash(state),
             Some(ImageSlot::Ready { width, height, .. }) => {
                 3u8.hash(state);
                 width.hash(state);
@@ -112,6 +116,7 @@ impl Hash for CardDependency {
         }
         self.enriching.hash(state);
         self.preview_failed.hash(state);
+        self.auto_previews.hash(state);
         self.hovered.hash(state);
         self.pending_delete.hash(state);
     }
@@ -125,27 +130,40 @@ impl CardDependency {
         let card: Element<'static, Message> = if restricted && !self.hovered {
             self.restricted_cover()
         } else {
-            let main: Element<'static, Message> = match kind {
-                Kind::Tweet => self.tweet_main(),
-                Kind::Image => self.image_main(),
-                Kind::Manga => self.manga_main(),
-                Kind::Video => self.video_main(),
-                Kind::Article | Kind::Link => self.text_main(),
-            };
+            let body = if kind == Kind::Tweet {
+                column![
+                    container(self.tweet_main())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .clip(true),
+                    divider(kind),
+                    self.footer(),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+            } else {
+                let main: Element<'static, Message> = match kind {
+                    Kind::Image => self.image_main(),
+                    Kind::Manga => self.manga_main(),
+                    Kind::Video => self.video_main(),
+                    Kind::Article | Kind::Link | Kind::Tweet => self.text_main(),
+                };
 
-            let body = column![
-                self.meta_row(),
-                container(main)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .clip(true),
-                container(self.tags_row()).width(Length::Fill).clip(true),
-                divider(kind),
-                self.footer(),
-            ]
-            .spacing(8)
-            .width(Length::Fill)
-            .height(Length::Fill);
+                column![
+                    self.meta_row(),
+                    container(main)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .clip(true),
+                    container(self.tags_row()).width(Length::Fill).clip(true),
+                    divider(kind),
+                    self.footer(),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+            };
 
             let inner: Element<'static, Message> = match kind {
                 Kind::Image | Kind::Video => {
@@ -301,6 +319,13 @@ impl CardDependency {
                     .color(t.text_faint)
                     .boxed(),
             );
+        } else if show_preview_status && bookmark.needs_preview() && !self.auto_previews {
+            meta = meta.push(
+                text("Auto previews off")
+                    .size(11)
+                    .color(t.text_faint)
+                    .boxed(),
+            );
         } else if kind == Kind::Image
             && let Some(ImageSlot::Ready { width, height, .. }) = self.image.as_ref()
         {
@@ -318,6 +343,7 @@ impl CardDependency {
     fn tweet_main(&self) -> Element<'static, Message> {
         let t = self.tones;
         let bookmark = &self.bookmark;
+        let accent = t.kind_accent(Kind::Tweet);
         let name = bookmark
             .author
             .clone()
@@ -334,22 +360,59 @@ impl CardDependency {
             .map(|character| character.to_uppercase().collect::<String>())
             .unwrap_or_else(|| String::from("X"));
 
-        let header = row![
-            container(text(initial).size(16).font(bold()).color(t.on_accent))
-                .center(38)
-                .style(style::round(t.kind_accent(Kind::Tweet))),
-            column![
-                bounded_text(shorten(&name, 30), 14.0, 1.2, 1, t.text, Length::Fill, true),
-                bounded_text(handle_line, 12.0, 1.2, 1, t.text_muted, Length::Fill, false,),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
-        ]
-        .spacing(10)
-        .align_y(Center)
-        .width(Length::Fill);
+        let avatar = container(text(initial).size(13).font(bold()).color(t.on_accent))
+            .center(28)
+            .style(style::round(accent));
 
-        let mut main = column![header].spacing(8).width(Length::Fill);
+        let identity = container(
+            rich_text::<(), Message, Theme>([
+                span(shorten(&name, 32)).size(14).font(bold()).color(t.text),
+                span(format!(" {handle_line}")).size(12).color(t.text_muted),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fixed(16.5))
+            .wrapping(Wrapping::WordOrGlyph)
+            .ellipsis(Ellipsis::End),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(17.0))
+        .clip(true);
+
+        let mut trailing = row![].spacing(6).align_y(Center);
+        if bookmark.is_read_only() {
+            let warning = container(
+                row![
+                    icon(Icon::CircleAlert, 10.0, t.danger),
+                    text(format!("Read-only · v{}", bookmark.schema_version))
+                        .size(10)
+                        .font(bold())
+                        .color(t.danger),
+                ]
+                .spacing(4)
+                .align_y(Center),
+            )
+            .padding([3, 7])
+            .style(style::pill(t.danger.scale_alpha(0.14)));
+            trailing = trailing.push(
+                tooltip(warning, tooltip_box(read_only_message(bookmark), t))
+                    .position(TooltipPosition::Bottom)
+                    .gap(6)
+                    .boxed(),
+            );
+        } else if let Some(status) = self.preview_status() {
+            trailing = trailing.push(text(status).size(10.5).color(t.text_faint).boxed());
+        }
+        trailing = trailing.push(kind_badge(t, Kind::Tweet));
+
+        let header = row![avatar, identity, trailing]
+            .spacing(8)
+            .align_y(Center)
+            .width(Length::Fill);
+
+        let mut main = column![header]
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill);
         let description_lines = if bookmark.image_url.is_some() { 2 } else { 4 };
 
         main = main.push(bounded_text(
@@ -363,82 +426,45 @@ impl CardDependency {
         ));
 
         if bookmark.image_url.is_some() {
-            match self.image.as_ref() {
-                Some(ImageSlot::Ready { handle, .. }) => {
-                    main = main.push(
-                        image(handle.clone())
-                            .width(Length::Fill)
-                            .height(104)
-                            .content_fit(ContentFit::Cover)
-                            .border_radius(10)
-                            .boxed(),
-                    );
-                }
-                Some(ImageSlot::Loading) => {
-                    main = main.push(
-                        container(
-                            column![
-                                spinner(18.0, t.text_faint),
-                                text("Loading media…").size(11).color(t.text_faint),
-                            ]
-                            .spacing(4)
-                            .align_x(Center),
-                        )
+            let media: Element<'static, Message> = match self.image.as_ref() {
+                Some(ImageSlot::Ready { handle, .. }) => container(
+                    image(handle.clone())
                         .width(Length::Fill)
-                        .height(64)
-                        .align_x(Center)
-                        .align_y(Center)
-                        .style(style::media(t.kind_accent(Kind::Tweet).scale_alpha(0.08)))
-                        .boxed(),
-                    );
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Cover)
+                        .border_radius(10),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .boxed(),
+                Some(ImageSlot::Loading) | None => {
+                    tweet_media_placeholder(t, "Loading media…", Icon::ImageOff, true)
                 }
-                Some(ImageSlot::Failed) => {
-                    main = main.push(retryable(
-                        media_placeholder(
-                            t,
-                            "Media unavailable · Retry",
-                            Icon::ImageOff,
-                            false,
-                            64.0,
-                        ),
-                        bookmark.id,
-                    ));
+                Some(ImageSlot::Failed) => retryable(
+                    tweet_media_placeholder(t, "Media unavailable · Retry", Icon::ImageOff, false),
+                    bookmark.id,
+                ),
+                Some(ImageSlot::Deferred) => {
+                    tweet_media_placeholder(t, "Preview downloads off", Icon::ImageOff, false)
                 }
-                None => {}
-            }
+            };
+            main = main.push(media);
         }
 
-        let embed_line = bookmark
-            .stats
-            .clone()
-            .map(|stats| shorten(&stats, 66))
-            .unwrap_or_else(|| compact_url(&bookmark.url));
-        main = main.push(
-            container(
-                row![
-                    container(icon(Icon::Twitter, 14.0, t.kind_accent(Kind::Tweet)))
-                        .center(30)
-                        .style(style::round(t.kind_accent(Kind::Tweet).scale_alpha(0.16))),
-                    column![
-                        text("Embedded post")
-                            .size(11)
-                            .font(bold())
-                            .color(t.text_soft),
-                        bounded_text(embed_line, 11.0, 1.2, 1, t.text_faint, Length::Fill, false,),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                ]
-                .spacing(9)
-                .align_y(Center),
-            )
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(style::media(t.kind_accent(Kind::Tweet).scale_alpha(0.07)))
-            .boxed(),
-        );
-
         main.boxed()
+    }
+
+    fn preview_status(&self) -> Option<&'static str> {
+        if self.enriching {
+            Some("Updating preview…")
+        } else if self.preview_failed {
+            Some("Preview unavailable")
+        } else if self.bookmark.needs_preview() && !self.auto_previews {
+            Some("Auto previews off")
+        } else {
+            None
+        }
     }
 
     fn image_main(&self) -> Element<'static, Message> {
@@ -525,7 +551,7 @@ impl CardDependency {
             Some(ImageSlot::Failed) => {
                 retryable(manga_cover_placeholder(t, false, true), bookmark.id)
             }
-            None => manga_cover_placeholder(t, false, false),
+            Some(ImageSlot::Deferred) | None => manga_cover_placeholder(t, false, false),
         };
 
         let author_line = bookmark
@@ -676,6 +702,13 @@ impl CardDependency {
                 ),
                 id,
             ),
+            Some(ImageSlot::Deferred) => media_placeholder(
+                t,
+                "Preview downloads off",
+                Icon::ImageOff,
+                false,
+                IMAGE_PREVIEW_HEIGHT,
+            ),
             _ => media_placeholder(
                 t,
                 "Loading image…",
@@ -724,6 +757,13 @@ impl CardDependency {
                 "Loading video preview…",
                 Icon::Loader,
                 true,
+                VIDEO_PREVIEW_HEIGHT,
+            ),
+            Some(ImageSlot::Deferred) => media_placeholder(
+                t,
+                "Preview downloads off",
+                Icon::VideoOff,
+                false,
                 VIDEO_PREVIEW_HEIGHT,
             ),
             None if bookmark.image_url.is_some() || self.enriching => media_placeholder(
@@ -841,27 +881,82 @@ impl CardDependency {
             delete_button.on_press(Message::Delete(id)).boxed()
         };
 
-        row![
-            star_item,
-            edit_item,
-            delete_item,
-            space::horizontal(),
-            button(
+        let open_button = button(
+            row![
+                text("Open").size(12).font(bold()).color(t.text_soft),
+                icon(Icon::ExternalLink, 13.0, t.text_soft),
+            ]
+            .spacing(5)
+            .align_y(Center),
+        )
+        .on_press(Message::Open(id))
+        .padding([6, 11])
+        .style(style::secondary_button);
+
+        let mut footer = row![star_item, edit_item, delete_item]
+            .spacing(4)
+            .align_y(Center);
+        if bookmark.kind == Kind::Tweet {
+            let stats = self
+                .tweet_stats()
+                .map(|stats| {
+                    container(stats)
+                        .width(Length::Fill)
+                        .align_x(iced::Alignment::Center)
+                        .align_y(Center)
+                        .clip(true)
+                        .boxed()
+                })
+                .unwrap_or_else(|| space().width(Length::Fill).boxed());
+            footer = footer.push(stats);
+        } else {
+            footer = footer.push(container(space::horizontal()).width(Length::Fill).boxed());
+        }
+        footer
+            .push(open_button.boxed())
+            .align_y(Center)
+            .width(Length::Fill)
+            .boxed()
+    }
+
+    fn tweet_stats(&self) -> Option<Element<'static, Message>> {
+        let stats = self.bookmark.stats.as_deref()?;
+        let t = self.tones;
+        let mut items = row![].spacing(7).align_y(Center);
+        let mut found = false;
+        for part in stats
+            .split('·')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let (value, label) = match part.rsplit_once(' ') {
+                Some((value, label)) => (value.trim(), label.trim()),
+                None => ("", part),
+            };
+            let glyph = match label.to_ascii_lowercase().as_str() {
+                "like" | "likes" => Some(Icon::Heart),
+                "repost" | "reposts" => Some(Icon::Repeat),
+                "reply" | "replies" => Some(Icon::MessageCircle),
+                _ => None,
+            };
+            let item: Element<'static, Message> = if let Some(glyph) = glyph {
                 row![
-                    text("Open").size(12).font(bold()).color(t.text_soft),
-                    icon(Icon::ExternalLink, 13.0, t.text_soft),
+                    icon(glyph, 10.0, t.text_faint),
+                    text(value.to_string()).size(10.5).color(t.text_muted),
                 ]
-                .spacing(5)
-                .align_y(Center),
-            )
-            .on_press(Message::Open(id))
-            .padding([6, 11])
-            .style(style::secondary_button),
-        ]
-        .spacing(4)
-        .align_y(Center)
-        .width(Length::Fill)
-        .boxed()
+                .spacing(2)
+                .align_y(Center)
+                .boxed()
+            } else {
+                text(shorten(part, 12))
+                    .size(10.5)
+                    .color(t.text_faint)
+                    .boxed()
+            };
+            items = items.push(item);
+            found = true;
+        }
+        found.then(|| items.boxed())
     }
 }
 
@@ -915,6 +1010,31 @@ fn manga_cover_placeholder(
     .align_x(Center)
     .align_y(Center)
     .style(style::media(accent.scale_alpha(0.1)))
+    .boxed()
+}
+
+fn tweet_media_placeholder(
+    t: style::Tones,
+    label: &'static str,
+    icon_kind: Icon,
+    loading: bool,
+) -> Element<'static, Message> {
+    let accent = t.kind_accent(Kind::Tweet);
+    let glyph: Element<'static, Message> = if loading {
+        spinner(22.0, t.text_faint)
+    } else {
+        icon(icon_kind, 24.0, t.text_faint)
+    };
+    container(
+        column![glyph, text(label).size(12).color(t.text_muted)]
+            .spacing(5)
+            .align_x(Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Center)
+    .align_y(Center)
+    .style(style::media(accent.scale_alpha(0.08)))
     .boxed()
 }
 

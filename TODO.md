@@ -155,43 +155,47 @@ Add a **Library** section in Settings showing the current path and a **Change fo
 
 ## 12. Automatic previews switch and manual refresh
 
-- [ ] Add an `auto_previews` setting, defaulting to `true` for existing installations.
-- [ ] Add a Settings switch that disables background metadata enrichment and remote thumbnail/image downloads.
-- [ ] When disabled, still show local images and already-cached previews; do not auto-fetch on add, startup, or source edit.
-- [ ] Add a **Refresh preview** button to the Edit bookmark modal. It should force metadata and preview-image refresh, clear failed/stale preview state, respect read-only items, and preserve custom title, tags, and favorite state.
-- [ ] Keep manual refresh available even when automatic previews are off.
-- [ ] Update loading/error messaging and README.
+- [x] Add an `auto_previews` setting, defaulting to `true` for existing installations.
+- [x] Add a Settings switch that disables background metadata enrichment and remote thumbnail/image downloads.
+- [x] When disabled, still show local images and already-cached previews; do not auto-fetch on add, startup, or source edit.
+- [x] Add a **Refresh preview** button to the Edit bookmark modal. It should force metadata and preview-image refresh, clear failed/stale preview state, respect read-only items, and preserve custom title, tags, and favorite state.
+- [x] Keep manual refresh available even when automatic previews are off.
+- [x] Update loading/error messaging and README.
 
-## 13. Duplicate link warnings
+## 13. Link handling
 
-- [ ] Add core duplicate detection using the existing canonical URL normalization, including X/Twitter canonical status URLs.
-- [ ] In add/edit, warn when the canonical URL matches an existing bookmark, show the existing bookmark, and allow the user to confirm before saving.
-- [ ] Exclude the bookmark being edited from matching itself.
-- [ ] Apply the same canonical check during import and CLI.
-- [ ] For CLI, print the existing bookmark and exit without adding by default; provide an override flag for intentional duplicates.
-- [ ] Add tests for normalized, fragment, scheme-less, and X/Twitter duplicate matches.
+- [x] Strip tracking params from links using `url::Url` and `strip_tracking(&mut Url)`:
+  - remove `utm_*`, global keys `fbclid`, `gclid`, `dclid`, `gbraid`, `wbraid`, `msclkid`, `twclid`, `yclid`, `igshid`, `mc_cid`, `mc_eid`, `_hsenc`, `_hsmi`,
+  - on exact hosts or subdomains, remove `si` for `youtube.com`/`youtu.be`/`open.spotify.com`, `s`/`t` for `x.com`/`twitter.com`, and `igsh` for `instagram.com`,
+  - match keys case-insensitively, split the query on `&`, drop tracking pairs, rejoin remaining pairs, and clear the query when empty.
+- [x] Add core duplicate detection using the existing canonical URL normalization, including X/Twitter canonical status URLs.
+- [x] In add/edit, warn when the canonical URL matches an existing bookmark, show the existing bookmark, and allow the user to confirm before saving.
+- [x] Exclude the bookmark being edited from matching itself.
+- [x] Apply the same canonical check during CLI add (future import work must reuse the core check).
+- [x] For CLI, print the existing bookmark and exit without adding by default; provide an override flag for intentional duplicates.
+- [x] Add tests for normalized, fragment, scheme-less, and X/Twitter duplicate matches.
 
 ## 14. Virtualized feed and lazy images
 
-- [ ] Keep all bookmark metadata in memory for search, sort, and sidebar counts.
-- [ ] Virtualize the fixed-height two-column feed so only visible rows plus a small overscan margin are built.
-- [ ] Preserve row positions and scrolling behavior when cards enter/leave the viewport.
-- [ ] Load and decode remote preview images only for visible or near-visible cards; keep placeholders for pending items.
-- [ ] Ensure card interactions, hover state, pending delete, and selection state remain correct with recycled/offscreen widgets.
-- [ ] Add row-window calculation tests and a large-library stress/performance check with several thousand synthetic items.
+- [x] Keep all bookmark metadata in memory for search, sort, and sidebar counts.
+- [x] Virtualize the fixed-height two-column feed so only visible rows plus a small overscan margin are built.
+- [x] Preserve row positions and scrolling behavior when cards enter/leave the viewport.
+- [x] Load and decode remote preview images only for visible or near-visible cards; keep placeholders for pending items.
+- [x] Ensure card interactions, hover state, pending delete, and selection state remain correct with recycled/offscreen widgets.
+- [x] Add row-window calculation tests and a large-library stress/performance check with several thousand synthetic items.
 
 ## 15. `bkmrk add <url>` CLI
 
-- [ ] Dispatch CLI arguments in `src/main.rs` while keeping no-argument launch as the GUI.
-- [ ] Add `bkmrk add <url>` as a headless command that:
+- [x] Dispatch CLI arguments in `src/main.rs` while keeping no-argument launch as the GUI.
+- [x] Add `bkmrk add <url>` as a headless command that:
   - resolves the configured library path the same way as the app,
   - validates, classifies, and canonicalizes the URL,
   - detects duplicates,
   - writes the item JSON using the storage layer and current schema version,
   - prints the resulting bookmark ID/title and returns meaningful exit codes.
-- [ ] Do not fetch previews during CLI add; leave the item for the GUI to enrich on next launch if automatic previews are enabled.
-- [ ] Add CLI integration tests using isolated config/data directories.
-- [ ] Document CLI usage in README and help output.
+- [x] Do not fetch previews during CLI add; leave the item for the GUI to enrich on next launch if automatic previews are enabled.
+- [x] Add CLI integration tests using isolated config/data directories.
+- [x] Document CLI usage in README and help output.
 
 ## 16. Browser bookmarks HTML import and export
 

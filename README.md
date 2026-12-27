@@ -22,9 +22,30 @@ cargo run --release
 
 The binary is written to `target/release/bkmrk`. On first launch bkmrk plants a **starter shelf of eight bookmarks** so every card type is visible immediately.
 
+### Headless CLI
+
+The same binary can add a bookmark without opening a window:
+
+```sh
+bkmrk add <url>
+bkmrk add --allow-duplicate <url>
+bkmrk add --help
+bkmrk --help
+```
+
+`bkmrk add` resolves the same config and library paths as the app (including a custom `library_path` in `settings.json`), validates/classifies/canonicalizes the URL, rejects duplicates using the same canonical URL rules (scheme-less input, stripped fragments and tracking parameters, and X/Twitter status URLs), and writes one item JSON with the current schema version. By default a duplicate prints the existing bookmark's ID, title, and canonical URL to stderr and exits without adding anything. Pass `--allow-duplicate` to save an intentional duplicate; it still prints the existing bookmark as a warning. On success it prints the new bookmark ID and title:
+
+```text
+Added bookmark 7f0c2c1e-...: Quality Software
+```
+
+Exit codes are `0` for success, `1` for a config/storage error, `2` for usage or invalid/unsupported URLs, and `3` for a duplicate (the existing bookmark is printed to stderr). The CLI creates the library folders if needed but never plants the starter shelf. It does **not** fetch previews or decode remote images; the desktop app enriches the bookmark on its next launch when automatic previews are enabled. Running `bkmrk` with no arguments launches the GUI as before.
+
 ## What you can save
 
 Paste a link with or without `https://` (a missing scheme is assumed to be `https://`). Only `http` and `https` links are accepted; blank input, unparseable input, and other schemes (such as `ftp:`) are rejected in the add/edit dialog. URL fragments are stripped, and X/Twitter status links are normalized to `https://x.com/<handle>/status/<id>`.
+
+Tracking query parameters are stripped from the canonical URL while meaningful parameters are kept. This removes `utm_*` and the global keys `fbclid`, `gclid`, `dclid`, `gbraid`, `wbraid`, `msclkid`, `twclid`, `yclid`, `igshid`, `mc_cid`, `mc_eid`, `_hsenc`, and `_hsmi`. Host-scoped keys are removed only on the matching domain or its subdomains: `si` on YouTube (`youtube.com`, `youtu.be`) and Spotify (`open.spotify.com`), `s`/`t` on X/Twitter (`x.com`, `twitter.com`), and `igsh` on Instagram (`instagram.com`). Keys are matched case-insensitively; the query is split on `&`, remaining pairs are rejoined, and an empty query is removed.
 
 | Kind | Automatically recognized examples | What the card shows |
 | --- | --- | --- |
@@ -86,7 +107,7 @@ An unknown value after `type:` or `is:` is treated as an impossible filter and s
 3. **A–Z** — title, case-insensitive.
 4. **Type** — grouped in the order Tweets, Images, Manga, Videos, Articles, Links, then alphabetically by title within each kind.
 
-The view, search, and sort choice reset when the app restarts; the theme and sidebar state persist.
+The view, search, and sort choice reset when the app restarts; the theme, sidebar state, and automatic previews setting persist.
 
 ### Adding bookmarks
 
@@ -99,7 +120,7 @@ The view, search, and sort choice reset when the app restarts; the theme and sid
 - **Add to favorites** — starts the bookmark starred.
 - **Add bookmark** or `Enter` in the Link, Title, or Tags field submits. **Cancel**, the X button, clicking the dimmed backdrop, or `Esc` closes the modal.
 
-If both the Link is blank and no image is selected, the dialog reports “Paste a link or add an image first.” Invalid links also show their error inside the dialog without closing it. After adding, the bookmark is saved and enriched asynchronously: an already-known image or video thumbnail starts loading immediately, and page/tweet metadata is fetched in the background (except for image cards). Adding while a filtered view is active clears search and switches to All, unless the view is a type view matching the new bookmark's kind.
+If both the Link is blank and no image is selected, the dialog reports “Paste a link or add an image first.” Invalid links also show their error inside the dialog without closing it. If the canonical link matches an existing bookmark, the modal shows that bookmark and asks for confirmation; the primary button changes to **Save anyway** and requires a second submit to keep the duplicate. Editing a bookmark excludes itself from the duplicate check. After adding, the bookmark is saved and, when automatic previews are enabled, enriched asynchronously: an already-known image or video thumbnail starts loading when its card is in the visible or near-visible feed window, and page/tweet metadata is fetched in the background (except for image cards). Adding while a filtered view is active clears search and switches to All, unless the view is a type view matching the new bookmark's kind.
 
 ### Editing and card actions
 
@@ -110,13 +131,15 @@ Each card's footer has, from left to right:
 - **Trash** — removing takes two clicks: the first turns the button into **Remove?**, the second moves the item JSON into the synced `trash/` folder. Clicking anywhere else cancels the confirmation. A brief **Undo** banner appears after moving an item and lets you restore it without opening Trash; the banner disappears after a few seconds.
 - **Open** — open the bookmark in the system default handler: a web link in the default browser, or a local image with the default image viewer.
 
-Editing keeps the bookmark's ID, tags, and favorite state. A source change (new link or new image) reclassifies the card, clears its old preview/image cache, and fetches fresh metadata and media. If the source is unchanged, only the user fields are updated. Leaving **Title** blank in edit mode keeps the current title. A custom title is preserved when the source changes; if the bookmark had only an automatic title, it is replaced when the new source loads. Changing a source resets any filtered view to All unless the view is All or a type view matching the bookmark's kind. Local images can be replaced with another file from the modal.
+Editing keeps the bookmark's ID, tags, and favorite state. A source change (new link or new image) reclassifies the card, clears its old preview/image cache, and, when automatic previews are enabled, fetches fresh metadata and media; with automatic previews off, the new source waits until you refresh it manually. If the source is unchanged, only the user fields are updated. Leaving **Title** blank in edit mode keeps the current title. A custom title is preserved when the source changes; if the bookmark had only an automatic title, it is replaced when the new source loads. Changing a source resets any filtered view to All unless the view is All or a type view matching the bookmark's kind. Local images can be replaced with another file from the modal.
+
+The Edit modal also has a **Refresh preview** button. It forces fresh metadata and a fresh preview image (or reloads local image dimensions), clears failed and stale preview/cache state, and works even while automatic previews are switched off. Refreshing preserves a custom title, tags, and favorite state, shows progress and success/error status in the modal, and is unavailable for read-only newer-schema bookmarks.
 
 Card tags show the first three tags plus a `+N` indicator when there are more. Long titles and descriptions are shortened with an ellipsis on cards; the full stored values remain in the library JSON.
 
 ### Loading states
 
-While a thumbnail or preview is loading, cards show an animated eight-dot spinner instead of a static icon. Image and video cards show a neutral loading placeholder without a "Preview unavailable" message; once an image fails they show **Image preview unavailable** or **Video preview unavailable** and keep their title/footer actions. Other kinds may show **Updating preview…** or **Preview unavailable** in the meta row, and show fallback titles/descriptions. Image dimensions appear in the meta row once an image has loaded. Metadata enrichment never overwrites a custom title or an existing thumbnail.
+While a thumbnail or preview is loading, cards show an animated eight-dot spinner instead of a static icon. Image and video cards show a neutral loading placeholder without a "Preview unavailable" message; once an image fails they show **Image preview unavailable** or **Video preview unavailable** and keep their title/footer actions. Other kinds may show **Updating preview…** or **Preview unavailable** in the meta row, and show fallback titles/descriptions. When automatic previews are off, incomplete metadata shows **Auto previews off**, and remote thumbnails that are neither local nor cached show **Preview downloads off** instead of spinning forever; local images and already-cached preview images still load. Image dimensions appear in the meta row once an image has loaded. Remote preview images are loaded and decoded only for cards in the visible rows plus a small overscan margin; pending cards keep their placeholders until they enter that window. Metadata enrichment never overwrites a custom title or an existing thumbnail.
 
 ### Restricted `+18` cards
 
@@ -129,6 +152,7 @@ This is visual privacy convenience only, not access control: the data is still s
 Open **Settings** from the sidebar. The **Back to bookmarks** button or `Esc` returns to the shelf.
 
 - **Theme** — switch between the default **bkmrk Midnight** palette and every built-in iced theme: Light, Dark, Dracula, Nord, Solarized Light/Dark, Gruvbox Light/Dark, Catppuccin Latte/Frappé/Macchiato/Mocha, Tokyo Night / Tokyo Night Storm / Tokyo Night Light, Kanagawa Wave/Dragon/Lotus, Moonfly, Nightfly, Oxocarbon, and Ferra (23 themes total). Changes apply immediately and are saved to `settings.json`; an unknown saved theme falls back to bkmrk Midnight. Before overwriting a valid `settings.json`, bkmrk keeps the previous version as `settings.json.bak`.
+- **Previews** — the **Automatic previews** switch controls background metadata enrichment and remote thumbnail/image downloads. It defaults to on for new and existing installations; turning it off pauses automatic fetches on startup, add, restore, source edits, and visible-card image loading, and cancels pending background work. Local images and already-cached preview images still appear. The switch is saved as `auto_previews` in `settings.json`; manual **Refresh preview** in the Edit modal remains available when it is off.
 - **Library folder** — shows the active library folder, the folder that should be synced with Syncthing, and a **Change folder…** button. If the chosen folder is empty of bkmrk items, the current library is copied there and the app switches. If it already contains a library, a dialog asks whether to **Open existing** (switch without touching the current folder) or **Move current library here** (merge current bookmarks into the target without replacing its items, copy missing media, then switch). The old folder is left untouched; nested or overlapping folder choices are rejected.
 - **Starter bookmarks** — shows how many of the eight starter entries remain and lets you **Remove N sample bookmarks** in one click, with no confirmation. Only entries flagged as starters are moved to Trash; your own bookmarks are untouched. Restore them from Trash or use **Empty trash** to delete them permanently. Unused bundled sample artwork stays in `media/` until a later launch's cleanup, after the 7-day grace period.
 - **Sidebar collapse** is a toolbar/sidebar control, not a Settings row; its state is saved in the config `settings.json`.
@@ -163,7 +187,7 @@ On macOS and Windows, `dirs` uses the platform equivalents (Application Support 
 - **`trash/<uuid>.json`** — removed bookmarks, using the same item JSON format with no wrapper file or delete marker. Deleting moves the original item JSON unchanged from `items/` into `trash/`; restoring moves it back. Permanent deletion removes only the trash file, and media cleanup then applies its normal 7-day grace period. Trash entries are synced with the rest of the library.
 - **`media/<sha256>.<ext>`** — local images copied from disk and starter artwork, content-addressed so identical images deduplicate and filenames do not invite sync conflicts. The bookmark stores a library-relative path such as `media/<sha256>.png`.
 - **`<sha256>.<ext>` (cache)** — fetched remote preview images, also content-addressed. The bookmark's `preview_hash` stores the cache filename; on launch bkmrk uses the cached file when present, or refetches if the cache file is missing or corrupt.
-- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults. If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
+- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, the `auto_previews` switch, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults (`auto_previews` defaults to `true`). If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
 - **Config `state.json`** — a generated `device_id` and the last cache/media cleanup timestamps.
 - **Legacy `library.json`** — the old single-library file is ignored and left untouched; it is not imported automatically.
 
@@ -219,7 +243,7 @@ The current item schema version is **1**. Existing files without `schema_version
 - Page previews rely on server-delivered HTML metadata; JavaScript-rendered pages, login walls, and bot-blocked sites may only show classifier fallbacks.
 - Tweets depend on FxTwitter's availability and its access to X; when FxTwitter fails or returns an error, bkmrk falls back to generic page HTML metadata, but deleted, protected, or unavailable posts still cannot be fully enriched.
 - A card shows at most three tag chips (with `+N` for the rest), and a bookmark stores at most eight tags.
-- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
+- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Remote preview images are loaded lazily for that same window. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
 - `+18`/`18+` cards are blurred as a visual convenience only; they are still stored in plain text in the bookmark JSON files.
 
 ## Project layout
@@ -233,6 +257,8 @@ The current item schema version is **1**. Existing files without `schema_version
 - `core/src/store.rs` — in-memory bookmark operations, preview metadata application, and deterministic conflict merge.
 - `src/storage.rs` — `dirs`-based config/cache/library paths, per-item atomic JSON storage, synced Trash/restore, content-addressed media/cache, conflict resolution, folder switching, cleanup, and settings/state files.
 - `src/loader.rs` — reqwest HTTP client, cache-aware image loading, image decoding/resizing/blurring, image and folder pickers.
+- `src/feed_window.rs` — pure virtualized feed row-window, scroll-clamping, spacer, and visible-ID geometry.
+- `src/cli.rs` — headless `bkmrk add <url>` command, duplicate check, help text, and exit codes.
 - `src/style.rs` / `src/theme.rs` — theme-aware styles and the palette catalog.
 
 ## Development checks

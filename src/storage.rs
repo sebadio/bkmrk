@@ -116,6 +116,9 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// User-selected library folder; `None` means the default data folder.
     pub library_path: Option<PathBuf>,
+    /// Whether metadata and remote preview images are fetched automatically.
+    #[serde(default = "default_auto_previews")]
+    pub auto_previews: bool,
     /// Optional total-size cap for the remote preview cache. `None` keeps the
     /// strict remove-unreferenced policy; `Some` retains unreferenced entries
     /// and trims the least-recently-used files once the cap is exceeded.
@@ -127,6 +130,10 @@ pub struct Settings {
     pub media_max_bytes: Option<u64>,
 }
 
+fn default_auto_previews() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -134,6 +141,7 @@ impl Default for Settings {
             theme: String::from(theme::DEFAULT_NAME),
             sidebar_collapsed: false,
             library_path: None,
+            auto_previews: true,
             cache_max_bytes: None,
             media_max_bytes: None,
         }
@@ -303,6 +311,29 @@ fn save_state(paths: &Paths, state: &State) -> io::Result<()> {
     let json =
         serde_json::to_vec_pretty(state).map_err(|error| io::Error::other(error.to_string()))?;
     atomic_write(&paths.state, &json)
+}
+
+/// Load only bookmarks already present in a library folder, creating the
+/// standard folders but never planting the starter shelf. Used by headless CLI
+/// commands so a first `bkmrk add` does not add sample bookmarks unexpectedly.
+pub fn load_existing(paths: &Paths) -> (Library, Option<String>) {
+    let mut notes = Vec::new();
+    if let Err(error) = fs::create_dir_all(paths.library.join("items")) {
+        notes.push(format!("Couldn't create the library folder: {error}"));
+    }
+    if let Err(error) = fs::create_dir_all(paths.library.join("media")) {
+        notes.push(format!("Couldn't create the media folder: {error}"));
+    }
+    if let Err(error) = fs::create_dir_all(paths.library.join("trash")) {
+        notes.push(format!("Couldn't create the trash folder: {error}"));
+    }
+
+    let (bookmarks, load_notes) = load_items(&paths.library);
+    notes.extend(load_notes);
+    let mut library = Library::new();
+    library.bookmarks = bookmarks;
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
+    (library, note)
 }
 
 /// Load the library, resolving Syncthing conflicts and seeding only a brand-new
@@ -1543,15 +1574,17 @@ mod tests {
         );
         assert!(!settings.sidebar_collapsed);
         assert_eq!(settings.library_path, None);
+        assert!(settings.auto_previews);
         assert_eq!(settings.cache_max_bytes, None);
         assert_eq!(settings.media_max_bytes, None);
         let policy = CleanupPolicy::from_settings(&settings);
         assert_eq!(policy.cache_max_bytes, None);
         assert_eq!(policy.media_max_bytes, None);
         let capped: Settings = serde_json::from_str(
-            r#"{"theme":"Light","cache_max_bytes":2048,"media_max_bytes":4096}"#,
+            r#"{"theme":"Light","auto_previews":false,"cache_max_bytes":2048,"media_max_bytes":4096}"#,
         )
         .unwrap();
+        assert!(!capped.auto_previews);
         let policy = CleanupPolicy::from_settings(&capped);
         assert_eq!(policy.cache_max_bytes, Some(2048));
         assert_eq!(policy.media_max_bytes, Some(4096));

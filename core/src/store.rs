@@ -223,6 +223,31 @@ impl Library {
         self.bookmarks.iter().find(|bookmark| bookmark.id == id)
     }
 
+    /// Find an existing bookmark whose canonical URL matches `input`.
+    pub fn duplicate_of(
+        &self,
+        input: &str,
+        excluding: Option<Uuid>,
+    ) -> Result<Option<&Bookmark>, AddError> {
+        let canonical = classify::canonical_url(input)?;
+        Ok(self.duplicate_of_canonical(&canonical, excluding))
+    }
+
+    /// Find an existing bookmark matching an already-canonicalized URL.
+    pub fn duplicate_of_canonical(
+        &self,
+        canonical: &str,
+        excluding: Option<Uuid>,
+    ) -> Option<&Bookmark> {
+        self.bookmarks.iter().find(|bookmark| {
+            Some(bookmark.id) != excluding
+                && bookmark.local_image.is_none()
+                && (bookmark.url == canonical
+                    || classify::canonical_url(&bookmark.url)
+                        .is_ok_and(|existing| existing == canonical))
+        })
+    }
+
     /// Replace a bookmark's tags, normalising case and duplicates.
     pub fn set_tags(&mut self, id: Uuid, tags: Vec<String>) -> bool {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
@@ -294,8 +319,34 @@ impl Library {
         true
     }
 
+    /// Clear failed or cached preview state before a manual refresh.
+    pub fn reset_preview_for_refresh(&mut self, id: Uuid) -> bool {
+        let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        if bookmark.is_read_only() {
+            return false;
+        }
+        bookmark.preview_hash = None;
+        if bookmark.kind != Kind::Image && bookmark.local_image.is_none() {
+            bookmark.enriched = false;
+            bookmark.enrich_status = None;
+        }
+        touch(bookmark);
+        true
+    }
+
     /// Merge fetched preview metadata into a bookmark.
     pub fn apply_preview(&mut self, id: Uuid, preview: PreviewData) {
+        self.apply_preview_with_options(id, preview, false);
+    }
+
+    /// Replace stale preview metadata and image information after a manual refresh.
+    pub fn apply_refreshed_preview(&mut self, id: Uuid, preview: PreviewData) {
+        self.apply_preview_with_options(id, preview, true);
+    }
+
+    fn apply_preview_with_options(&mut self, id: Uuid, preview: PreviewData, refresh: bool) {
         let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
             return;
         };
@@ -321,11 +372,13 @@ impl Library {
             bookmark.handle = Some(handle);
         }
         if bookmark.local_image.is_none()
-            && bookmark.image_url.is_none()
-            && let Some(image_url) = preview.image_url
+            && let Some(image_url) = preview.image_url.filter(|value| !value.trim().is_empty())
         {
-            bookmark.image_url = Some(image_url);
-            bookmark.preview_hash = None;
+            let replace_image = refresh || bookmark.image_url.is_none();
+            if replace_image && bookmark.image_url.as_deref() != Some(image_url.as_str()) {
+                bookmark.image_url = Some(image_url);
+                bookmark.preview_hash = None;
+            }
         }
         if let Some(published_at) = preview.published_at {
             bookmark.published_at = Some(published_at);
@@ -351,6 +404,23 @@ impl Library {
             bookmark.enrich_status = Some(EnrichStatus::Failed);
             touch(bookmark);
         }
+    }
+
+    /// Replace a bookmark's short metadata, such as fresh image dimensions.
+    pub fn set_meta(&mut self, id: Uuid, meta: &str) -> bool {
+        let meta = meta.trim();
+        if meta.is_empty() {
+            return false;
+        }
+        let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        if bookmark.is_read_only() || bookmark.meta.as_deref() == Some(meta) {
+            return false;
+        }
+        bookmark.meta = Some(meta.to_string());
+        touch(bookmark);
+        true
     }
 
     /// Fill in metadata (such as image dimensions) only when none is set yet.
@@ -436,6 +506,46 @@ mod tests {
 
     fn starter() -> Library {
         crate::sample::starter(|name| format!("media/{name}"))
+    }
+
+    #[test]
+    fn duplicate_detection_uses_canonical_urls_and_can_exclude_self() {
+        let mut library = Library::new();
+        let article = library
+            .add_url("https://example.com/notes?utm_source=mail#intro")
+            .unwrap();
+        let tweet = library
+            .add_url("https://twitter.com/jack/status/20?s=20")
+            .unwrap();
+
+        let duplicate = library
+            .duplicate_of("EXAMPLE.COM/notes?fbclid=tracking", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(duplicate.id, article.id);
+        assert!(
+            library
+                .duplicate_of("https://example.com/notes", Some(article.id))
+                .unwrap()
+                .is_none()
+        );
+
+        let duplicate_tweet = library
+            .duplicate_of("https://mobile.twitter.com/jack/status/20#frag", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(duplicate_tweet.id, tweet.id);
+        assert_eq!(duplicate_tweet.url, "https://x.com/jack/status/20");
+        assert!(
+            library
+                .duplicate_of("https://example.com/other", None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            library.duplicate_of("ftp://example.com/file", None),
+            Err(AddError::UnsupportedScheme)
+        );
     }
 
     #[test]
@@ -825,6 +935,64 @@ mod tests {
         assert_eq!(stored.title, "My own title");
         assert!(stored.title_is_custom);
         assert_eq!(stored.description, "A proper summary.");
+    }
+
+    #[test]
+    fn manual_refresh_replaces_preview_but_preserves_user_fields() {
+        let mut library = Library::new();
+        let bookmark = library
+            .add_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .unwrap();
+        library.set_title(bookmark.id, "My own title");
+        library.set_tags(bookmark.id, vec![String::from("video")]);
+        library.set_favorite(bookmark.id, true);
+        library.set_preview_hash(bookmark.id, "old.png");
+        library.apply_preview(
+            bookmark.id,
+            PreviewData {
+                title: Some(String::from("Old title")),
+                description: Some(String::from("Old description")),
+                image_url: None,
+                ..PreviewData::default()
+            },
+        );
+        library.mark_previewed(bookmark.id);
+
+        assert!(library.reset_preview_for_refresh(bookmark.id));
+        let reset = library.find(bookmark.id).unwrap();
+        assert_eq!(reset.preview_hash, None);
+        assert!(!reset.enriched);
+        assert_eq!(reset.enrich_status, None);
+
+        library.apply_refreshed_preview(
+            bookmark.id,
+            PreviewData {
+                title: Some(String::from("Fresh title")),
+                description: Some(String::from("Fresh description")),
+                image_url: Some(String::from("https://example.com/fresh.png")),
+                ..PreviewData::default()
+            },
+        );
+        let stored = library.find(bookmark.id).unwrap();
+        assert_eq!(stored.title, "My own title");
+        assert!(stored.title_is_custom);
+        assert_eq!(stored.tags, vec!["video"]);
+        assert!(stored.favorite);
+        assert_eq!(stored.description, "Fresh description");
+        assert_eq!(
+            stored.image_url.as_deref(),
+            Some("https://example.com/fresh.png")
+        );
+        assert_eq!(stored.preview_hash, None);
+        assert_eq!(stored.enrich_status, Some(EnrichStatus::Done));
+
+        let stored = library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == bookmark.id)
+            .unwrap();
+        stored.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        assert!(!library.reset_preview_for_refresh(bookmark.id));
     }
 
     #[test]

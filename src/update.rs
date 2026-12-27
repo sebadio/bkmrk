@@ -20,7 +20,17 @@ use crate::{App, Message};
 
 impl App {
     pub(crate) fn dispatch(&mut self, message: Message) -> Task<Message> {
-        if !matches!(&message, Message::UndoExpired) {
+        let background_message = matches!(
+            &message,
+            Message::UndoExpired
+                | Message::FontLoaded(_)
+                | Message::ImageLoaded { .. }
+                | Message::PreviewFetched { .. }
+                | Message::BookmarkSaved { .. }
+                | Message::FeedScrolled { .. }
+                | Message::FeedResized { .. }
+        );
+        if !background_message {
             if !matches!(&message, Message::Delete(_)) {
                 self.pending_delete = None;
             }
@@ -57,13 +67,21 @@ impl App {
                 id,
                 version,
                 result,
-            } => self.handle_preview_fetched(id, version, result),
+                manual,
+            } => self.handle_preview_fetched(id, version, result, manual),
             Message::ImageLoaded {
                 id,
                 version,
                 result,
-            } => self.handle_image_loaded(id, version, result),
+                manual,
+            } => self.handle_image_loaded(id, version, result, manual),
             Message::RetryImage(id) => self.handle_retry_image(id),
+            Message::FeedScrolled {
+                offset_y,
+                width,
+                height,
+            } => self.handle_feed_scrolled(offset_y, width, height),
+            Message::FeedResized { width, height } => self.handle_feed_resized(width, height),
             Message::BookmarkSaved {
                 id,
                 version,
@@ -73,7 +91,8 @@ impl App {
             Message::FontLoaded(result) => self.handle_font_loaded(result),
         };
         self.sync_visible();
-        task
+        let visible_task = self.schedule_visible_images();
+        Task::batch([task, visible_task])
     }
 
     fn handle_dismiss(&mut self) -> Task<Message> {

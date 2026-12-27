@@ -7,10 +7,11 @@ use iced::widget::{Id, operation};
 use uuid::Uuid;
 
 use crate::core::bookmark::Kind;
+use crate::core::classify;
 use crate::core::query::View;
 use crate::{
-    AddForm, App, Message, Notice, TAGS_INPUT_ID, URL_INPUT_ID, apply_tag_suggestion, parse_tags,
-    read_only_message,
+    AddForm, App, DuplicateWarning, Message, Notice, TAGS_INPUT_ID, URL_INPUT_ID,
+    apply_tag_suggestion, parse_tags, read_only_message,
 };
 use crate::{loader, storage};
 
@@ -26,6 +27,7 @@ pub(crate) enum AddFormMessage {
     ToggleFavorite(bool),
     PickImageFile,
     ImageFilePicked(Option<PathBuf>),
+    RefreshPreview,
     Submit,
 }
 
@@ -38,6 +40,7 @@ impl App {
                         form.image = None;
                     }
                     form.url_input = value;
+                    form.duplicate = None;
                 }
                 self.clear_notice_for_add_form();
                 Task::none()
@@ -120,11 +123,13 @@ impl App {
                 if let Some(form) = self.add_form.as_mut() {
                     form.image = Some(path);
                     form.url_input.clear();
+                    form.duplicate = None;
                 }
                 self.clear_notice_for_add_form();
                 Task::none()
             }
             AddFormMessage::ImageFilePicked(None) => Task::none(),
+            AddFormMessage::RefreshPreview => self.refresh_preview(),
             AddFormMessage::Submit => self.submit_modal(),
         }
     }
@@ -151,6 +156,11 @@ impl App {
         let editing = form.editing;
         let image = form.image.clone();
         let url_input = form.url_input.trim().to_string();
+
+        if image.is_none() && !url_input.is_empty() && !self.confirm_duplicate(&url_input, editing)
+        {
+            return Task::none();
+        }
 
         if let Some(id) = editing {
             return self.submit_edit(id, title, tags, favorite, image, url_input);
@@ -194,14 +204,6 @@ impl App {
         self.search_open = false;
         self.invalidate_visible();
         let mut tasks = vec![self.persist_bookmark(id)];
-
-        let has_image = self
-            .library
-            .find(id)
-            .is_some_and(|bookmark| bookmark.local_image.is_some() || bookmark.image_url.is_some());
-        if has_image {
-            tasks.push(self.queue_image_load(id));
-        }
         if kind != Kind::Image {
             tasks.push(self.queue_preview(id));
         }
@@ -306,13 +308,7 @@ impl App {
         let save_task = self.persist_bookmark(id);
 
         if source_changed {
-            let has_image = self.library.find(id).is_some_and(|bookmark| {
-                bookmark.local_image.is_some() || bookmark.image_url.is_some()
-            });
             let mut tasks = vec![save_task];
-            if has_image {
-                tasks.push(self.queue_image_load(id));
-            }
             if kind != Kind::Image {
                 tasks.push(self.queue_preview(id));
             }
@@ -320,6 +316,94 @@ impl App {
         } else {
             save_task
         }
+    }
+
+    /// Require a second submit when the link matches another bookmark.
+    fn confirm_duplicate(&mut self, input: &str, editing: Option<Uuid>) -> bool {
+        let Ok(canonical) = classify::canonical_url(input) else {
+            // Let the normal add/edit path report invalid links.
+            return true;
+        };
+        let Some(existing) = self.library.duplicate_of_canonical(&canonical, editing) else {
+            if let Some(form) = self.add_form.as_mut() {
+                form.duplicate = None;
+            }
+            return true;
+        };
+        let warning = DuplicateWarning {
+            id: existing.id,
+            title: existing.title.clone(),
+            url: existing.url.clone(),
+        };
+        let confirmed = self
+            .add_form
+            .as_ref()
+            .and_then(|form| form.duplicate.as_ref())
+            .is_some_and(|previous| previous == &warning);
+        if confirmed {
+            return true;
+        }
+        if let Some(form) = self.add_form.as_mut() {
+            form.duplicate = Some(warning);
+        }
+        self.clear_notice_for_add_form();
+        false
+    }
+
+    /// Force a fresh metadata and preview-image fetch from the Edit modal.
+    /// This bypasses the automatic-previews switch but never modifies
+    /// read-only bookmarks or the user's title, tags, or favorite state.
+    fn refresh_preview(&mut self) -> Task<Message> {
+        let Some(form) = self.add_form.as_ref() else {
+            return Task::none();
+        };
+        let Some(id) = form.editing else {
+            return Task::none();
+        };
+        if form.refreshing_preview {
+            return Task::none();
+        }
+        let Some(bookmark) = self.library.find(id).cloned() else {
+            return Task::none();
+        };
+        if bookmark.is_read_only() {
+            self.notice = Some(Notice::AddForm(read_only_message(&bookmark)));
+            return Task::none();
+        }
+        if bookmark.kind == Kind::Image
+            && bookmark.local_image.is_none()
+            && bookmark.image_url.is_none()
+        {
+            self.notice = Some(Notice::AddForm(String::from(
+                "This bookmark has no image source to refresh.",
+            )));
+            return Task::none();
+        }
+        if !self.library.reset_preview_for_refresh(id) {
+            self.notice = Some(Notice::AddForm(String::from(
+                "Couldn't refresh that bookmark's preview.",
+            )));
+            return Task::none();
+        }
+
+        self.images.remove(&id);
+        self.image_versions.remove(&id);
+        self.preview_failed.remove(&id);
+        self.enriching.remove(&id);
+        self.preview_versions.remove(&id);
+        if let Some(form) = self.add_form.as_mut() {
+            form.refreshing_preview = true;
+        }
+        self.notice = Some(Notice::AddFormStatus(String::from("Refreshing preview…")));
+        self.invalidate_visible();
+
+        let save_task = self.persist_bookmark(id);
+        let refresh_task = if bookmark.kind == Kind::Image {
+            self.queue_image_load(id, true)
+        } else {
+            self.queue_preview_manual(id)
+        };
+        Task::batch([save_task, refresh_task])
     }
 
     fn import_modal_image(&mut self, source: &std::path::Path) -> Option<String> {

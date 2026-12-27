@@ -1,3 +1,8 @@
 fn main() -> iced::Result {
-    bkmrk::run()
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        bkmrk::run()
+    } else {
+        std::process::exit(bkmrk::cli::run(args));
+    }
 }

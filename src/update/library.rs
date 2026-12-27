@@ -6,7 +6,7 @@ use std::time::Instant;
 use iced::Task;
 use uuid::Uuid;
 
-use crate::core::bookmark::{Bookmark, Kind};
+use crate::core::bookmark::Bookmark;
 use crate::core::query::View;
 use crate::core::store::Library;
 use crate::storage;
@@ -94,7 +94,7 @@ impl App {
                 self.upsert_bookmark(bookmark);
                 let note = self.refresh_trash();
                 self.set_sidebar_notice(note);
-                Task::batch(self.queue_bookmark_loads(restored_id))
+                self.queue_bookmark_preview(restored_id)
             }
             Ok(None) => {
                 let note = self
@@ -209,7 +209,7 @@ impl App {
                 self.upsert_bookmark(bookmark);
                 let note = self.refresh_trash();
                 self.set_sidebar_notice(note);
-                Task::batch(self.queue_bookmark_loads(restored_id))
+                self.queue_bookmark_preview(restored_id)
             }
             Ok(None) => {
                 let note = self
@@ -244,35 +244,38 @@ impl App {
     }
 
     pub(crate) fn queue_library_loads(&mut self) -> Vec<Task<Message>> {
+        let mut tasks = Vec::new();
+        if !self.settings.auto_previews || !self.network_enabled {
+            return tasks;
+        }
         let ids: Vec<Uuid> = self
             .library
             .bookmarks
             .iter()
             .map(|bookmark| bookmark.id)
             .collect();
-        let mut tasks = Vec::new();
         for id in ids {
-            tasks.extend(self.queue_bookmark_loads(id));
+            if self
+                .library
+                .find(id)
+                .is_some_and(|bookmark| bookmark.needs_preview())
+            {
+                tasks.push(self.queue_preview(id));
+            }
         }
         tasks
     }
 
-    pub(crate) fn queue_bookmark_loads(&mut self, id: Uuid) -> Vec<Task<Message>> {
-        let Some(bookmark) = self.library.find(id).cloned() else {
-            return Vec::new();
-        };
-        let has_image = bookmark.kind == Kind::Image
-            || bookmark.image_url.is_some()
-            || bookmark.local_image.is_some();
-        let needs_preview = bookmark.needs_preview();
-        let mut tasks = Vec::new();
-        if has_image {
-            tasks.push(self.queue_image_load(id));
-        }
+    pub(crate) fn queue_bookmark_preview(&mut self, id: Uuid) -> Task<Message> {
+        let needs_preview = self
+            .library
+            .find(id)
+            .is_some_and(|bookmark| bookmark.needs_preview());
         if needs_preview {
-            tasks.push(self.queue_preview(id));
+            self.queue_preview(id)
+        } else {
+            Task::none()
         }
-        tasks
     }
 
     pub(crate) fn upsert_bookmark(&mut self, bookmark: Bookmark) {

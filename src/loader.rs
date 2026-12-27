@@ -147,6 +147,7 @@ pub async fn load_image(
     bookmark: &Bookmark,
     library_root: &Path,
     cache_dir: &Path,
+    allow_network: bool,
 ) -> Result<LoadedBookmarkImage, String> {
     if let Some(local) = &bookmark.local_image {
         let path = crate::storage::resolve_local_media(library_root, local).ok_or_else(|| {
@@ -181,6 +182,12 @@ pub async fn load_image(
                 preview_hash: Some(hash_name.to_string()),
             });
         }
+    }
+
+    if !allow_network {
+        return Err(String::from(
+            "Preview image is not cached and automatic previews are off.",
+        ));
     }
 
     let url = bookmark
@@ -379,4 +386,63 @@ fn describe_request_error(error: reqwest::Error) -> String {
     };
     tracing::warn!(error = %error, message = %message, "preview request failed");
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::store::Library;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn offline_loading_uses_local_media_and_cached_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_root = dir.path().join("library");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(library_root.join("media")).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let png = include_bytes!("../assets/seed/kyoto-dusk.png");
+        std::fs::write(library_root.join("media/local.png"), png).unwrap();
+        std::fs::write(cache_dir.join("cached.png"), png).unwrap();
+
+        let mut library = Library::new();
+        let local = library.add_local_image("media/local.png", "local.png");
+        let cached = library
+            .add_url("https://images.example.com/photo.png")
+            .unwrap();
+        library.set_preview_hash(cached.id, "cached.png");
+        let remote = library
+            .add_url("https://images.example.com/uncached.png")
+            .unwrap();
+
+        let local_loaded = block_on(load_image(&local, &library_root, &cache_dir, false))
+            .expect("local image should load offline");
+        assert!(local_loaded.image.width > 0);
+        assert_eq!(local_loaded.preview_hash, None);
+
+        let cached_loaded = block_on(load_image(
+            library.find(cached.id).unwrap(),
+            &library_root,
+            &cache_dir,
+            false,
+        ))
+        .expect("cached preview should load offline");
+        assert_eq!(cached_loaded.preview_hash.as_deref(), Some("cached.png"));
+
+        let remote_error = block_on(load_image(
+            library.find(remote.id).unwrap(),
+            &library_root,
+            &cache_dir,
+            false,
+        ))
+        .expect_err("uncached remote image should not fetch offline");
+        assert!(remote_error.contains("automatic previews are off"));
+    }
 }

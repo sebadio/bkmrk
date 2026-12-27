@@ -6,6 +6,8 @@
 
 pub use bkmrk_core as core;
 
+pub mod cli;
+mod feed_window;
 mod loader;
 mod storage;
 mod style;
@@ -141,6 +143,7 @@ fn theme(state: &App) -> Theme {
 #[derive(Clone)]
 pub(crate) enum ImageSlot {
     Loading,
+    Deferred,
     Ready {
         handle: Handle,
         blurred: Handle,
@@ -157,6 +160,14 @@ pub(crate) enum LibrarySwitchAction {
     MergeHere,
 }
 
+/// Existing bookmark that matches the link currently being saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DuplicateWarning {
+    pub(crate) id: Uuid,
+    pub(crate) title: String,
+    pub(crate) url: String,
+}
+
 /// State for the Add/Edit bookmark dialog. Its presence encodes that the modal
 /// is open; `editing` distinguishes editing an existing bookmark from adding.
 pub(crate) struct AddForm {
@@ -166,6 +177,8 @@ pub(crate) struct AddForm {
     pub(crate) tags_input: String,
     pub(crate) favorite: bool,
     pub(crate) image: Option<PathBuf>,
+    pub(crate) duplicate: Option<DuplicateWarning>,
+    pub(crate) refreshing_preview: bool,
 }
 
 impl AddForm {
@@ -177,6 +190,8 @@ impl AddForm {
             tags_input: String::new(),
             favorite: false,
             image: None,
+            duplicate: None,
+            refreshing_preview: false,
         }
     }
 }
@@ -186,6 +201,7 @@ impl AddForm {
 pub(crate) enum Notice {
     Sidebar(String),
     AddForm(String),
+    AddFormStatus(String),
     SettingsSuccess(String),
     SettingsError(String),
 }
@@ -195,6 +211,7 @@ impl Notice {
         match self {
             Self::Sidebar(message)
             | Self::AddForm(message)
+            | Self::AddFormStatus(message)
             | Self::SettingsSuccess(message)
             | Self::SettingsError(message) => message,
         }
@@ -237,13 +254,24 @@ pub(crate) enum Message {
         id: Uuid,
         version: u64,
         result: Result<PreviewData, String>,
+        manual: bool,
     },
     ImageLoaded {
         id: Uuid,
         version: u64,
         result: Result<loader::LoadedBookmarkImage, String>,
+        manual: bool,
     },
     RetryImage(Uuid),
+    FeedScrolled {
+        offset_y: f32,
+        width: f32,
+        height: f32,
+    },
+    FeedResized {
+        width: f32,
+        height: f32,
+    },
     BookmarkSaved {
         id: Uuid,
         version: u64,
@@ -296,6 +324,9 @@ pub(crate) struct App {
     pub(crate) library_switching: bool,
     pub(crate) visible_ids: Vec<Uuid>,
     pub(crate) visible_dirty: bool,
+    pub(crate) feed_scroll_y: f32,
+    pub(crate) feed_width: f32,
+    pub(crate) feed_height: f32,
 }
 
 impl App {
@@ -343,6 +374,9 @@ impl App {
             library_switching: false,
             visible_ids: Vec::new(),
             visible_dirty: true,
+            feed_scroll_y: 0.0,
+            feed_width: 0.0,
+            feed_height: MIN_WINDOW_HEIGHT,
         };
 
         let startup = Task::perform(update::load_startup(paths), Message::LibraryLoaded);
@@ -430,13 +464,6 @@ impl App {
         }
     }
 
-    pub(crate) fn visible(&self) -> Vec<&Bookmark> {
-        self.visible_ids
-            .iter()
-            .filter_map(|id| self.library.find(*id))
-            .collect()
-    }
-
     pub(crate) fn notice_for_sidebar(&self) -> Option<&str> {
         self.notice.as_ref().and_then(|notice| match notice {
             Notice::Sidebar(message) => Some(message.as_str()),
@@ -444,9 +471,9 @@ impl App {
         })
     }
 
-    pub(crate) fn notice_for_add_form(&self) -> Option<&str> {
+    pub(crate) fn notice_for_add_form(&self) -> Option<&Notice> {
         self.notice.as_ref().and_then(|notice| match notice {
-            Notice::AddForm(message) => Some(message.as_str()),
+            Notice::AddForm(_) | Notice::AddFormStatus(_) => Some(notice),
             _ => None,
         })
     }
@@ -459,7 +486,10 @@ impl App {
     }
 
     pub(crate) fn clear_notice_for_add_form(&mut self) {
-        if matches!(self.notice, Some(Notice::AddForm(_))) {
+        if matches!(
+            self.notice,
+            Some(Notice::AddForm(_) | Notice::AddFormStatus(_))
+        ) {
             self.notice = None;
         }
     }
@@ -734,6 +764,425 @@ mod tests {
             "design, "
         );
         assert_eq!(apply_tag_suggestion("  ,  ", "+18"), "+18, ");
+    }
+
+    #[test]
+    fn only_visible_and_nearby_cards_schedule_image_loads() {
+        use crate::feed_window::{ROW_PITCH, visible_ids_in_window};
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.visible_dirty = false;
+        app.library = Library::new();
+        for index in 0..60 {
+            app.library
+                .add_url(&format!("https://images.example.com/photo-{index}.png"))
+                .unwrap();
+        }
+        app.visible_ids = app
+            .library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let _ = app.handle_feed_resized(1200.0, 700.0);
+        let _ = app.schedule_visible_images();
+
+        let columns = 3;
+        let expected = visible_ids_in_window(&app.visible_ids, columns, 0.0, 700.0);
+        assert!(!expected.is_empty());
+        assert!(expected.len() < app.visible_ids.len());
+        assert_eq!(app.images.len(), expected.len());
+        for id in &expected {
+            assert!(matches!(app.images.get(id), Some(ImageSlot::Loading)));
+        }
+        for id in &app.visible_ids {
+            if !expected.contains(id) {
+                assert!(!app.images.contains_key(id));
+            }
+        }
+
+        let offset = ROW_PITCH * 12.0 + 30.0;
+        app.images.clear();
+        app.hovered_card = Some(app.visible_ids[0]);
+        let pending_id = app.visible_ids[1];
+        app.pending_delete = Some(pending_id);
+        let _ = app.dispatch(Message::FeedScrolled {
+            offset_y: offset,
+            width: 1200.0,
+            height: 700.0,
+        });
+
+        let scrolled = visible_ids_in_window(&app.visible_ids, columns, offset, 700.0);
+        assert!(!scrolled.is_empty());
+        assert_eq!(app.images.len(), scrolled.len());
+        assert!(!scrolled.contains(&app.visible_ids[0]));
+        assert!(!app.images.contains_key(&app.visible_ids[0]));
+        assert_eq!(app.hovered_card, None);
+        assert_eq!(app.pending_delete, Some(pending_id));
+    }
+
+    #[test]
+    fn add_and_edit_warn_before_saving_a_duplicate_link() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let first = app
+            .library
+            .add_url("https://example.com/notes#intro")
+            .unwrap();
+        let second = app
+            .library
+            .add_url("https://twitter.com/jack/status/20?s=20")
+            .unwrap();
+
+        let mut add_form = AddForm::new();
+        add_form.url_input = String::from("EXAMPLE.COM/notes?utm_source=mail");
+        app.add_form = Some(add_form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert_eq!(app.library.bookmarks.len(), 2);
+        let warning = app
+            .add_form
+            .as_ref()
+            .and_then(|form| form.duplicate.as_ref())
+            .expect("duplicate warning");
+        assert_eq!(warning.id, first.id);
+        assert!(warning.title.contains("Example") || !warning.title.is_empty());
+        assert_eq!(warning.url, first.url);
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert_eq!(app.library.bookmarks.len(), 3);
+        assert!(app.add_form.is_none());
+
+        let mut edit_form = AddForm::new();
+        edit_form.editing = Some(second.id);
+        edit_form.url_input = second.url.clone();
+        app.add_form = Some(edit_form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert!(app.add_form.is_none(), "editing should exclude itself");
+
+        let mut edit_duplicate = AddForm::new();
+        edit_duplicate.editing = Some(first.id);
+        edit_duplicate.url_input = String::from("https://mobile.twitter.com/jack/status/20#frag");
+        app.add_form = Some(edit_duplicate);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        let warning = app
+            .add_form
+            .as_ref()
+            .and_then(|form| form.duplicate.as_ref())
+            .expect("edit duplicate warning");
+        assert_eq!(warning.id, second.id);
+        assert_eq!(app.library.bookmarks.len(), 3);
+    }
+
+    #[test]
+    fn auto_previews_off_skips_metadata_but_loads_local_and_cached_images() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.network_enabled = true;
+        app.settings.auto_previews = false;
+        app.library = Library::new();
+        let cache_dir = tempfile::tempdir().unwrap();
+        app.paths.cache_dir = cache_dir.path().to_path_buf();
+        std::fs::write(cache_dir.path().join("cached.png"), b"cached").unwrap();
+
+        let local = app.library.add_local_image("media/local.png", "local.png");
+        let cached = app
+            .library
+            .add_url("https://images.example.com/cached.png")
+            .unwrap();
+        app.library.set_preview_hash(cached.id, "cached.png");
+        let remote = app
+            .library
+            .add_url("https://images.example.com/remote.png")
+            .unwrap();
+        app.visible_ids = vec![local.id, cached.id, remote.id];
+        app.visible_dirty = false;
+        let _ = app.handle_feed_resized(1200.0, 700.0);
+
+        let _ = app.queue_library_loads();
+        assert!(app.enriching.is_empty());
+        assert!(app.preview_versions.is_empty());
+
+        let _ = app.schedule_visible_images();
+        assert!(matches!(
+            app.images.get(&local.id),
+            Some(ImageSlot::Loading)
+        ));
+        assert!(matches!(
+            app.images.get(&cached.id),
+            Some(ImageSlot::Loading)
+        ));
+        assert!(matches!(
+            app.images.get(&remote.id),
+            Some(ImageSlot::Deferred)
+        ));
+
+        app.images.clear();
+        app.settings.auto_previews = true;
+        let _ = app.schedule_visible_images();
+        assert!(matches!(
+            app.images.get(&remote.id),
+            Some(ImageSlot::Loading)
+        ));
+
+        app.settings.auto_previews = false;
+        let mut form = AddForm::new();
+        form.url_input = String::from("https://example.com/new-article");
+        app.add_form = Some(form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        let added = app
+            .library
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url == "https://example.com/new-article")
+            .expect("added bookmark");
+        assert!(app.enriching.is_empty());
+        assert!(!app.preview_versions.contains_key(&added.id));
+    }
+
+    #[test]
+    fn manual_refresh_works_with_auto_previews_off_and_preserves_user_fields() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.network_enabled = true;
+        app.settings.auto_previews = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .unwrap();
+        let id = bookmark.id;
+        app.library.set_title(id, "My own title");
+        app.library.set_tags(id, vec![String::from("video")]);
+        app.library.set_favorite(id, true);
+        app.library.set_preview_hash(id, "old.jpg");
+        app.library.mark_previewed(id);
+        app.preview_failed.insert(id);
+        app.images.insert(id, ImageSlot::Failed);
+
+        let mut form = AddForm::new();
+        form.editing = Some(id);
+        form.url_input = bookmark.url.clone();
+        form.title_input = String::from("My own title");
+        form.tags_input = String::from("video");
+        form.favorite = true;
+        app.add_form = Some(form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::RefreshPreview));
+
+        let reset = app.library.find(id).unwrap();
+        assert_eq!(reset.title, "My own title");
+        assert!(reset.title_is_custom);
+        assert_eq!(reset.tags, vec!["video"]);
+        assert!(reset.favorite);
+        assert_eq!(reset.preview_hash, None);
+        assert!(!reset.enriched);
+        assert_eq!(reset.enrich_status, None);
+        assert!(!app.preview_failed.contains(&id));
+        assert!(!matches!(
+            app.images.get(&id),
+            Some(ImageSlot::Ready { .. } | ImageSlot::Failed)
+        ));
+        assert!(app.add_form.as_ref().unwrap().refreshing_preview);
+        assert!(app.enriching.contains(&id));
+        assert!(app.preview_versions.contains_key(&id));
+
+        let version = *app.preview_versions.get(&id).unwrap();
+        let _ = app.dispatch(Message::PreviewFetched {
+            id,
+            version,
+            result: Ok(PreviewData {
+                title: Some(String::from("Fresh title")),
+                description: Some(String::from("Fresh description")),
+                image_url: Some(String::from("https://example.com/fresh.jpg")),
+                ..PreviewData::default()
+            }),
+            manual: true,
+        });
+        let refreshed = app.library.find(id).unwrap();
+        assert_eq!(refreshed.title, "My own title");
+        assert_eq!(refreshed.description, "Fresh description");
+        assert_eq!(
+            refreshed.image_url.as_deref(),
+            Some("https://example.com/fresh.jpg")
+        );
+        assert!(app.add_form.as_ref().unwrap().refreshing_preview);
+        let image_version = *app.image_versions.get(&id).unwrap();
+        let loaded = crate::loader::LoadedBookmarkImage {
+            image: crate::loader::LoadedImage {
+                handle: Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+                blurred: Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+                width: 2,
+                height: 3,
+            },
+            preview_hash: Some(String::from("fresh.jpg")),
+        };
+        let _ = app.dispatch(Message::ImageLoaded {
+            id,
+            version: image_version,
+            result: Ok(loaded),
+            manual: true,
+        });
+        let done = app.library.find(id).unwrap();
+        assert_eq!(done.title, "My own title");
+        assert_eq!(done.tags, vec!["video"]);
+        assert!(done.favorite);
+        assert_eq!(done.preview_hash.as_deref(), Some("fresh.jpg"));
+        assert_eq!(
+            done.enrich_status,
+            Some(crate::core::bookmark::EnrichStatus::Done)
+        );
+        assert!(!app.add_form.as_ref().unwrap().refreshing_preview);
+        assert!(matches!(
+            app.notice,
+            Some(Notice::AddFormStatus(ref message)) if message == "Preview refreshed."
+        ));
+
+        // A manually refreshed page can reveal an image that wasn't known before.
+        let article = app
+            .library
+            .add_url("https://example.com/no-image-yet")
+            .unwrap();
+        assert_eq!(article.image_url, None);
+        let mut article_form = AddForm::new();
+        article_form.editing = Some(article.id);
+        article_form.url_input = article.url.clone();
+        app.add_form = Some(article_form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::RefreshPreview));
+        let article_version = *app.preview_versions.get(&article.id).unwrap();
+        let _ = app.dispatch(Message::PreviewFetched {
+            id: article.id,
+            version: article_version,
+            result: Ok(PreviewData {
+                image_url: Some(String::from("https://example.com/now-with-image.png")),
+                ..PreviewData::default()
+            }),
+            manual: true,
+        });
+        assert_eq!(
+            app.library.find(article.id).unwrap().image_url.as_deref(),
+            Some("https://example.com/now-with-image.png")
+        );
+        assert!(app.add_form.as_ref().unwrap().refreshing_preview);
+        assert!(matches!(
+            app.images.get(&article.id),
+            Some(ImageSlot::Loading)
+        ));
+        let article_image_version = *app.image_versions.get(&article.id).unwrap();
+        let loaded = crate::loader::LoadedBookmarkImage {
+            image: crate::loader::LoadedImage {
+                handle: Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+                blurred: Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+                width: 1,
+                height: 1,
+            },
+            preview_hash: Some(String::from("now-with-image.png")),
+        };
+        let _ = app.dispatch(Message::ImageLoaded {
+            id: article.id,
+            version: article_image_version,
+            result: Ok(loaded),
+            manual: true,
+        });
+        assert!(!app.add_form.as_ref().unwrap().refreshing_preview);
+        assert_eq!(
+            app.library
+                .find(article.id)
+                .unwrap()
+                .preview_hash
+                .as_deref(),
+            Some("now-with-image.png")
+        );
+
+        let read_only_id = app
+            .library
+            .add_url("https://example.com/read-only")
+            .unwrap()
+            .id;
+        app.library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == read_only_id)
+            .unwrap()
+            .schema_version = CURRENT_SCHEMA_VERSION + 1;
+        app.library.set_preview_hash(id, "keep.jpg");
+        let mut edit = AddForm::new();
+        edit.editing = Some(read_only_id);
+        app.add_form = Some(edit);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::RefreshPreview));
+        assert_eq!(
+            app.library.find(id).unwrap().preview_hash.as_deref(),
+            Some("keep.jpg")
+        );
+        assert!(!app.enriching.contains(&read_only_id));
+        assert!(!app.preview_versions.contains_key(&read_only_id));
+        assert!(matches!(app.notice, Some(Notice::AddForm(_))));
+    }
+
+    #[test]
+    fn toggling_auto_previews_persists_and_pauses_or_resumes_work() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.network_enabled = true;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.cache_dir).unwrap();
+        std::fs::write(app.paths.cache_dir.join("cached.png"), b"cached").unwrap();
+        app.settings.auto_previews = true;
+
+        let article = app.library.add_url("https://example.com/article").unwrap();
+        let remote = app
+            .library
+            .add_url("https://images.example.com/remote.png")
+            .unwrap();
+        let cached = app
+            .library
+            .add_url("https://images.example.com/cached.png")
+            .unwrap();
+        app.library.set_preview_hash(cached.id, "cached.png");
+        app.visible_ids = vec![article.id, remote.id, cached.id];
+        app.visible_dirty = false;
+        app.enriching.insert(article.id);
+        app.preview_versions.insert(article.id, 1);
+        app.images.insert(remote.id, ImageSlot::Loading);
+        app.image_versions.insert(remote.id, 2);
+        app.images.insert(cached.id, ImageSlot::Loading);
+        app.image_versions.insert(cached.id, 3);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleAutoPreviews(
+            false,
+        )));
+        assert!(!app.settings.auto_previews);
+        assert!(!storage::load_settings(&app.paths).unwrap().auto_previews);
+        assert!(app.enriching.is_empty());
+        assert!(app.preview_versions.is_empty());
+        assert!(!app.image_versions.contains_key(&remote.id));
+        assert!(!matches!(
+            app.images.get(&remote.id),
+            Some(ImageSlot::Loading | ImageSlot::Ready { .. })
+        ));
+        assert!(matches!(
+            app.images.get(&cached.id),
+            Some(ImageSlot::Loading)
+        ));
+        assert!(app.image_versions.contains_key(&cached.id));
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleAutoPreviews(true)));
+        assert!(app.settings.auto_previews);
+        assert!(storage::load_settings(&app.paths).unwrap().auto_previews);
+        assert!(app.enriching.contains(&article.id));
+        assert!(app.preview_versions.contains_key(&article.id));
+        assert!(matches!(
+            app.images.get(&remote.id),
+            Some(ImageSlot::Loading)
+        ));
+        assert!(app.image_versions.contains_key(&remote.id));
     }
 
     #[test]

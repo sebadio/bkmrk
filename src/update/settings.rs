@@ -3,16 +3,18 @@
 use std::path::PathBuf;
 
 use iced::Task;
+use uuid::Uuid;
 
 use crate::core::bookmark::Bookmark;
 use crate::core::query::View;
-use crate::{App, LibrarySwitchAction, Message, Notice, loader, storage, theme};
+use crate::{App, ImageSlot, LibrarySwitchAction, Message, Notice, loader, storage, theme};
 
 #[derive(Debug, Clone)]
 pub(crate) enum SettingsMessage {
     Toggle,
     Close,
     ToggleSidebar,
+    ToggleAutoPreviews(bool),
     SetTheme(usize),
     PickLibraryFolder,
     LibraryFolderPicked(Option<PathBuf>),
@@ -39,6 +41,21 @@ impl App {
                 self.settings.sidebar_collapsed = self.sidebar_collapsed;
                 self.persist_settings();
                 Task::none()
+            }
+            SettingsMessage::ToggleAutoPreviews(enabled) => {
+                if self.settings.auto_previews == enabled {
+                    return Task::none();
+                }
+                self.settings.auto_previews = enabled;
+                self.persist_settings();
+                if enabled {
+                    self.images
+                        .retain(|_, slot| !matches!(slot, ImageSlot::Deferred));
+                    Task::batch(self.queue_library_loads())
+                } else {
+                    self.pause_automatic_previews();
+                    Task::none()
+                }
             }
             SettingsMessage::SetTheme(index) => {
                 if index < self.themes.len() {
@@ -155,6 +172,50 @@ impl App {
             )));
         }
         Task::none()
+    }
+
+    /// Stop background preview work when automatic previews are turned off.
+    /// Local images and existing cache files continue to load normally.
+    fn pause_automatic_previews(&mut self) {
+        let manual_preview_id = self
+            .add_form
+            .as_ref()
+            .filter(|form| form.refreshing_preview)
+            .and_then(|form| form.editing);
+        let pending_previews: Vec<Uuid> = self
+            .preview_versions
+            .keys()
+            .copied()
+            .chain(self.enriching.iter().copied())
+            .collect();
+        for id in pending_previews {
+            if Some(id) == manual_preview_id {
+                continue;
+            }
+            self.preview_versions.remove(&id);
+            self.enriching.remove(&id);
+        }
+
+        let pending_images: Vec<Uuid> = self
+            .images
+            .iter()
+            .filter(|(_, slot)| matches!(slot, ImageSlot::Loading))
+            .filter_map(|(id, _)| {
+                if Some(*id) == manual_preview_id {
+                    return None;
+                }
+                let bookmark = self.library.find(*id)?;
+                let cached = bookmark.preview_hash.as_deref().is_some_and(|hash| {
+                    storage::resolve_cache_file(&self.paths.cache_dir, hash)
+                        .is_some_and(|path| path.exists())
+                });
+                (bookmark.local_image.is_none() && !cached).then_some(*id)
+            })
+            .collect();
+        for id in pending_images {
+            self.image_versions.remove(&id);
+            self.images.remove(&id);
+        }
     }
 
     pub(crate) fn persist_settings(&mut self) {

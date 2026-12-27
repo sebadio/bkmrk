@@ -1,6 +1,8 @@
 //! Settings view: themes, library folder switching, and starter clean-up.
 
-use iced::widget::{button, column, container, mouse_area, opaque, row, scrollable, space, text};
+use iced::widget::{
+    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
+};
 use iced::{Center, Element, Font, Length, Theme, Widget};
 
 use crate::core::bookmark::Kind;
@@ -40,7 +42,7 @@ impl App {
         let header = row![
             column![
                 text("Settings").size(30).font(bold()).color(t.text),
-                text("Appearance and library housekeeping.")
+                text("Appearance, previews, and library housekeeping.")
                     .size(13)
                     .color(t.text_muted),
             ]
@@ -85,6 +87,49 @@ impl App {
                 .width(Length::Fill),
                 space().height(2),
                 theme_rows,
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
+        let preview_section = container(
+            column![
+                row![
+                    icon(Icon::Image, 18.0, t.accent),
+                    column![
+                        text("Previews").size(18).font(bold()).color(t.text),
+                        text("Background metadata enrichment and remote preview images.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                    space::horizontal(),
+                    text("Automatic previews")
+                        .size(12)
+                        .font(bold())
+                        .color(t.text_soft),
+                    toggler(self.settings.auto_previews)
+                        .on_toggle(SettingsMessage::ToggleAutoPreviews)
+                        .size(22.0)
+                        .text_size(13.0)
+                        .spacing(10.0)
+                        .style(style::toggler_style),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                text(if self.settings.auto_previews {
+                    "Automatic previews are on. bkmrk fetches page metadata and remote preview images in the background when bookmarks are added, edited, or loaded. Local images and cached previews still work offline."
+                } else {
+                    "Automatic previews are off. Background metadata enrichment and remote image downloads are paused. Local images and already-cached previews still appear; use Refresh preview in the Edit bookmark modal to fetch a fresh preview on demand."
+                })
+                .size(12)
+                .line_height(1.4)
+                .color(t.text_soft)
+                .width(Length::Fill),
             ]
             .spacing(12)
             .width(Length::Fill),
@@ -302,10 +347,15 @@ impl App {
         .style(style::panel);
 
         let body = scrollable(
-            column![theme_section, folder_section, starter_section]
-                .spacing(16)
-                .padding(pad(0.0, 4.0, 24.0, 2.0))
-                .width(Length::Fill),
+            column![
+                theme_section,
+                preview_section,
+                folder_section,
+                starter_section
+            ]
+            .spacing(16)
+            .padding(pad(0.0, 4.0, 24.0, 2.0))
+            .width(Length::Fill),
         )
         .height(Length::Fill)
         .width(Length::Fill)
