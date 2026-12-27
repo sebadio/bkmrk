@@ -17,8 +17,10 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$binary" "$app/Contents/MacOS/bkmrk"
 sed "s/__VERSION__/$version/g" "$script_dir/Info.plist" > "$app/Contents/Info.plist"
 
-iconset=$(mktemp -d "${TMPDIR:-/tmp}/bkmrk.iconset.XXXXXX")
-trap 'rm -rf "$iconset"' EXIT
+tmp=$(mktemp -d)
+iconset="$tmp/bkmrk.iconset"
+mkdir "$iconset"
+trap 'rm -rf "$tmp"' EXIT
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$script_dir/icon.png" \
     --out "$iconset/icon_${size}x${size}.png" >/dev/null
