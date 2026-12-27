@@ -3,6 +3,7 @@
 
 mod add;
 mod cards;
+mod drag;
 mod library;
 mod search;
 mod settings;
@@ -58,6 +59,10 @@ impl App {
             Message::UndoExpired => self.handle_undo_expired(),
             Message::CycleSort => self.handle_cycle_sort(),
             Message::ToggleFavorite(id) => self.handle_toggle_favorite(id),
+            Message::DragStart(id) => self.handle_drag_start(id),
+            Message::DragOver(id) => self.handle_drag_over(id),
+            Message::DragLeave(id) => self.handle_drag_leave(id),
+            Message::Drop => self.handle_drop(),
             Message::Delete(id) => self.handle_delete(id),
             Message::Open(id) => self.handle_open(id),
             Message::OpenFinished { id, result } => self.handle_open_finished(id, result),
@@ -96,6 +101,10 @@ impl App {
     }
 
     fn handle_dismiss(&mut self) -> Task<Message> {
+        if self.dragging.is_some() {
+            self.clear_drag();
+            return Task::none();
+        }
         if self.library_switch.is_some() {
             self.library_switch = None;
         } else if self.add_form.is_some() {

@@ -101,9 +101,11 @@ fn add_writes_one_item_and_rejects_duplicates() {
     assert!(item_path.exists(), "missing {}", item_path.display());
     let saved: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&item_path).unwrap()).unwrap();
-    assert_eq!(saved["schema_version"], 1);
+    assert_eq!(saved["schema_version"], 2);
     assert_eq!(saved["url"], "https://example.com/notes");
     assert_eq!(saved["id"], id);
+    assert_eq!(saved["position"], "80");
+    assert!(saved["position_updated_at"].is_string());
 
     for duplicate_input in [
         "example.com/notes",

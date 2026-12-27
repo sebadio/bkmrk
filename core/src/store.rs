@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use fractional_index::FractionalIndex as Pos;
 use uuid::Uuid;
 
 use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, EnrichStatus, Kind, PreviewData};
@@ -30,6 +31,7 @@ impl Library {
         let parsed = classify::classify(input)?;
         let id = Uuid::new_v4();
         let timestamp = now();
+        let position = self.next_top_position();
         let bookmark = Bookmark {
             schema_version: CURRENT_SCHEMA_VERSION,
             id,
@@ -45,8 +47,10 @@ impl Library {
             preview_hash: None,
             tags: Vec::new(),
             favorite: false,
+            position,
             created_at: timestamp.clone(),
-            updated_at: timestamp,
+            updated_at: timestamp.clone(),
+            position_updated_at: timestamp,
             published_at: None,
             meta: parsed.meta,
             stats: None,
@@ -64,6 +68,7 @@ impl Library {
     pub fn add_local_image(&mut self, media_path: &str, source_name: &str) -> Bookmark {
         let id = Uuid::new_v4();
         let timestamp = now();
+        let position = self.next_top_position();
         let title = local_image_title(Path::new(source_name));
 
         let bookmark = Bookmark {
@@ -81,8 +86,10 @@ impl Library {
             preview_hash: None,
             tags: Vec::new(),
             favorite: false,
+            position,
             created_at: timestamp.clone(),
-            updated_at: timestamp,
+            updated_at: timestamp.clone(),
+            position_updated_at: timestamp,
             published_at: None,
             meta: None,
             stats: None,
@@ -166,6 +173,16 @@ impl Library {
         touch(bookmark);
 
         Some(Kind::Image)
+    }
+
+    /// A position before every current bookmark, so new items appear on top.
+    fn next_top_position(&self) -> Pos {
+        let first = self.bookmarks.iter().min_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        position_between(None, first.map(|bookmark| &bookmark.position)).unwrap_or_default()
     }
 
     /// Insert a pre-built bookmark (used for the starter shelf).
@@ -273,6 +290,9 @@ impl Library {
                 break;
             }
         }
+        if bookmark.tags == normalized {
+            return true;
+        }
         bookmark.tags = normalized;
         touch(bookmark);
         true
@@ -286,6 +306,9 @@ impl Library {
         };
         if title.is_empty() || bookmark.is_read_only() {
             return false;
+        }
+        if bookmark.title == title && bookmark.title_is_custom {
+            return true;
         }
         bookmark.title = title.to_string();
         bookmark.title_is_custom = true;
@@ -301,8 +324,127 @@ impl Library {
         if bookmark.is_read_only() {
             return false;
         }
-        bookmark.favorite = favorite;
-        touch(bookmark);
+        if bookmark.favorite != favorite {
+            bookmark.favorite = favorite;
+            touch(bookmark);
+        }
+        true
+    }
+
+    /// Set a bookmark's manual ordering key without changing its content timestamp.
+    pub fn set_position(&mut self, id: Uuid, position: Pos) -> bool {
+        let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        if bookmark.is_read_only() || bookmark.position == position {
+            return false;
+        }
+        bookmark.position = position;
+        touch_position(bookmark);
+        true
+    }
+
+    /// Ensure every bookmark has a strictly increasing position in Custom
+    /// order, keeping any read-only bookmarks fixed. Returns the IDs whose
+    /// positions changed.
+    pub fn repair_positions(&mut self) -> Vec<Uuid> {
+        self.bookmarks.sort_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        repair_positions(&mut self.bookmarks)
+    }
+
+    /// Place a bookmark between two neighbors, re-keying one conflicting equal
+    /// key first when there is no room for a new fractional index. Nothing is
+    /// changed if a valid key cannot be produced.
+    pub fn set_position_between(
+        &mut self,
+        id: Uuid,
+        above: Option<Uuid>,
+        below: Option<Uuid>,
+    ) -> bool {
+        let Some(target_index) = self.bookmarks.iter().position(|bookmark| bookmark.id == id)
+        else {
+            return false;
+        };
+        if self.bookmarks[target_index].is_read_only() {
+            return false;
+        }
+        if above == Some(id) || below == Some(id) || above.is_some() && above == below {
+            return false;
+        }
+
+        let above_index = match above {
+            Some(above_id) => self
+                .bookmarks
+                .iter()
+                .position(|bookmark| bookmark.id == above_id),
+            None => None,
+        };
+        if above.is_some() && above_index.is_none() {
+            return false;
+        }
+        let below_index = match below {
+            Some(below_id) => self
+                .bookmarks
+                .iter()
+                .position(|bookmark| bookmark.id == below_id),
+            None => None,
+        };
+        if below.is_some() && below_index.is_none() {
+            return false;
+        }
+
+        let above_pos = above_index.map(|index| self.bookmarks[index].position.clone());
+        let below_pos = below_index.map(|index| self.bookmarks[index].position.clone());
+        let mut neighbor_update: Option<(usize, Pos)> = None;
+        let new_position = match position_between(above_pos.as_ref(), below_pos.as_ref()) {
+            Some(position) => position,
+            None => {
+                // Equal or inverted adjacent keys leave no room for a key
+                // between them. Re-key one conflict neighbor in memory before
+                // committing either bookmark.
+                let (Some(above_idx), Some(below_idx)) = (above_index, below_index) else {
+                    return false;
+                };
+                if !self.bookmarks[below_idx].is_read_only() {
+                    let rekeyed = Pos::new_after(above_pos.as_ref().expect("above index resolved"));
+                    let Some(position) = position_between(above_pos.as_ref(), Some(&rekeyed))
+                    else {
+                        return false;
+                    };
+                    neighbor_update = Some((below_idx, rekeyed));
+                    position
+                } else if !self.bookmarks[above_idx].is_read_only() {
+                    let rekeyed =
+                        Pos::new_before(below_pos.as_ref().expect("below index resolved"));
+                    let Some(position) = position_between(above_pos.as_ref(), Some(&rekeyed))
+                    else {
+                        return false;
+                    };
+                    neighbor_update = Some((above_idx, rekeyed));
+                    position
+                } else {
+                    return false;
+                }
+            }
+        };
+
+        let target_changed = self.bookmarks[target_index].position != new_position;
+        if !target_changed && neighbor_update.is_none() {
+            return false;
+        }
+        if let Some((index, position)) = neighbor_update {
+            self.bookmarks[index].position = position;
+            touch_position(&mut self.bookmarks[index]);
+        }
+        if target_changed {
+            let target = &mut self.bookmarks[target_index];
+            target.position = new_position;
+            touch_position(target);
+        }
         true
     }
 
@@ -442,31 +584,55 @@ impl Library {
 }
 
 /// Deterministically merge a Syncthing conflict copy into an existing bookmark.
+///
+/// Content fields follow `updated_at`; the manual position and its separate
+/// timestamp follow `position_updated_at`; tags are unioned. Each choice is
+/// associative so repeated conflict copies merge in any order.
 pub fn merge_conflict(left: &Bookmark, right: &Bookmark) -> Bookmark {
-    let right_wins = match (
+    let right_content_wins = later_wins(
         parse_timestamp(&left.updated_at),
         parse_timestamp(&right.updated_at),
-    ) {
-        (Some(left_time), Some(right_time)) => match right_time.cmp(&left_time) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => canonical(right) > canonical(left),
-        },
-        (None, Some(_)) => true,
-        (Some(_), None) => false,
-        (None, None) => canonical(right) > canonical(left),
-    };
+        || canonical_content(right).cmp(&canonical_content(left)),
+    );
+    let right_position_wins =
+        later_wins(position_timestamp(left), position_timestamp(right), || {
+            right
+                .position
+                .cmp(&left.position)
+                .then_with(|| right.position_updated_at.cmp(&left.position_updated_at))
+        });
 
-    let mut merged = if right_wins {
+    let mut merged = if right_content_wins {
         right.clone()
     } else {
         left.clone()
     };
+    let position_source = if right_position_wins { right } else { left };
+    merged.position = position_source.position.clone();
+    merged.position_updated_at = position_source.position_updated_at.clone();
+
     let mut tags = BTreeSet::new();
     tags.extend(left.tags.iter().cloned());
     tags.extend(right.tags.iter().cloned());
     merged.tags = tags.into_iter().collect();
     merged
+}
+
+fn later_wins(
+    left_time: Option<DateTime<Utc>>,
+    right_time: Option<DateTime<Utc>>,
+    tie_break: impl FnOnce() -> Ordering,
+) -> bool {
+    match (left_time, right_time) {
+        (Some(left_time), Some(right_time)) => match right_time.cmp(&left_time) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => tie_break() == Ordering::Greater,
+        },
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => tie_break() == Ordering::Greater,
+    }
 }
 
 fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
@@ -475,16 +641,135 @@ fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
 
-fn canonical(bookmark: &Bookmark) -> String {
-    // Ignore tags so merging is associative: the tag union must not change
-    // which field set wins when two copies share the same timestamp.
+fn position_timestamp(bookmark: &Bookmark) -> Option<DateTime<Utc>> {
+    parse_timestamp(&bookmark.position_updated_at)
+        .or_else(|| parse_timestamp(&bookmark.updated_at))
+        .or_else(|| parse_timestamp(&bookmark.created_at))
+}
+
+fn canonical_content(bookmark: &Bookmark) -> String {
+    // Ignore tags and position fields so each independently merged part stays
+    // out of the tie-break and merging remains associative.
     let mut comparable = bookmark.clone();
     comparable.tags.clear();
+    comparable.position = Pos::default();
+    comparable.position_updated_at.clear();
     serde_json::to_string(&comparable).unwrap_or_default()
 }
 
 fn touch(bookmark: &mut Bookmark) {
     bookmark.updated_at = now();
+}
+
+fn touch_position(bookmark: &mut Bookmark) {
+    bookmark.position_updated_at = now();
+}
+
+/// Ensure every item has a strictly increasing position in the supplied
+/// Custom order. Read-only items are treated as fixed anchors; if their keys
+/// make strict ordering impossible the whole repair is skipped. Returns the
+/// IDs whose positions changed.
+pub fn repair_positions(items: &mut [Bookmark]) -> Vec<Uuid> {
+    if items
+        .windows(2)
+        .all(|window| window[0].position < window[1].position)
+    {
+        return Vec::new();
+    }
+
+    let fixed: Vec<Pos> = items
+        .iter()
+        .filter(|bookmark| bookmark.is_read_only())
+        .map(|bookmark| bookmark.position.clone())
+        .collect();
+    if fixed.windows(2).any(|window| window[0] >= window[1]) {
+        return Vec::new();
+    }
+
+    let mut planned: Vec<(usize, Pos)> = Vec::new();
+    let mut cursor: Option<Pos> = None;
+    let mut index = 0;
+    while index < items.len() {
+        if items[index].is_read_only() {
+            cursor = Some(items[index].position.clone());
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < items.len() && !items[index].is_read_only() {
+            index += 1;
+        }
+        let end = index;
+        let right = (end < items.len()).then(|| items[end].position.clone());
+        let left = cursor.clone();
+        let mut positions = Vec::with_capacity(end - start);
+        match (left.clone(), right) {
+            (Some(left), Some(right)) => {
+                if left >= right {
+                    return Vec::new();
+                }
+                let mut previous = left;
+                for _ in start..end {
+                    let Some(position) = Pos::new_between(&previous, &right) else {
+                        return Vec::new();
+                    };
+                    positions.push(position.clone());
+                    previous = position;
+                }
+            }
+            (None, Some(right)) => {
+                let mut next = right;
+                for _ in start..end {
+                    let position = Pos::new_before(&next);
+                    next = position.clone();
+                    positions.push(position);
+                }
+                positions.reverse();
+            }
+            (Some(left), None) => {
+                let mut previous = left;
+                for _ in start..end {
+                    let position = Pos::new_after(&previous);
+                    previous = position.clone();
+                    positions.push(position);
+                }
+            }
+            (None, None) => {
+                let mut previous = Pos::default();
+                for offset in start..end {
+                    if offset > start {
+                        previous = Pos::new_after(&previous);
+                    }
+                    positions.push(previous.clone());
+                }
+            }
+        }
+        for (offset, position) in positions.into_iter().enumerate() {
+            cursor = Some(position.clone());
+            planned.push((start + offset, position));
+        }
+    }
+
+    let mut changed = Vec::new();
+    for (index, position) in planned {
+        let bookmark = &mut items[index];
+        if bookmark.position != position {
+            bookmark.position = position;
+            touch_position(bookmark);
+            changed.push(bookmark.id);
+        }
+    }
+    changed
+}
+
+/// Compute a key between `above` (earlier) and `below` (later).
+fn position_between(above: Option<&Pos>, below: Option<&Pos>) -> Option<Pos> {
+    match (above, below) {
+        (Some(a), Some(b)) => Pos::new_between(a, b),
+        (Some(a), None) => Some(Pos::new_after(a)),
+        (None, Some(b)) => Some(Pos::new_before(b)),
+        (None, None) => Some(Pos::default()),
+    }
 }
 
 fn now() -> String {
@@ -503,6 +788,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::query::{Sort, View, select};
 
     fn starter() -> Library {
         crate::sample::starter(|name| format!("media/{name}"))
@@ -844,6 +1130,8 @@ mod tests {
         assert!(!library.set_title(id, "Changed"));
         assert!(!library.set_tags(id, vec![String::from("tag")]));
         assert!(!library.set_favorite(id, true));
+        assert!(!library.set_position(id, Pos::new_after(&Pos::default())));
+        assert!(!library.set_position_between(id, None, None));
         assert!(!library.set_preview_hash(id, "preview.png"));
         library.apply_preview(
             id,
@@ -1043,5 +1331,244 @@ mod tests {
         assert_eq!(stored.site, "Local file");
         assert_eq!(stored.tags, vec!["photo"]);
         assert!(stored.enriched);
+    }
+
+    #[test]
+    fn new_bookmarks_place_on_top_and_custom_sort_breaks_ties_by_id() {
+        use crate::query::{Sort, View, select};
+
+        let mut library = Library::new();
+        let first = library.add_url("https://example.com/first").unwrap();
+        let second = library.add_url("https://example.com/second").unwrap();
+        assert_eq!(first.position, Pos::default());
+        assert!(second.position < first.position);
+
+        let visible = select(&library.bookmarks, &View::All, "", Sort::Custom);
+        assert_eq!(visible[0].id, second.id);
+        assert_eq!(visible[1].id, first.id);
+
+        let mut high_id = first.clone();
+        high_id.id = Uuid::from_u128(2);
+        high_id.position = Pos::default();
+        let mut low_id = second.clone();
+        low_id.id = Uuid::from_u128(1);
+        low_id.position = Pos::default();
+        let tied = [high_id, low_id];
+        let ordered = select(&tied, &View::All, "", Sort::Custom);
+        assert_eq!(ordered[0].id, Uuid::from_u128(1));
+        assert_eq!(ordered[1].id, Uuid::from_u128(2));
+    }
+
+    #[test]
+    fn moving_position_uses_its_own_timestamp_and_preserves_content_timestamp() {
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        let id = bookmark.id;
+        {
+            let stored = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == id)
+                .unwrap();
+            stored.updated_at = String::from("2026-01-01T00:00:00.000Z");
+            stored.position_updated_at = String::from("2026-01-02T00:00:00.000Z");
+        }
+        let moved = Pos::new_after(&bookmark.position);
+        assert!(library.set_position(id, moved.clone()));
+        let stored = library.find(id).unwrap();
+        assert_eq!(stored.position, moved);
+        assert_eq!(stored.updated_at, "2026-01-01T00:00:00.000Z");
+        assert!(
+            parse_timestamp(&stored.position_updated_at).unwrap()
+                > parse_timestamp("2026-01-02T00:00:00.000Z").unwrap()
+        );
+
+        let position_timestamp = stored.position_updated_at.clone();
+        assert!(library.set_title(id, "New title"));
+        let stored = library.find(id).unwrap();
+        assert_ne!(stored.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(stored.position_updated_at, position_timestamp);
+
+        {
+            let stored = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == id)
+                .unwrap();
+            stored.updated_at = String::from("2026-01-03T00:00:00.000Z");
+        }
+        assert!(library.set_tags(id, vec![String::from("tag")]));
+        let stored = library.find(id).unwrap();
+        assert_ne!(stored.updated_at, "2026-01-03T00:00:00.000Z");
+        assert_eq!(stored.position_updated_at, position_timestamp);
+
+        let after_tags = stored.updated_at.clone();
+        assert!(library.set_tags(id, vec![String::from("tag")]));
+        assert_eq!(library.find(id).unwrap().updated_at, after_tags);
+        assert_eq!(
+            library.find(id).unwrap().position_updated_at,
+            position_timestamp
+        );
+
+        {
+            let stored = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == id)
+                .unwrap();
+            stored.updated_at = String::from("2026-01-04T00:00:00.000Z");
+        }
+        assert!(library.set_favorite(id, true));
+        assert_ne!(
+            library.find(id).unwrap().updated_at,
+            "2026-01-04T00:00:00.000Z"
+        );
+        assert_eq!(
+            library.find(id).unwrap().position_updated_at,
+            position_timestamp
+        );
+        let after_favorite = library.find(id).unwrap().updated_at.clone();
+        assert!(library.set_favorite(id, true));
+        assert_eq!(library.find(id).unwrap().updated_at, after_favorite);
+        assert_eq!(
+            library.find(id).unwrap().position_updated_at,
+            position_timestamp
+        );
+    }
+
+    #[test]
+    fn placing_between_equal_keys_reassigns_a_conflicting_key_first() {
+        let mut library = Library::new();
+        let above = library.add_url("https://example.com/above").unwrap();
+        let below = library.add_url("https://example.com/below").unwrap();
+        let target = library.add_url("https://example.com/target").unwrap();
+        for id in [above.id, below.id] {
+            let bookmark = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == id)
+                .unwrap();
+            bookmark.position = Pos::default();
+            bookmark.updated_at = String::from("2026-01-01T00:00:00.000Z");
+            bookmark.position_updated_at = String::from("2026-01-01T00:00:00.000Z");
+        }
+        let target_updated_at = library.find(target.id).unwrap().updated_at.clone();
+
+        assert!(library.set_position_between(target.id, Some(above.id), Some(below.id)));
+        let stored_above = library.find(above.id).unwrap();
+        let stored_below = library.find(below.id).unwrap();
+        let stored_target = library.find(target.id).unwrap();
+        assert!(stored_above.position < stored_target.position);
+        assert!(stored_target.position < stored_below.position);
+        assert_ne!(stored_below.position, Pos::default());
+        assert_ne!(stored_below.position_updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(stored_below.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(stored_target.updated_at, target_updated_at);
+    }
+
+    #[test]
+    fn repairing_duplicate_positions_keeps_custom_order_and_makes_keys_strict() {
+        let mut library = Library::new();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let bookmark = library
+                .add_url(&format!("https://example.com/{index}"))
+                .unwrap();
+            ids.push(bookmark.id);
+        }
+        for bookmark in &mut library.bookmarks {
+            bookmark.position = Pos::default();
+        }
+        let expected: Vec<Uuid> = select(&library.bookmarks, &View::All, "", Sort::Custom)
+            .into_iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+
+        let changed = library.repair_positions();
+        assert!(!changed.is_empty());
+        assert!(library.bookmarks.len() == 3);
+        let mut ordered = library.bookmarks.clone();
+        ordered.sort_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        assert!(
+            ordered
+                .windows(2)
+                .all(|window| window[0].position < window[1].position)
+        );
+        let actual: Vec<Uuid> = select(&library.bookmarks, &View::All, "", Sort::Custom)
+            .into_iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(library.repair_positions().is_empty());
+    }
+
+    #[test]
+    fn repairing_positions_does_not_rewrite_read_only_duplicate_anchors() {
+        let mut library = Library::new();
+        let first = library.add_url("https://example.com/first").unwrap();
+        let second = library.add_url("https://example.com/second").unwrap();
+        for bookmark in &mut library.bookmarks {
+            bookmark.position = Pos::default();
+            bookmark.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        }
+        let before: Vec<Pos> = library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.position.clone())
+            .collect();
+        let changed = library.repair_positions();
+        assert!(changed.is_empty());
+        let after: Vec<Pos> = library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.position.clone())
+            .collect();
+        assert_eq!(before, after);
+        assert!(library.find(first.id).is_some());
+        assert!(library.find(second.id).is_some());
+    }
+
+    #[test]
+    fn conflict_merge_combines_content_and_position_winners_independently() {
+        let mut library = Library::new();
+        let base = library.add_url("https://example.com/notes").unwrap();
+        let newer_position = Pos::from_string("7f80").unwrap();
+        let older_position = Pos::from_string("8180").unwrap();
+
+        let mut left = base.clone();
+        left.title = String::from("Left content");
+        left.tags = vec![String::from("zulu")];
+        left.updated_at = String::from("2026-03-01T00:00:00.000Z");
+        left.position = older_position.clone();
+        left.position_updated_at = String::from("2026-01-01T00:00:00.000Z");
+
+        let mut right = base.clone();
+        right.title = String::from("Right content");
+        right.tags = vec![String::from("alpha")];
+        right.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        right.position = newer_position.clone();
+        right.position_updated_at = String::from("2026-04-01T00:00:00.000Z");
+
+        let merged = merge_conflict(&left, &right);
+        assert_eq!(merged.title, "Left content");
+        assert_eq!(merged.updated_at, "2026-03-01T00:00:00.000Z");
+        assert_eq!(merged.position, newer_position);
+        assert_eq!(merged.position_updated_at, "2026-04-01T00:00:00.000Z");
+        assert_eq!(merged.tags, vec!["alpha", "zulu"]);
+        assert_eq!(merge_conflict(&right, &left), merged);
+
+        let mut third = base;
+        third.title = String::from("Third content");
+        third.updated_at = String::from("2026-02-15T00:00:00.000Z");
+        third.position = Pos::from_string("8080").unwrap();
+        third.position_updated_at = String::from("2026-02-01T00:00:00.000Z");
+        assert_eq!(
+            merge_conflict(&merge_conflict(&left, &right), &third),
+            merge_conflict(&left, &merge_conflict(&right, &third))
+        );
     }
 }

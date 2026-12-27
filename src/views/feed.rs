@@ -1,7 +1,8 @@
 //! Feed grid, empty states, Trash view, and undo banner.
 
 use iced::widget::{
-    button, column, container, keyed_column, lazy, responsive, row, scrollable, sensor, space, text,
+    button, column, container, keyed_column, lazy, mouse_area, responsive, row, scrollable, sensor,
+    space, text,
 };
 use iced::{Center, Element, Length, Widget};
 
@@ -317,6 +318,7 @@ impl App {
         let tones = self.tones();
         let visible_ids = &self.visible_ids;
         let scroll_y = self.feed_scroll_y;
+        let dragging = self.dragging.is_some();
         let feed = responsive(move |size| {
             let (columns, card_width) = grid_metrics(feed_grid_width(size.width));
             let columns = columns.max(1);
@@ -336,12 +338,20 @@ impl App {
                 let end = (start + columns).min(visible_ids.len());
                 let mut items = row![].spacing(CARD_GAP).width(Length::Fixed(grid_width));
                 for id in &visible_ids[start..end] {
-                    let bookmark = self.library.find(*id)?;
-                    items = items.push(
-                        container(self.lazy_card(bookmark, tones))
-                            .width(Length::Fixed(card_width))
-                            .height(Length::Fixed(CARD_HEIGHT)),
-                    );
+                    let id = *id;
+                    let bookmark = self.library.find(id)?;
+                    let card = container(self.lazy_card(bookmark, tones))
+                        .width(Length::Fixed(card_width))
+                        .height(Length::Fixed(CARD_HEIGHT));
+                    let card: Element<'_, Message> = if dragging {
+                        mouse_area(card)
+                            .on_enter(Message::DragOver(id))
+                            .on_exit(Message::DragLeave(id))
+                            .boxed()
+                    } else {
+                        card.boxed()
+                    };
+                    items = items.push(card);
                 }
                 let row: Element<'_, Message> = container(items)
                     .width(Length::Fill)

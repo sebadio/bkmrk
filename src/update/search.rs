@@ -18,6 +18,7 @@ impl App {
     pub(crate) fn handle_search(&mut self, message: SearchMessage) -> Task<Message> {
         match message {
             SearchMessage::Changed(value) => {
+                self.clear_drag();
                 self.search = value;
                 self.search_open = self.add_form.is_none();
                 self.invalidate_visible();
@@ -36,6 +37,7 @@ impl App {
                 Task::none()
             }
             SearchMessage::ApplySuggestion(suggestion) => {
+                self.clear_drag();
                 self.search = suggestion.to_string();
                 self.search_open = false;
                 self.clear_notice_for_add_form();
@@ -43,6 +45,7 @@ impl App {
                 operation::focus(Id::new(SEARCH_INPUT_ID))
             }
             SearchMessage::Clear => {
+                self.clear_drag();
                 self.search.clear();
                 self.search_open = false;
                 self.invalidate_visible();

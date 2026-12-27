@@ -183,6 +183,34 @@ impl App {
             );
         }
 
+        let position_field = column![
+            text("Position").size(14).font(bold()).color(t.text),
+            text_input(
+                if editing {
+                    "Fractional index key, e.g. 80"
+                } else {
+                    "Auto — placed on top"
+                },
+                &form.position_input,
+            )
+            .on_input(AddFormMessage::PositionChanged)
+            .on_submit(AddFormMessage::Submit)
+            .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+            .size(FIELD_TEXT_SIZE)
+            .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+            .width(Length::Fill)
+            .style(style::field),
+            text(if editing {
+                "Lowercase hex fractional index ending in 80; smaller keys sort first in Custom order. Leave blank to keep the current position."
+            } else {
+                "Optional lowercase hex fractional index ending in 80. Leave blank to place the bookmark on top."
+            })
+            .size(11)
+            .color(t.text_faint),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
         let favorite = container(
             checkbox(form.favorite)
                 .label("Add to favorites")
@@ -322,6 +350,7 @@ impl App {
         }
         layout = layout.push(title_field.boxed());
         layout = layout.push(tags_field.boxed());
+        layout = layout.push(position_field.boxed());
         layout = layout.push(favorite.boxed());
         layout = layout.push(footer.boxed());
 

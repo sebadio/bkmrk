@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 chrono = { workspace = true }
+fractional_index = { workspace = true }
 regex = { workspace = true }
 scraper = { workspace = true }
 uuid = { workspace = true }

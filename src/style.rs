@@ -235,19 +235,24 @@ pub fn tooltip(theme: &Theme) -> container::Style {
     }
 }
 
-/// Tinted, softly bordered card for a kind.
-pub fn card(kind: Kind) -> impl Fn(&Theme) -> container::Style {
+/// Tinted, softly bordered card for a kind. When `drag_over` is set the
+/// border highlights the card as the current drop target.
+pub fn card(kind: Kind, drag_over: bool) -> impl Fn(&Theme) -> container::Style {
     move |theme| {
         let tones = Tones::from_theme(theme);
         container::Style {
             background: Some(tones.kind_tint(kind).into()),
             text_color: Some(tones.text),
             border: Border {
-                color: tones.kind_border(kind),
-                width: 1.0,
+                color: if drag_over {
+                    tones.accent
+                } else {
+                    tones.kind_border(kind)
+                },
+                width: if drag_over { 2.5 } else { 1.0 },
                 radius: 18.0.into(),
             },
-            shadow: shadow(tones, 20.0, 8.0),
+            shadow: shadow(tones, if drag_over { 28.0 } else { 20.0 }, 8.0),
             ..container::Style::default()
         }
     }

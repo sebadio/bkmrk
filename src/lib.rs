@@ -175,6 +175,7 @@ pub(crate) struct AddForm {
     pub(crate) url_input: String,
     pub(crate) title_input: String,
     pub(crate) tags_input: String,
+    pub(crate) position_input: String,
     pub(crate) favorite: bool,
     pub(crate) image: Option<PathBuf>,
     pub(crate) duplicate: Option<DuplicateWarning>,
@@ -188,6 +189,7 @@ impl AddForm {
             url_input: String::new(),
             title_input: String::new(),
             tags_input: String::new(),
+            position_input: String::new(),
             favorite: false,
             image: None,
             duplicate: None,
@@ -242,6 +244,10 @@ pub(crate) enum Message {
     UndoExpired,
     CycleSort,
     ToggleFavorite(Uuid),
+    DragStart(Uuid),
+    DragOver(Uuid),
+    DragLeave(Uuid),
+    Drop,
     Delete(Uuid),
     Open(Uuid),
     OpenFinished {
@@ -275,7 +281,7 @@ pub(crate) enum Message {
     BookmarkSaved {
         id: Uuid,
         version: u64,
-        result: Result<storage::SaveOutcome, String>,
+        result: Result<Box<storage::SaveOutcome>, String>,
     },
     Dismiss,
     FontLoaded(Result<(), font::Error>),
@@ -309,6 +315,8 @@ pub(crate) struct App {
     pub(crate) pending_saves: HashMap<Uuid, Bookmark>,
     pub(crate) enrich_semaphore: Arc<Semaphore>,
     pub(crate) hovered_card: Option<Uuid>,
+    pub(crate) dragging: Option<Uuid>,
+    pub(crate) drag_over: Option<Uuid>,
     pub(crate) pending_delete: Option<Uuid>,
     pub(crate) trash: Vec<storage::TrashItem>,
     pub(crate) trash_open: bool,
@@ -344,7 +352,7 @@ impl App {
             network_enabled: false,
             paths: paths.clone(),
             view: View::All,
-            sort: Sort::Newest,
+            sort: Sort::Custom,
             search: String::new(),
             search_open: false,
             add_form: None,
@@ -359,6 +367,8 @@ impl App {
             pending_saves: HashMap::new(),
             enrich_semaphore: Arc::new(Semaphore::new(ENRICH_CONCURRENCY)),
             hovered_card: None,
+            dragging: None,
+            drag_over: None,
             pending_delete: None,
             trash: Vec::new(),
             trash_open: false,
@@ -438,6 +448,9 @@ impl App {
             );
 
         let mut subscriptions = vec![keys];
+        if self.dragging.is_some() {
+            subscriptions.push(iced::event::listen_with(drag_release));
+        }
         if self.undo_trash.is_some() {
             subscriptions
                 .push(time::every(StdDuration::from_millis(500)).map(|_| Message::UndoExpired));
@@ -447,6 +460,11 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         views::view(self)
+    }
+
+    pub(crate) fn clear_drag(&mut self) {
+        self.dragging = None;
+        self.drag_over = None;
     }
 
     pub(crate) fn invalidate_visible(&mut self) {
@@ -519,6 +537,19 @@ impl App {
         } else if matches!(self.notice, Some(Notice::Sidebar(_))) {
             self.notice = None;
         }
+    }
+}
+
+fn drag_release(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Some(Message::Drop)
+        }
+        _ => None,
     }
 }
 
@@ -1183,6 +1214,122 @@ mod tests {
             Some(ImageSlot::Loading)
         ));
         assert!(app.image_versions.contains_key(&remote.id));
+    }
+
+    #[test]
+    fn position_edits_use_their_own_timestamp_and_invalid_keys_are_rejected() {
+        use fractional_index::FractionalIndex as Pos;
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let existing = app.library.add_url("https://example.com/existing").unwrap();
+        let id = existing.id;
+
+        let mut add = AddForm::new();
+        add.url_input = String::from("https://example.com/new");
+        app.add_form = Some(add);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        let added = app
+            .library
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url == "https://example.com/new")
+            .expect("added bookmark")
+            .clone();
+        assert!(added.position < existing.position);
+
+        {
+            let stored = app
+                .library
+                .bookmarks
+                .iter_mut()
+                .find(|bookmark| bookmark.id == id)
+                .unwrap();
+            stored.updated_at = String::from("2026-01-01T00:00:00.000Z");
+            stored.position_updated_at = String::from("2026-01-02T00:00:00.000Z");
+        }
+        let mut edit = AddForm::new();
+        edit.editing = Some(id);
+        edit.url_input = existing.url.clone();
+        edit.title_input = existing.title.clone();
+        edit.tags_input = existing.tags.join(", ");
+        edit.position_input = String::from("7e80");
+        edit.favorite = existing.favorite;
+        app.add_form = Some(edit);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert!(app.add_form.is_none());
+        let stored = app.library.find(id).unwrap();
+        assert_eq!(stored.position, Pos::from_string("7e80").unwrap());
+        assert_eq!(stored.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_ne!(stored.position_updated_at, "2026-01-02T00:00:00.000Z");
+
+        let position_timestamp = stored.position_updated_at.clone();
+        {
+            let stored = app
+                .library
+                .bookmarks
+                .iter_mut()
+                .find(|bookmark| bookmark.id == id)
+                .unwrap();
+            stored.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        }
+        let mut edit = AddForm::new();
+        edit.editing = Some(id);
+        edit.url_input = existing.url.clone();
+        edit.title_input = String::from("Edited title");
+        edit.tags_input = existing.tags.join(", ");
+        edit.position_input = String::from("7e80");
+        edit.favorite = existing.favorite;
+        app.add_form = Some(edit);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        let stored = app.library.find(id).unwrap();
+        assert_eq!(stored.title, "Edited title");
+        assert_ne!(stored.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(stored.position_updated_at, position_timestamp);
+
+        let mut invalid = AddForm::new();
+        invalid.editing = Some(id);
+        invalid.url_input = existing.url.clone();
+        invalid.title_input = String::from("Should not save");
+        invalid.tags_input = existing.tags.join(", ");
+        invalid.position_input = String::from("xyz");
+        invalid.favorite = existing.favorite;
+        app.add_form = Some(invalid);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert!(app.add_form.is_some());
+        assert!(matches!(app.notice, Some(Notice::AddForm(_))));
+        assert_eq!(app.library.find(id).unwrap().title, "Edited title");
+        assert_eq!(
+            app.library.find(id).unwrap().position,
+            Pos::from_string("7e80").unwrap()
+        );
+    }
+
+    #[test]
+    fn left_button_release_emits_drop() {
+        let left_release = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ));
+        assert!(matches!(
+            drag_release(
+                left_release,
+                iced::event::Status::Ignored,
+                window::Id::unique()
+            ),
+            Some(Message::Drop)
+        ));
+        let right_release = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Right,
+        ));
+        assert!(
+            drag_release(
+                right_release,
+                iced::event::Status::Ignored,
+                window::Id::unique()
+            )
+            .is_none()
+        );
     }
 
     #[test]

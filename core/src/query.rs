@@ -33,6 +33,8 @@ impl View {
 /// Ordering for the visible feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sort {
+    /// User-controlled manual order by fractional position, then id.
+    Custom,
     /// Recently added first.
     Newest,
     /// Oldest first.
@@ -45,11 +47,18 @@ pub enum Sort {
 
 impl Sort {
     /// Every sort option, in cycle order.
-    pub const ALL: [Sort; 4] = [Sort::Newest, Sort::Oldest, Sort::Title, Sort::Type];
+    pub const ALL: [Sort; 5] = [
+        Sort::Custom,
+        Sort::Newest,
+        Sort::Oldest,
+        Sort::Title,
+        Sort::Type,
+    ];
 
     /// Label for the sort button.
     pub const fn label(self) -> &'static str {
         match self {
+            Sort::Custom => "Custom",
             Sort::Newest => "Newest",
             Sort::Oldest => "Oldest",
             Sort::Title => "A–Z",
@@ -60,10 +69,11 @@ impl Sort {
     /// The next option when cycling the sort button.
     pub const fn next(self) -> Self {
         match self {
+            Sort::Custom => Sort::Newest,
             Sort::Newest => Sort::Oldest,
             Sort::Oldest => Sort::Title,
             Sort::Title => Sort::Type,
-            Sort::Type => Sort::Newest,
+            Sort::Type => Sort::Custom,
         }
     }
 }
@@ -87,6 +97,10 @@ pub fn select<'a>(
         .collect();
 
     visible.sort_by(|left, right| match sort {
+        Sort::Custom => left
+            .position
+            .cmp(&right.position)
+            .then_with(|| left.id.cmp(&right.id)),
         Sort::Newest => right
             .created_at
             .cmp(&left.created_at)

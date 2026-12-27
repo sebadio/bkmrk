@@ -1109,9 +1109,9 @@ fn load_items(library_root: &Path) -> (Vec<Bookmark>, Vec<String>) {
     let (records, notes) = load_records_in_dir(library_root, "items");
     let mut bookmarks: Vec<Bookmark> = records.into_iter().map(|(bookmark, _)| bookmark).collect();
     bookmarks.sort_by(|left, right| {
-        left.created_at
-            .cmp(&right.created_at)
-            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+        left.position
+            .cmp(&right.position)
+            .then_with(|| left.id.cmp(&right.id))
     });
     (bookmarks, notes)
 }
@@ -1270,6 +1270,9 @@ fn read_bookmark(path: &Path, uuid: Uuid) -> io::Result<Bookmark> {
     bookmark.id = uuid;
     if bookmark.updated_at.is_empty() {
         bookmark.updated_at = bookmark.created_at.clone();
+    }
+    if bookmark.position_updated_at.is_empty() {
+        bookmark.position_updated_at = bookmark.updated_at.clone();
     }
     Ok(bookmark)
 }
@@ -1690,6 +1693,11 @@ mod tests {
         let bookmark = &library.bookmarks[0];
         assert_eq!(bookmark.schema_version, 1);
         assert!(!bookmark.is_read_only());
+        assert_eq!(
+            bookmark.position,
+            fractional_index::FractionalIndex::default()
+        );
+        assert_eq!(bookmark.position_updated_at, "2026-01-01T00:00:00.000Z");
         assert_eq!(bookmark.extra.get("future_object"), Some(&future));
         assert_eq!(
             bookmark.extra.get("future_flag"),
@@ -1703,6 +1711,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["schema_version"], 1);
         assert_eq!(saved["favorite"], true);
+        assert_eq!(saved["position"], "80");
+        assert_eq!(saved["position_updated_at"], "2026-01-01T00:00:00.000Z");
         assert_eq!(saved["future_object"], future);
         assert_eq!(saved["future_flag"], true);
 
@@ -2085,8 +2095,10 @@ mod tests {
             preview_hash: Some(String::from("kept.png")),
             tags: Vec::new(),
             favorite: false,
+            position: fractional_index::FractionalIndex::default(),
             created_at: String::from("2026-01-01T00:00:00.000Z"),
             updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            position_updated_at: String::from("2026-01-01T00:00:00.000Z"),
             published_at: None,
             meta: None,
             stats: None,
@@ -2135,8 +2147,10 @@ mod tests {
             preview_hash: Some(String::from("kept.png")),
             tags: Vec::new(),
             favorite: false,
+            position: fractional_index::FractionalIndex::default(),
             created_at: String::from("2026-01-01T00:00:00.000Z"),
             updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            position_updated_at: String::from("2026-01-01T00:00:00.000Z"),
             published_at: None,
             meta: None,
             stats: None,
@@ -2200,8 +2214,10 @@ mod tests {
             preview_hash: None,
             tags: Vec::new(),
             favorite: false,
+            position: fractional_index::FractionalIndex::default(),
             created_at: String::from("2026-01-01T00:00:00.000Z"),
             updated_at: String::from("2026-01-01T00:00:00.000Z"),
+            position_updated_at: String::from("2026-01-01T00:00:00.000Z"),
             published_at: None,
             meta: None,
             stats: None,
@@ -2387,6 +2403,40 @@ mod tests {
         assert!(merged.merged_from_disk);
         assert_eq!(merged.bookmark.title, "Disk newer");
         assert_eq!(merged.bookmark.tags, vec!["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn save_time_conflicts_merge_position_changes_separately_from_content() {
+        use fractional_index::FractionalIndex as Pos;
+
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let baseline = bookmark_hash(&bookmark);
+
+        let mut disk = bookmark.clone();
+        disk.title = String::from("Disk title");
+        disk.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        disk.position = Pos::from_string("8180").unwrap();
+        disk.position_updated_at = String::from("2026-04-01T00:00:00.000Z");
+        save_bookmark(&paths.library, &disk).unwrap();
+
+        let mut memory = bookmark;
+        memory.title = String::from("Local title");
+        memory.updated_at = String::from("2026-03-01T00:00:00.000Z");
+        memory.position = Pos::from_string("7f80").unwrap();
+        memory.position_updated_at = String::from("2026-02-01T00:00:00.000Z");
+
+        let outcome = save_bookmark_checked(&paths.library, &memory, Some(&baseline)).unwrap();
+        assert!(outcome.merged_from_disk);
+        assert_eq!(outcome.bookmark.title, "Local title");
+        assert_eq!(outcome.bookmark.position, Pos::from_string("8180").unwrap());
+        assert_eq!(
+            outcome.bookmark.position_updated_at,
+            "2026-04-01T00:00:00.000Z"
+        );
+        assert_eq!(outcome.bookmark.updated_at, "2026-03-01T00:00:00.000Z");
     }
 
     #[test]

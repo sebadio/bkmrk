@@ -75,6 +75,7 @@ impl App {
         result: Result<StartupData, String>,
     ) -> Task<Message> {
         self.loading = false;
+        self.clear_drag();
         match result {
             Ok(data) => {
                 self.paths = data.paths;
@@ -93,8 +94,9 @@ impl App {
                 self.sidebar_collapsed = self.settings.sidebar_collapsed;
                 self.notice =
                     (!data.notes.is_empty()).then(|| Notice::Sidebar(data.notes.join(" ")));
+                let repair = self.repair_loaded_positions();
                 self.invalidate_visible();
-                Task::batch(self.queue_library_loads())
+                Task::batch([repair, Task::batch(self.queue_library_loads())])
             }
             Err(error) => {
                 tracing::warn!(error = %error, "startup library load failed");

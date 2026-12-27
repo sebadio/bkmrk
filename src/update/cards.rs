@@ -14,6 +14,7 @@ use crate::{loader, storage};
 
 impl App {
     pub(crate) fn handle_cycle_sort(&mut self) -> Task<Message> {
+        self.clear_drag();
         self.sort = self.sort.next();
         self.invalidate_visible();
         Task::none()
@@ -32,6 +33,7 @@ impl App {
     }
 
     pub(crate) fn handle_delete(&mut self, id: Uuid) -> Task<Message> {
+        self.clear_drag();
         if let Some(note) = self.read_only_error(id) {
             self.pending_delete = None;
             self.notice = Some(Notice::Sidebar(note));
@@ -565,6 +567,7 @@ impl App {
                 .await
                 .map_err(|error| format!("Background save failed: {error}"))?
                 .map_err(|error| error.to_string())
+                .map(Box::new)
             },
             move |result| Message::BookmarkSaved {
                 id,
@@ -578,7 +581,7 @@ impl App {
         &mut self,
         id: Uuid,
         version: u64,
-        result: Result<storage::SaveOutcome, String>,
+        result: Result<Box<storage::SaveOutcome>, String>,
     ) -> Task<Message> {
         if self.save_versions.get(&id) != Some(&version) {
             return Task::none();
@@ -596,6 +599,7 @@ impl App {
 
         match result {
             Ok(outcome) => {
+                let outcome = *outcome;
                 self.saved_hashes
                     .insert(id, storage::bookmark_hash(&outcome.bookmark));
                 if outcome.merged_from_disk {

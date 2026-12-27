@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{Duration, SecondsFormat, Utc};
+use fractional_index::FractionalIndex as Pos;
 
 use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, Kind};
 use crate::store::Library;
@@ -15,6 +16,12 @@ where
 {
     let mut library = Library::new();
     let now = Utc::now();
+    let mut position_cursor = Pos::default();
+    let mut next_position = || {
+        let position = position_cursor.clone();
+        position_cursor = Pos::new_after(&position);
+        position
+    };
 
     library.push_ready(Bookmark {
         id: uuid::Uuid::nil(),
@@ -30,8 +37,10 @@ where
         preview_hash: None,
         tags: vec![String::from("internet"), String::from("history")],
         favorite: true,
+        position: next_position(),
         created_at: timestamp(now - Duration::hours(2)),
         updated_at: timestamp(now - Duration::hours(2)),
+        position_updated_at: timestamp(now - Duration::hours(2)),
         published_at: Some(String::from("2006-03-21T20:50:14Z")),
         meta: None,
         stats: Some(String::from(
@@ -64,8 +73,10 @@ where
             String::from("color"),
         ],
         favorite: true,
+        position: next_position(),
         created_at: timestamp(now - Duration::hours(7)),
         updated_at: timestamp(now - Duration::hours(7)),
+        position_updated_at: timestamp(now - Duration::hours(7)),
         published_at: None,
         meta: None,
         stats: None,
@@ -96,8 +107,10 @@ where
             String::from("calm"),
         ],
         favorite: false,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(1)),
         updated_at: timestamp(now - Duration::days(1)),
+        position_updated_at: timestamp(now - Duration::days(1)),
         published_at: None,
         meta: None,
         stats: None,
@@ -130,8 +143,10 @@ where
             String::from("to-read"),
         ],
         favorite: false,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(2)),
         updated_at: timestamp(now - Duration::days(2)),
+        position_updated_at: timestamp(now - Duration::days(2)),
         published_at: None,
         meta: Some(String::from("Fantasy · Webtoon")),
         stats: Some(String::from("Weekly · Ongoing")),
@@ -162,8 +177,10 @@ where
         preview_hash: None,
         tags: vec![String::from("manga"), String::from("adventure")],
         favorite: false,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(3)),
         updated_at: timestamp(now - Duration::days(3)),
+        position_updated_at: timestamp(now - Duration::days(3)),
         published_at: None,
         meta: Some(String::from("Adventure · Ongoing")),
         stats: Some(String::from("1,147 chapters")),
@@ -191,8 +208,10 @@ where
         preview_hash: None,
         tags: vec![String::from("music"), String::from("classic")],
         favorite: false,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(2) - Duration::hours(4)),
         updated_at: timestamp(now - Duration::days(2) - Duration::hours(4)),
+        position_updated_at: timestamp(now - Duration::days(2) - Duration::hours(4)),
         published_at: None,
         meta: None,
         stats: Some(String::from("3:33")),
@@ -224,8 +243,10 @@ where
             String::from("reading"),
         ],
         favorite: true,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(4)),
         updated_at: timestamp(now - Duration::days(4)),
+        position_updated_at: timestamp(now - Duration::days(4)),
         published_at: None,
         meta: None,
         stats: Some(String::from("6 min read")),
@@ -255,8 +276,10 @@ where
             String::from("iced"),
         ],
         favorite: false,
+        position: next_position(),
         created_at: timestamp(now - Duration::days(5)),
         updated_at: timestamp(now - Duration::days(5)),
+        position_updated_at: timestamp(now - Duration::days(5)),
         published_at: None,
         meta: None,
         stats: None,

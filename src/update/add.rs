@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use fractional_index::FractionalIndex as Pos;
 use iced::Task;
 use iced::widget::{Id, operation};
 use uuid::Uuid;
@@ -20,6 +21,7 @@ pub(crate) enum AddFormMessage {
     UrlChanged(String),
     TitleChanged(String),
     TagsChanged(String),
+    PositionChanged(String),
     AddTag(String),
     Open,
     OpenEdit(Uuid),
@@ -55,6 +57,13 @@ impl App {
             AddFormMessage::TagsChanged(value) => {
                 if let Some(form) = self.add_form.as_mut() {
                     form.tags_input = value;
+                }
+                self.clear_notice_for_add_form();
+                Task::none()
+            }
+            AddFormMessage::PositionChanged(value) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.position_input = value;
                 }
                 self.clear_notice_for_add_form();
                 Task::none()
@@ -96,6 +105,7 @@ impl App {
                     };
                     form.title_input = bookmark.title.clone();
                     form.tags_input = bookmark.tags.join(", ");
+                    form.position_input = bookmark.position.to_string();
                     form.favorite = bookmark.favorite;
                     self.add_form = Some(form);
                     self.search_open = false;
@@ -156,14 +166,32 @@ impl App {
         let editing = form.editing;
         let image = form.image.clone();
         let url_input = form.url_input.trim().to_string();
+        let position_input = form.position_input.trim().to_string();
 
+        let position = match parse_position(&position_input) {
+            Ok(position) => position,
+            Err(message) => {
+                self.notice = Some(Notice::AddForm(message));
+                return Task::none();
+            }
+        };
         if image.is_none() && !url_input.is_empty() && !self.confirm_duplicate(&url_input, editing)
         {
             return Task::none();
         }
 
         if let Some(id) = editing {
-            return self.submit_edit(id, title, tags, favorite, image, url_input);
+            return self.submit_edit(
+                id,
+                EditInput {
+                    title,
+                    tags,
+                    favorite,
+                    position,
+                    modal_image: image,
+                    url_input,
+                },
+            );
         }
 
         let bookmark = if let Some(path) = image {
@@ -192,6 +220,9 @@ impl App {
         }
         self.library.set_tags(id, tags);
         self.library.set_favorite(id, favorite);
+        if let Some(position) = position {
+            self.library.set_position(id, position);
+        }
 
         self.close_add_modal();
         self.trash_open = false;
@@ -210,15 +241,15 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn submit_edit(
-        &mut self,
-        id: Uuid,
-        title: String,
-        tags: Vec<String>,
-        favorite: bool,
-        modal_image: Option<PathBuf>,
-        url_input: String,
-    ) -> Task<Message> {
+    fn submit_edit(&mut self, id: Uuid, input: EditInput) -> Task<Message> {
+        let EditInput {
+            title,
+            tags,
+            favorite,
+            position,
+            modal_image,
+            url_input,
+        } = input;
         let Some(original) = self.library.find(id).cloned() else {
             self.close_add_modal();
             return Task::none();
@@ -287,6 +318,11 @@ impl App {
         }
         self.library.set_tags(id, tags);
         self.library.set_favorite(id, favorite);
+        if let Some(position) = position
+            && position != original.position
+        {
+            self.library.set_position(id, position);
+        }
         self.close_add_modal();
 
         if source_changed {
@@ -416,4 +452,36 @@ impl App {
             }
         }
     }
+}
+
+struct EditInput {
+    title: String,
+    tags: Vec<String>,
+    favorite: bool,
+    position: Option<Pos>,
+    modal_image: Option<PathBuf>,
+    url_input: String,
+}
+
+fn parse_position(input: &str) -> Result<Option<Pos>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let valid_hex = input.len().is_multiple_of(2)
+        && input
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid_hex {
+        return Err(String::from(
+            "Position must be a lowercase hex fractional index ending in 80 (for example 80, 7f80, or 8180).",
+        ));
+    }
+    Pos::from_string(input)
+        .map(Some)
+        .map_err(|_| {
+            String::from(
+                "Position must be a lowercase hex fractional index ending in 80 (for example 80, 7f80, or 8180).",
+            )
+        })
 }

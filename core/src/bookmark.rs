@@ -2,16 +2,21 @@
 
 use std::collections::BTreeMap;
 
+use fractional_index::FractionalIndex as Pos;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 /// Item schema version written by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 fn default_schema_version() -> u32 {
     // Files written before schema versioning was introduced are version 1.
     1
+}
+
+fn default_position() -> Pos {
+    Pos::default()
 }
 
 /// Outcome of the most recent background metadata fetch.
@@ -141,11 +146,17 @@ pub struct Bookmark {
     /// Starred for later.
     #[serde(default)]
     pub favorite: bool,
+    /// Manual ordering key. Smaller keys sort first.
+    #[serde(default = "default_position", with = "fractional_index::stringify")]
+    pub position: Pos,
     /// RFC 3339 creation timestamp.
     pub created_at: String,
-    /// RFC 3339 last-modified timestamp used for conflict resolution.
+    /// RFC 3339 last-modified timestamp for non-position fields.
     #[serde(default)]
     pub updated_at: String,
+    /// RFC 3339 last-modified timestamp for the manual position only.
+    #[serde(default)]
+    pub position_updated_at: String,
     /// RFC 3339 publication timestamp, when known.
     #[serde(default)]
     pub published_at: Option<String>,

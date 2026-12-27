@@ -54,6 +54,7 @@ impl App {
     }
 
     pub(crate) fn handle_select_view(&mut self, view: View) -> Task<Message> {
+        self.clear_drag();
         self.view = view;
         self.trash_open = false;
         self.show_settings = false;
@@ -66,6 +67,7 @@ impl App {
     }
 
     pub(crate) fn handle_open_trash(&mut self) -> Task<Message> {
+        self.clear_drag();
         self.trash_open = true;
         self.show_settings = false;
         self.clear_non_sidebar_notice();
@@ -368,6 +370,7 @@ impl App {
         self.paths = switched.paths;
         self.settings = switched.settings;
         self.library = switched.library;
+        self.clear_drag();
         self.trash = switched.trash;
         self.saved_hashes = self
             .library
@@ -408,8 +411,9 @@ impl App {
                 Notice::SettingsSuccess(format!("Library is now {}.", self.paths.library.display()))
             }
         });
+        let repair = self.repair_loaded_positions();
         self.invalidate_visible();
-        Task::batch(self.queue_library_loads())
+        Task::batch([repair, Task::batch(self.queue_library_loads())])
     }
 }
 

@@ -11,7 +11,7 @@ use iced::{Center, Color, ContentFit, Element, Length, Theme, Widget};
 use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind};
-use crate::core::query::View;
+use crate::core::query::{Sort, View};
 use crate::style;
 use crate::views::{bounded_text, kind_badge, pad, tooltip_box};
 use crate::widgets::{Icon, icon, kind_icon, spinner};
@@ -37,6 +37,8 @@ pub(crate) struct CardDependency {
     auto_previews: bool,
     hovered: bool,
     pending_delete: bool,
+    drag_enabled: bool,
+    drag_over: bool,
 }
 
 impl CardDependency {
@@ -54,6 +56,8 @@ impl CardDependency {
             auto_previews: app.settings.auto_previews,
             hovered: app.hovered_card == Some(id),
             pending_delete: app.pending_delete == Some(id),
+            drag_enabled: app.sort == Sort::Custom && !bookmark.is_read_only(),
+            drag_over: app.drag_over == Some(id),
         }
     }
 
@@ -80,8 +84,10 @@ impl Hash for CardDependency {
         bookmark.preview_hash.hash(state);
         bookmark.tags.hash(state);
         bookmark.favorite.hash(state);
+        bookmark.position.as_bytes().hash(state);
         bookmark.created_at.hash(state);
         bookmark.updated_at.hash(state);
+        bookmark.position_updated_at.hash(state);
         bookmark.published_at.hash(state);
         bookmark.meta.hash(state);
         bookmark.stats.hash(state);
@@ -119,6 +125,8 @@ impl Hash for CardDependency {
         self.auto_previews.hash(state);
         self.hovered.hash(state);
         self.pending_delete.hash(state);
+        self.drag_enabled.hash(state);
+        self.drag_over.hash(state);
     }
 }
 
@@ -196,7 +204,7 @@ impl CardDependency {
                 .width(Length::Fill)
                 .height(CARD_HEIGHT)
                 .clip(true)
-                .style(style::card(kind))
+                .style(style::card(kind, self.drag_over))
                 .boxed()
         };
 
@@ -260,7 +268,7 @@ impl CardDependency {
         .width(Length::Fill)
         .height(CARD_HEIGHT)
         .clip(true)
-        .style(style::card(kind))
+        .style(style::card(kind, self.drag_over))
         .boxed()
     }
 
@@ -893,9 +901,16 @@ impl CardDependency {
         .padding([6, 11])
         .style(style::secondary_button);
 
-        let mut footer = row![star_item, edit_item, delete_item]
-            .spacing(4)
-            .align_y(Center);
+        let mut footer = row![].spacing(4).align_y(Center);
+        if self.drag_enabled {
+            footer = footer.push(
+                mouse_area(container(icon(Icon::GripVertical, 16.0, t.text_muted)).padding([4, 6]))
+                    .on_press(Message::DragStart(id))
+                    .interaction(iced::mouse::Interaction::Grab)
+                    .boxed(),
+            );
+        }
+        footer = footer.push(star_item).push(edit_item).push(delete_item);
         if bookmark.kind == Kind::Tweet {
             let stats = self
                 .tweet_stats()

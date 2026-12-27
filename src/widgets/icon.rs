@@ -46,6 +46,7 @@ pub enum Icon {
     Eye,
     Pencil,
     RotateCcw,
+    GripVertical,
 }
 
 pub(crate) fn kind_icon(kind: Kind) -> Icon {
@@ -100,6 +101,7 @@ pub(crate) fn icon<M: 'static>(kind: Icon, size: f32, color: Color) -> Element<'
         Icon::Eye => lucide::eye::<Theme>(),
         Icon::Pencil => lucide::pencil::<Theme>(),
         Icon::RotateCcw => lucide::rotate_ccw::<Theme>(),
+        Icon::GripVertical => lucide::grip_vertical::<Theme>(),
     };
 
     glyph.size(size).line_height(1.0).color(color).boxed()
