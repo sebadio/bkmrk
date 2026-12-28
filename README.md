@@ -108,7 +108,7 @@ An unknown value after `type:` or `is:` is treated as an impossible filter and s
 4. **A–Z** — title, case-insensitive.
 5. **Type** — grouped in the order Tweets, Images, Manga, Videos, Articles, Links, then alphabetically by title within each kind.
 
-The view, search, and sort choice reset when the app restarts; the theme, sidebar state, and automatic previews setting persist.
+The view, search, and sort choice reset when the app restarts; the theme, sidebar state, automatic previews setting, and restricted-content setting persist.
 
 ### Adding bookmarks
 
@@ -126,7 +126,7 @@ If both the Link is blank and no image is selected, the dialog reports “Paste 
 
 ### Editing and card actions
 
-Each card's footer has, from left to right:
+Each card has a **Grip** drag handle in its top-left corner, and its footer has, from left to right:
 
 - **Grip** — drag handle shown in Custom sort (hidden on read-only cards): press and drag onto another card to reorder, then release the mouse button; releasing outside a card or pressing Esc cancels the move. A floating copy of the card follows the pointer while the original stays in place, and the card under the pointer is highlighted as the drop target. Dragging works within the currently built feed window, so there is no auto-scroll.
 - **Star** — toggle favorite immediately.
@@ -148,6 +148,8 @@ While a thumbnail or preview is loading, cards show an animated eight-dot spinne
 
 Tagging a bookmark `+18` or `18+` (case-insensitive) marks it as restricted. Restricted cards stay veiled behind a blurred cover (or a large kind icon if no image is loaded), with a **+18** badge and **Hover to reveal** hint. Moving the pointer over the card reveals the full image and card contents; moving away blurs it again.
 
+The **Hide +18 in All bookmarks** setting in Settings removes restricted bookmarks from the **All bookmarks** view while keeping the active sort order. It is off by default. Restricted bookmarks still appear in Favorites, type views, and tag views, and searching for `+18` (or `18+`, `#+18`, `tag:+18`) in All bookmarks shows them again.
+
 This is visual privacy convenience only, not access control: the data is still stored in plain text in the bookmark's `<uuid>.json` file, and any card can be revealed by hovering.
 
 ## Settings
@@ -156,6 +158,7 @@ Open **Settings** from the sidebar. The **Back to bookmarks** button or `Esc` re
 
 - **Theme** — switch between the default **bkmrk Midnight** palette and every built-in iced theme: Light, Dark, Dracula, Nord, Solarized Light/Dark, Gruvbox Light/Dark, Catppuccin Latte/Frappé/Macchiato/Mocha, Tokyo Night / Tokyo Night Storm / Tokyo Night Light, Kanagawa Wave/Dragon/Lotus, Moonfly, Nightfly, Oxocarbon, and Ferra (23 themes total). Changes apply immediately and are saved to `settings.json`; an unknown saved theme falls back to bkmrk Midnight. Before overwriting a valid `settings.json`, bkmrk keeps the previous version as `settings.json.bak`.
 - **Previews** — the **Automatic previews** switch controls background metadata enrichment and remote thumbnail/image downloads. It defaults to on for new and existing installations; turning it off pauses automatic fetches on startup, add, restore, source edits, and visible-card image loading, and cancels pending background work. Local images and already-cached preview images still appear. The switch is saved as `auto_previews` in `settings.json`; manual **Refresh preview** in the Edit modal remains available when it is off.
+- **Content visibility** — the **Hide +18 in All bookmarks** switch hides bookmarks tagged `+18` or `18+` from the All bookmarks view unless the search explicitly mentions `+18` or `18+`. It defaults to off, is saved as `hide_restricted_in_all` in `settings.json`, and does not affect Favorites, type views, or tag views. The All bookmarks sidebar count reflects the hidden setting.
 - **Library folder** — shows the active library folder, the folder that should be synced with Syncthing, and a **Change folder…** button. If the chosen folder is empty of bkmrk items, the current library is copied there and the app switches. If it already contains a library, a dialog asks whether to **Open existing** (switch without touching the current folder) or **Move current library here** (merge current bookmarks into the target without replacing its items, copy missing media, then switch). The old folder is left untouched; nested or overlapping folder choices are rejected.
 - **Starter bookmarks** — shows how many of the eight starter entries remain and lets you **Remove N sample bookmarks** in one click, with no confirmation. Only entries flagged as starters are moved to Trash; your own bookmarks are untouched. Restore them from Trash or use **Empty trash** to delete them permanently. Unused bundled sample artwork stays in `media/` until a later launch's cleanup, after the 7-day grace period.
 - **Sidebar collapse** is a toolbar/sidebar control, not a Settings row; its state is saved in the config `settings.json`.
@@ -190,7 +193,7 @@ On macOS and Windows, `dirs` uses the platform equivalents (Application Support 
 - **`trash/<uuid>.json`** — removed bookmarks, using the same item JSON format with no wrapper file or delete marker. Deleting moves the original item JSON unchanged from `items/` into `trash/`; restoring moves it back. Permanent deletion removes only the trash file, and media cleanup then applies its normal 7-day grace period. Trash entries are synced with the rest of the library.
 - **`media/<sha256>.<ext>`** — local images copied from disk and starter artwork, content-addressed so identical images deduplicate and filenames do not invite sync conflicts. The bookmark stores a library-relative path such as `media/<sha256>.png`.
 - **`<sha256>.<ext>` (cache)** — fetched remote preview images, also content-addressed. The bookmark's `preview_hash` stores the cache filename; on launch bkmrk uses the cached file when present, or refetches if the cache file is missing or corrupt.
-- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, the `auto_previews` switch, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults (`auto_previews` defaults to `true`). If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
+- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, the `auto_previews` switch, the `hide_restricted_in_all` switch, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults (`auto_previews` defaults to `true`; `hide_restricted_in_all` defaults to `false`). If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
 - **Config `state.json`** — a generated `device_id` and the last cache/media cleanup timestamps.
 - **Legacy `library.json`** — the old single-library file is ignored and left untouched; it is not imported automatically.
 

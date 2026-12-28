@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::bookmark::{Bookmark, Kind};
+use crate::bookmark::{Bookmark, Kind, is_restricted_tag};
 
 /// Which slice of the library is on screen.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,11 +88,32 @@ pub fn select<'a>(
     search: &str,
     sort: Sort,
 ) -> Vec<&'a Bookmark> {
+    select_with_options(bookmarks, view, search, sort, false)
+}
+
+/// Like [`select`], with optional filtering for the All bookmarks view.
+///
+/// When `hide_restricted_in_all` is set, bookmarks tagged `+18` or `18+` are
+/// omitted from [`View::All`] unless the search explicitly mentions the
+/// restricted tag. Other views and sort orders are unaffected.
+pub fn select_with_options<'a>(
+    bookmarks: &'a [Bookmark],
+    view: &View,
+    search: &str,
+    sort: Sort,
+    hide_restricted_in_all: bool,
+) -> Vec<&'a Bookmark> {
     let terms = parse_search(search);
+    let hide_restricted = hide_restricted_in_all
+        && matches!(view, View::All)
+        && !search_mentions_restricted_tag(&terms);
 
     let mut visible: Vec<&Bookmark> = bookmarks
         .iter()
         .filter(|bookmark| matches_view(bookmark, view))
+        .filter(|bookmark| {
+            !hide_restricted || !bookmark.tags.iter().any(|tag| is_restricted_tag(tag))
+        })
         .filter(|bookmark| matches_search(bookmark, &terms))
         .collect();
 
@@ -251,6 +272,15 @@ fn parse_search(search: &str) -> Vec<Term> {
             }
         })
         .collect()
+}
+
+fn search_mentions_restricted_tag(terms: &[Term]) -> bool {
+    terms.iter().any(|term| match term {
+        Term::Text(value) | Term::Phrase(value) | Term::Tag(value) => {
+            value == "+18" || value == "18+"
+        }
+        _ => false,
+    })
 }
 
 fn matches_search(bookmark: &Bookmark, terms: &[Term]) -> bool {
@@ -553,6 +583,85 @@ mod tests {
                 ("Alpha Link", Kind::Link),
             ]
         );
+    }
+
+    #[test]
+    fn hiding_restricted_only_filters_all_view_until_restricted_is_searched() {
+        let mut library = library();
+        let restricted = library.add_url("https://example.com/restricted").unwrap();
+        library.set_tags(
+            restricted.id,
+            vec![String::from("design"), String::from("+18")],
+        );
+        library.toggle_favorite(restricted.id);
+        let restricted_alt = library
+            .add_url("https://example.com/restricted-alt")
+            .unwrap();
+        library.set_tags(restricted_alt.id, vec![String::from("18+")]);
+
+        let all = select_with_options(&library.bookmarks, &View::All, "", Sort::Title, true);
+        let titles: Vec<&str> = all.iter().map(|bookmark| bookmark.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["A Quiet Software", "Post by @jack"],
+            "restricted bookmarks stay hidden while ordering still applies"
+        );
+
+        for (query, expected_id) in [
+            ("+18", restricted.id),
+            ("#+18", restricted.id),
+            ("tag:+18", restricted.id),
+            ("18+", restricted_alt.id),
+            ("\"18+\"", restricted_alt.id),
+        ] {
+            let visible =
+                select_with_options(&library.bookmarks, &View::All, query, Sort::Title, true);
+            assert!(
+                visible.iter().any(|bookmark| bookmark.id == expected_id),
+                "{query}"
+            );
+        }
+
+        let combined = select_with_options(
+            &library.bookmarks,
+            &View::All,
+            "design +18",
+            Sort::Title,
+            true,
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].id, restricted.id);
+
+        let favorites =
+            select_with_options(&library.bookmarks, &View::Favorites, "", Sort::Title, true);
+        assert_eq!(favorites.len(), 2);
+        assert!(
+            favorites
+                .iter()
+                .any(|bookmark| bookmark.id == restricted.id)
+        );
+
+        let tag = select_with_options(
+            &library.bookmarks,
+            &View::Tag(String::from("design")),
+            "",
+            Sort::Title,
+            true,
+        );
+        assert_eq!(tag.len(), 2);
+        assert!(tag.iter().any(|bookmark| bookmark.id == restricted.id));
+
+        let kind = select_with_options(
+            &library.bookmarks,
+            &View::Kind(restricted.kind),
+            "",
+            Sort::Title,
+            true,
+        );
+        assert!(kind.iter().any(|bookmark| bookmark.id == restricted.id));
+
+        let unrestricted = select(&library.bookmarks, &View::All, "", Sort::Title);
+        assert_eq!(unrestricted.len(), 4, "default behavior stays unchanged");
     }
 
     #[test]

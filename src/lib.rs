@@ -29,7 +29,7 @@ use iced_fonts::LUCIDE_FONT_BYTES;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData};
+use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData, is_restricted_tag};
 use crate::core::query::{self, Sort, View};
 use crate::core::store::Library;
 use crate::storage::Settings;
@@ -477,11 +477,16 @@ impl App {
 
     pub(crate) fn sync_visible(&mut self) {
         if self.visible_dirty {
-            self.visible_ids =
-                query::select(&self.library.bookmarks, &self.view, &self.search, self.sort)
-                    .into_iter()
-                    .map(|bookmark| bookmark.id)
-                    .collect();
+            self.visible_ids = query::select_with_options(
+                &self.library.bookmarks,
+                &self.view,
+                &self.search,
+                self.sort,
+                self.settings.hide_restricted_in_all,
+            )
+            .into_iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
             self.visible_dirty = false;
         }
     }
@@ -674,8 +679,7 @@ pub(crate) fn apply_tag_suggestion(input: &str, suggestion: &str) -> String {
 }
 
 pub(crate) fn has_restricted_tag(tags: &[String]) -> bool {
-    tags.iter()
-        .any(|tag| tag.eq_ignore_ascii_case("+18") || tag.eq_ignore_ascii_case("18+"))
+    tags.iter().any(|tag| is_restricted_tag(tag))
 }
 
 pub(crate) fn compact_url(url: &str) -> String {
@@ -858,6 +862,24 @@ mod tests {
         assert!(!app.images.contains_key(&app.visible_ids[0]));
         assert_eq!(app.hovered_card, None);
         assert_eq!(app.pending_delete, Some(pending_id));
+    }
+
+    #[test]
+    fn library_folder_open_failure_shows_settings_error() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::LibraryFolderOpened(
+            Err(String::from("no file manager available")),
+        )));
+
+        match app.notice.as_ref() {
+            Some(Notice::SettingsError(message)) => {
+                assert!(message.contains("Couldn't open the library folder"));
+                assert!(message.contains("no file manager available"));
+            }
+            other => panic!("expected a settings error notice, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1221,6 +1243,51 @@ mod tests {
             Some(ImageSlot::Loading)
         ));
         assert!(app.image_versions.contains_key(&remote.id));
+    }
+
+    #[test]
+    fn hiding_restricted_bookmarks_persists_and_keeps_search_exception() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.config_dir).unwrap();
+        assert!(!app.settings.hide_restricted_in_all);
+
+        let normal = app.library.add_url("https://example.com/normal").unwrap();
+        let restricted = app
+            .library
+            .add_url("https://example.com/restricted")
+            .unwrap();
+        app.library
+            .set_tags(restricted.id, vec![String::from("+18")]);
+        app.invalidate_visible();
+        app.sync_visible();
+        assert_eq!(app.visible_ids.len(), 2);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleHideRestricted(
+            true,
+        )));
+        assert!(app.settings.hide_restricted_in_all);
+        assert!(
+            storage::load_settings(&app.paths)
+                .unwrap()
+                .hide_restricted_in_all
+        );
+        assert_eq!(app.visible_ids, vec![normal.id]);
+
+        let _ = app.dispatch(Message::Search(SearchMessage::Changed(String::from("+18"))));
+        assert!(app.visible_ids.contains(&restricted.id));
+
+        let _ = app.dispatch(Message::SelectView(View::Tag(String::from("+18"))));
+        assert_eq!(app.visible_ids, vec![restricted.id]);
+        assert!(app.settings.hide_restricted_in_all);
     }
 
     #[test]

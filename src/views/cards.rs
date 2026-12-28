@@ -5,7 +5,8 @@ use std::hash::{Hash, Hasher};
 use iced::widget::text::{Ellipsis, Wrapping};
 use iced::widget::tooltip::Position as TooltipPosition;
 use iced::widget::{
-    button, column, container, image, mouse_area, rich_text, row, space, span, stack, text, tooltip,
+    button, column, container, image, mouse_area, pin, rich_text, row, space, span, stack, text,
+    tooltip,
 };
 use iced::{Center, Color, ContentFit, Element, Length, Theme, Widget};
 use uuid::Uuid;
@@ -180,6 +181,19 @@ impl CardDependency {
                     } else {
                         self.video_preview()
                     };
+                    let preview: Element<'static, Message> = if self.drag_enabled {
+                        let height = if kind == Kind::Image {
+                            IMAGE_PREVIEW_HEIGHT
+                        } else {
+                            VIDEO_PREVIEW_HEIGHT
+                        };
+                        stack![preview, pin(self.drag_handle(true)).x(8.0).y(8.0),]
+                            .width(Length::Fill)
+                            .height(Length::Fixed(height))
+                            .boxed()
+                    } else {
+                        preview
+                    };
                     column![
                         container(preview)
                             .width(Length::Fill)
@@ -276,21 +290,19 @@ impl CardDependency {
         let t = self.tones;
         let bookmark = &self.bookmark;
         let kind = bookmark.kind;
-        let mut meta = row![
-            kind_badge(t, kind),
-            bounded_text(
-                shorten(&bookmark.site, 24),
-                12.0,
-                1.2,
-                1,
-                t.text_muted,
-                Length::Fill,
-                false,
-            ),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Length::Fill);
+        let mut meta = row![].spacing(8).align_y(Center).width(Length::Fill);
+        if self.drag_enabled {
+            meta = meta.push(self.drag_handle(false));
+        }
+        meta = meta.push(kind_badge(t, kind)).push(bounded_text(
+            shorten(&bookmark.site, 24),
+            12.0,
+            1.2,
+            1,
+            t.text_muted,
+            Length::Fill,
+            false,
+        ));
 
         let show_preview_status = !matches!(kind, Kind::Image | Kind::Video);
         if bookmark.is_read_only() {
@@ -412,10 +424,14 @@ impl CardDependency {
         }
         trailing = trailing.push(kind_badge(t, Kind::Tweet));
 
-        let header = row![avatar, identity, trailing]
-            .spacing(8)
-            .align_y(Center)
-            .width(Length::Fill);
+        let mut header = row![].spacing(8).align_y(Center).width(Length::Fill);
+        if self.drag_enabled {
+            header = header.push(self.drag_handle(false));
+        }
+        header = header
+            .push(avatar.boxed())
+            .push(identity.boxed())
+            .push(trailing.boxed());
 
         let mut main = column![header]
             .spacing(8)
@@ -902,14 +918,6 @@ impl CardDependency {
         .style(style::secondary_button);
 
         let mut footer = row![].spacing(4).align_y(Center);
-        if self.drag_enabled {
-            footer = footer.push(
-                mouse_area(container(icon(Icon::GripVertical, 16.0, t.text_muted)).padding([4, 6]))
-                    .on_press(Message::DragStart(id))
-                    .interaction(iced::mouse::Interaction::Grab)
-                    .boxed(),
-            );
-        }
         footer = footer.push(star_item).push(edit_item).push(delete_item);
         if bookmark.kind == Kind::Tweet {
             let stats = self
@@ -931,6 +939,20 @@ impl CardDependency {
             .push(open_button.boxed())
             .align_y(Center)
             .width(Length::Fill)
+            .boxed()
+    }
+
+    fn drag_handle(&self, overlay: bool) -> Element<'static, Message> {
+        let t = self.tones;
+        let grip = container(icon(Icon::GripVertical, 16.0, t.text_muted)).padding([4, 6]);
+        let grip: Element<'static, Message> = if overlay {
+            grip.style(style::pill(t.bg.scale_alpha(0.82))).boxed()
+        } else {
+            grip.boxed()
+        };
+        mouse_area(grip)
+            .on_press(Message::DragStart(self.bookmark.id))
+            .interaction(iced::mouse::Interaction::Grab)
             .boxed()
     }
 

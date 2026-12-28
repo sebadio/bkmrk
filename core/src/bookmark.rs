@@ -13,6 +13,11 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Placeholder description saved for X posts until a tweet preview fills it in.
 pub const TWEET_FALLBACK_DESCRIPTION: &str = "Open on X to view this post.";
 
+/// Whether a tag marks a bookmark as age-restricted (`+18` or `18+`).
+pub fn is_restricted_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("+18") || tag.eq_ignore_ascii_case("18+")
+}
+
 fn default_schema_version() -> u32 {
     // Files written before schema versioning was introduced are version 1.
     1

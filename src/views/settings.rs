@@ -42,7 +42,7 @@ impl App {
         let header = row![
             column![
                 text("Settings").size(30).font(bold()).color(t.text),
-                text("Appearance, previews, and library housekeeping.")
+                text("Appearance, previews, visibility, and library housekeeping.")
                     .size(13)
                     .color(t.text_muted),
             ]
@@ -138,6 +138,49 @@ impl App {
         .width(Length::Fill)
         .style(style::panel);
 
+        let content_section = container(
+            column![
+                row![
+                    icon(Icon::Eye, 18.0, t.accent),
+                    column![
+                        text("Content visibility").size(18).font(bold()).color(t.text),
+                        text("Control which bookmarks appear in the default view.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                    space::horizontal(),
+                    text("Hide +18 in All bookmarks")
+                        .size(12)
+                        .font(bold())
+                        .color(t.text_soft),
+                    toggler(self.settings.hide_restricted_in_all)
+                        .on_toggle(SettingsMessage::ToggleHideRestricted)
+                        .size(22.0)
+                        .text_size(13.0)
+                        .spacing(10.0)
+                        .style(style::toggler_style),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                text(if self.settings.hide_restricted_in_all {
+                    "Bookmarks tagged +18 or 18+ are hidden from All bookmarks. They still appear in Favorites, type views, and tag views, and searching for +18 shows them again."
+                } else {
+                    "Bookmarks tagged +18 or 18+ stay visible in All bookmarks behind their hover-to-reveal cover."
+                })
+                .size(12)
+                .line_height(1.4)
+                .color(t.text_soft)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
         let mut folder_body = column![
             text(
                 "Your bookmark records, Trash, and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
@@ -156,6 +199,17 @@ impl App {
             .align_y(Center)
             .width(Length::Fill),
             row![
+                button(
+                    row![
+                        icon(Icon::ExternalLink, 14.0, t.accent),
+                        text("Open folder").size(13).font(bold()).color(t.accent),
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .on_press(SettingsMessage::OpenLibraryFolder)
+                .padding([9, 14])
+                .style(style::secondary_button),
                 button(
                     row![
                         icon(Icon::HardDrive, 14.0, t.accent),
@@ -350,6 +404,7 @@ impl App {
             column![
                 theme_section,
                 preview_section,
+                content_section,
                 folder_section,
                 starter_section
             ]

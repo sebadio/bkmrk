@@ -4,7 +4,7 @@ use iced::widget::tooltip::Position as TooltipPosition;
 use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Color, Element, Font, Length, Padding, Widget};
 
-use crate::core::bookmark::Kind;
+use crate::core::bookmark::{Kind, is_restricted_tag};
 use crate::core::query::{View, tag_counts};
 use crate::style;
 use crate::views::{pad, tooltip_box};
@@ -17,6 +17,15 @@ impl App {
         let collapsed = self.sidebar_collapsed;
         let on_library = !self.show_settings;
         let total = self.library.bookmarks.len();
+        let all_total = if self.settings.hide_restricted_in_all {
+            self.library
+                .bookmarks
+                .iter()
+                .filter(|bookmark| !bookmark.tags.iter().any(|tag| is_restricted_tag(tag)))
+                .count()
+        } else {
+            total
+        };
         let favorites = self
             .library
             .bookmarks
@@ -35,7 +44,7 @@ impl App {
                 t,
                 String::from("All bookmarks"),
                 Icon::LayoutGrid,
-                Some(total),
+                Some(all_total),
                 t.accent,
                 on_library && !self.trash_open && matches!(self.view, View::All),
                 Message::SelectView(View::All),
@@ -84,7 +93,7 @@ impl App {
                 t,
                 String::from("All bookmarks"),
                 Icon::LayoutGrid,
-                Some(total),
+                Some(all_total),
                 t.accent,
                 on_library && !self.trash_open && matches!(self.view, View::All),
                 Message::SelectView(View::All),

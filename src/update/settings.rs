@@ -15,9 +15,12 @@ pub(crate) enum SettingsMessage {
     Close,
     ToggleSidebar,
     ToggleAutoPreviews(bool),
+    ToggleHideRestricted(bool),
     SetTheme(usize),
     PickLibraryFolder,
     LibraryFolderPicked(Option<PathBuf>),
+    OpenLibraryFolder,
+    LibraryFolderOpened(Result<(), String>),
     RemoveStarterBookmarks,
 }
 
@@ -56,6 +59,16 @@ impl App {
                     self.pause_automatic_previews();
                     Task::none()
                 }
+            }
+            SettingsMessage::ToggleHideRestricted(enabled) => {
+                if self.settings.hide_restricted_in_all == enabled {
+                    return Task::none();
+                }
+                self.settings.hide_restricted_in_all = enabled;
+                self.clear_drag();
+                self.persist_settings();
+                self.invalidate_visible();
+                Task::none()
             }
             SettingsMessage::SetTheme(index) => {
                 if index < self.themes.len() {
@@ -97,6 +110,29 @@ impl App {
                 }
             }
             SettingsMessage::LibraryFolderPicked(None) => Task::none(),
+            SettingsMessage::OpenLibraryFolder => {
+                self.clear_settings_notice();
+                let library = self.paths.library.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || open::that(&library))
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map_err(|error| error.to_string())
+                    },
+                    SettingsMessage::LibraryFolderOpened,
+                )
+                .map(Message::Settings)
+            }
+            SettingsMessage::LibraryFolderOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "couldn't open library folder");
+                    self.notice = Some(Notice::SettingsError(format!(
+                        "Couldn't open the library folder: {error}"
+                    )));
+                }
+                Task::none()
+            }
             SettingsMessage::RemoveStarterBookmarks => self.handle_remove_starter_bookmarks(),
         }
     }

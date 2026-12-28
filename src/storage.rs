@@ -119,6 +119,9 @@ pub struct Settings {
     /// Whether metadata and remote preview images are fetched automatically.
     #[serde(default = "default_auto_previews")]
     pub auto_previews: bool,
+    /// Whether bookmarks tagged `+18` or `18+` are hidden in All bookmarks.
+    #[serde(default)]
+    pub hide_restricted_in_all: bool,
     /// Optional total-size cap for the remote preview cache. `None` keeps the
     /// strict remove-unreferenced policy; `Some` retains unreferenced entries
     /// and trims the least-recently-used files once the cap is exceeded.
@@ -142,6 +145,7 @@ impl Default for Settings {
             sidebar_collapsed: false,
             library_path: None,
             auto_previews: true,
+            hide_restricted_in_all: false,
             cache_max_bytes: None,
             media_max_bytes: None,
         }
@@ -1578,16 +1582,18 @@ mod tests {
         assert!(!settings.sidebar_collapsed);
         assert_eq!(settings.library_path, None);
         assert!(settings.auto_previews);
+        assert!(!settings.hide_restricted_in_all);
         assert_eq!(settings.cache_max_bytes, None);
         assert_eq!(settings.media_max_bytes, None);
         let policy = CleanupPolicy::from_settings(&settings);
         assert_eq!(policy.cache_max_bytes, None);
         assert_eq!(policy.media_max_bytes, None);
         let capped: Settings = serde_json::from_str(
-            r#"{"theme":"Light","auto_previews":false,"cache_max_bytes":2048,"media_max_bytes":4096}"#,
+            r#"{"theme":"Light","auto_previews":false,"hide_restricted_in_all":true,"cache_max_bytes":2048,"media_max_bytes":4096}"#,
         )
         .unwrap();
         assert!(!capped.auto_previews);
+        assert!(capped.hide_restricted_in_all);
         let policy = CleanupPolicy::from_settings(&capped);
         assert_eq!(policy.cache_max_bytes, Some(2048));
         assert_eq!(policy.media_max_bytes, Some(4096));
@@ -1609,6 +1615,12 @@ mod tests {
             load_settings(&paths).unwrap().library_path,
             Some(paths.library.clone())
         );
+        let saved = Settings {
+            hide_restricted_in_all: true,
+            ..Settings::default()
+        };
+        save_settings(&paths, &saved).unwrap();
+        assert!(load_settings(&paths).unwrap().hide_restricted_in_all);
 
         let state = load_or_create_state(&paths).unwrap();
         assert!(!state.device_id.is_empty());
