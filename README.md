@@ -74,7 +74,7 @@ The sidebar has:
 - **All bookmarks**, **Favorites**, and **Trash**, with counts.
 - **Types**: Tweets, Images, Manga, Videos, Articles, and Links, each with a count.
 - **Tags**: every tag with its count, ordered by most-used and then alphabetically. Clicking a tag filters the feed; clicking a tag chip on a card does the same.
-- A **Settings** button at the bottom and a library footer showing total bookmarks, autosave status, and any storage error.
+- A **Settings** button at the bottom and a library footer showing total bookmarks, autosave status, and any storage error. When an update is available, being installed, or waiting for a restart, a compact update badge appears above **Settings** and opens the Updates section.
 
 Trashed bookmarks are excluded from the feed, search, tags, favorites, type counts, and the total bookmark count. The **Trash** view lists them newest-first by file modification time and provides **Restore**, **Delete forever** (two-click confirmation), and **Empty trash** (two-click confirmation) actions. Trash entries are not purged automatically; they stay until you restore them or delete them permanently.
 
@@ -108,7 +108,7 @@ An unknown value after `type:` or `is:` is treated as an impossible filter and s
 4. **A–Z** — title, case-insensitive.
 5. **Type** — grouped in the order Tweets, Images, Manga, Videos, Articles, Links, then alphabetically by title within each kind.
 
-The view, search, and sort choice reset when the app restarts; the theme, sidebar state, automatic previews setting, and restricted-content setting persist.
+The view, search, and sort choice reset when the app restarts; the theme, sidebar state, automatic previews setting, restricted-content setting, and automatic update-check setting persist.
 
 ### Adding bookmarks
 
@@ -159,6 +159,7 @@ Open **Settings** from the sidebar. The **Back to bookmarks** button or `Esc` re
 - **Theme** — switch between the default **bkmrk Midnight** palette and every built-in iced theme: Light, Dark, Dracula, Nord, Solarized Light/Dark, Gruvbox Light/Dark, Catppuccin Latte/Frappé/Macchiato/Mocha, Tokyo Night / Tokyo Night Storm / Tokyo Night Light, Kanagawa Wave/Dragon/Lotus, Moonfly, Nightfly, Oxocarbon, and Ferra (23 themes total). Changes apply immediately and are saved to `settings.json`; an unknown saved theme falls back to bkmrk Midnight. Before overwriting a valid `settings.json`, bkmrk keeps the previous version as `settings.json.bak`.
 - **Previews** — the **Automatic previews** switch controls background metadata enrichment and remote thumbnail/image downloads. It defaults to on for new and existing installations; turning it off pauses automatic fetches on startup, add, restore, source edits, and visible-card image loading, and cancels pending background work. Local images and already-cached preview images still appear. The switch is saved as `auto_previews` in `settings.json`; manual **Refresh preview** in the Edit modal remains available when it is off.
 - **Content visibility** — the **Hide +18 in All bookmarks** switch hides bookmarks tagged `+18` or `18+` from the All bookmarks view unless the search explicitly mentions `+18` or `18+`. It defaults to off, is saved as `hide_restricted_in_all` in `settings.json`, and does not affect Favorites, type views, or tag views. The All bookmarks sidebar count reflects the hidden setting.
+- **Updates** — the **Check for updates automatically** switch controls whether bkmrk asks GitHub Releases for a newer version at startup. It defaults to on for new and existing installations and is saved as `check_for_updates` in `settings.json`; older settings files without the field keep the default. Checking only reads release metadata and never downloads or installs anything. Use **Check now** to check on demand, then **Install update** to download the platform archive, verify its embedded zipsign signature against the public key built into bkmrk, and replace the binary. After installation, bkmrk offers **Restart to apply** and relaunches itself with the same arguments. Turning automatic checks off clears pending check results and hides install controls until checks are turned back on. In-app updates are disabled on macOS and for Cargo builds or package-manager installs; the section explains why instead of offering an install action.
 - **Library folder** — shows the active library folder, the folder that should be synced with Syncthing, and a **Change folder…** button. If the chosen folder is empty of bkmrk items, the current library is copied there and the app switches. If it already contains a library, a dialog asks whether to **Open existing** (switch without touching the current folder) or **Move current library here** (merge current bookmarks into the target without replacing its items, copy missing media, then switch). The old folder is left untouched; nested or overlapping folder choices are rejected.
 - **Starter bookmarks** — shows how many of the eight starter entries remain and lets you **Remove N sample bookmarks** in one click, with no confirmation. Only entries flagged as starters are moved to Trash; your own bookmarks are untouched. Restore them from Trash or use **Empty trash** to delete them permanently. Unused bundled sample artwork stays in `media/` until a later launch's cleanup, after the 7-day grace period.
 - **Sidebar collapse** is a toolbar/sidebar control, not a Settings row; its state is saved in the config `settings.json`.
@@ -193,7 +194,7 @@ On macOS and Windows, `dirs` uses the platform equivalents (Application Support 
 - **`trash/<uuid>.json`** — removed bookmarks, using the same item JSON format with no wrapper file or delete marker. Deleting moves the original item JSON unchanged from `items/` into `trash/`; restoring moves it back. Permanent deletion removes only the trash file, and media cleanup then applies its normal 7-day grace period. Trash entries are synced with the rest of the library.
 - **`media/<sha256>.<ext>`** — local images copied from disk and starter artwork, content-addressed so identical images deduplicate and filenames do not invite sync conflicts. The bookmark stores a library-relative path such as `media/<sha256>.png`.
 - **`<sha256>.<ext>` (cache)** — fetched remote preview images, also content-addressed. The bookmark's `preview_hash` stores the cache filename; on launch bkmrk uses the cached file when present, or refetches if the cache file is missing or corrupt.
-- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, the `auto_previews` switch, the `hide_restricted_in_all` switch, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults (`auto_previews` defaults to `true`; `hide_restricted_in_all` defaults to `false`). If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
+- **Config `settings.json`** — selected theme name, sidebar collapsed state, the chosen library path, the `auto_previews` switch, the `hide_restricted_in_all` switch, the `check_for_updates` switch, and optional `cache_max_bytes` / `media_max_bytes` total-size caps for startup cleanup. Missing fields fall back to defaults (`auto_previews` defaults to `true`; `hide_restricted_in_all` defaults to `false`; `check_for_updates` defaults to `true`, so settings files from older versions keep automatic checks enabled). If `settings.json` cannot be parsed, bkmrk tries `settings.json.bak` before falling back to defaults and shows which source was used in the sidebar notice, so a custom library path is not silently lost. Before a valid `settings.json` is overwritten, its previous contents are copied to `settings.json.bak`.
 - **Config `state.json`** — a generated `device_id` and the last cache/media cleanup timestamps.
 - **Legacy `library.json`** — the old single-library file is ignored and left untouched; it is not imported automatically.
 
@@ -222,6 +223,7 @@ The current item schema version is **2**. Existing files without `schema_version
 
 - Local images and your library never leave your machine unless you choose to sync the library folder with another device using Syncthing.
 - To build previews, bkmrk makes direct outbound HTTP/HTTPS requests to: the bookmarked page (HTML metadata), the image/thumbnail host, and for X/Twitter posts the third-party public endpoint `https://api.fxtwitter.com/status/<id>`. If FxTwitter returns a non-200 status or an unparseable response, bkmrk falls back to parsing the post page's HTML metadata. Those sites can see your IP address and request metadata as with any normal browser request.
+- When automatic update checks are enabled, bkmrk reads the public GitHub Releases metadata for `sebadio/bkmrk` at startup using GitHub's unauthenticated API; this can be rate-limited on shared networks. It does not download or install an update until you click **Install update**. That action downloads the matching Linux or Windows archive from GitHub, verifies its zipsign signature with the public key embedded from `packaging/zipsign.pub` before extraction or replacement, and reports failures without changing the running binary. In-app update checks and installs are disabled on macOS and for Cargo builds or package-manager installs.
 - If the shared HTTP client cannot be constructed, bkmrk shows a storage note at startup and disables background metadata enrichment instead of panicking; local images and stored data still work.
 - There is no telemetry, analytics, account system, built-in sync service, or bundled web server.
 - Failures and panics are written to rolling log files in the cache folder (`bkmrk.log.<date>`, up to 7 days); panics also print to stderr through the default panic hook, and normal UI storage errors still appear in the sidebar.
@@ -238,6 +240,7 @@ The current item schema version is **2**. Existing files without `schema_version
 - **Wrong theme/state:** delete config `settings.json` (and `settings.json.bak`) while the app is closed to return to bkmrk Midnight with an expanded sidebar and the default library path. The library is unaffected. If only `settings.json` is corrupt, bkmrk restores `settings.json.bak` and notes that in the sidebar.
 - **Library folder error:** check the path shown in Settings; nested or overlapping folders are rejected, and switching fails without changing the saved path if copying/merging fails.
 - **Autosave error:** the sidebar footer shows the error; check that the library folder (or config folder for settings) is writable and the disk is not full. Saves run in the background while preserving edit order; if another process changed an item file, autosave merges with the disk copy and reports the merge in the footer.
+- **Update check or install fails:** offline connections, GitHub rate limits, missing assets, bad signatures, and read-only install folders are reported in Settings without crashing bkmrk or replacing the binary. Try again later, check that the install folder is writable, or update using the method that installed bkmrk. macOS and Cargo/package-manager installs intentionally do not offer in-app updates.
 - **App crashed or closed unexpectedly:** check the newest `bkmrk.log.<date>` in the cache folder for panic diagnostics. If a corrupt item was found on launch, look for the quarantined `<uuid>.json.invalid` file in `items/` and repair or remove it by hand. If bkmrk says another instance is running, close that window or remove a stale `bkmrk.lock` from the config folder after confirming its PID is gone.
 
 ## Known limits
@@ -251,6 +254,7 @@ The current item schema version is **2**. Existing files without `schema_version
 - A card shows at most three tag chips (with `+N` for the rest), and a bookmark stores at most eight tags.
 - The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Remote preview images are loaded lazily for that same window. Drag reordering works on the visible cards with a non-interactive floating card copy following the pointer and without auto-scroll. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
 - `+18`/`18+` cards are blurred as a visual convenience only; they are still stored in plain text in the bookmark JSON files.
+- In-app updates are available only for standalone Linux tarball installs (including `~/.local/bin/bkmrk`) and Windows portable or Inno Setup installs. macOS bundles, Cargo builds/installs, and package-manager installs must be updated through their original method.
 
 ## Project layout
 
@@ -262,7 +266,9 @@ The current item schema version is **2**. Existing files without `schema_version
 - `core/src/preview.rs` — Open Graph/HTML and FxTwitter JSON parsing.
 - `core/src/store.rs` — in-memory bookmark operations, preview metadata application, and deterministic conflict merge.
 - `src/storage.rs` — `dirs`-based config/cache/library paths, per-item atomic JSON storage, synced Trash/restore, content-addressed media/cache, conflict resolution, folder switching, cleanup, and settings/state files.
+- `src/update/updater.rs` — off-thread GitHub update checks, install-type detection, zipsign-verified self-update installation, and restart handling.
 - `src/loader.rs` — reqwest HTTP client, cache-aware image loading, image decoding/resizing/blurring, image and folder pickers.
+- `packaging/zipsign.pub` — zipsign public verifying key embedded in the app and used by the release workflow to verify signed Linux and Windows archives.
 - `src/feed_window.rs` — pure virtualized feed row-window, scroll-clamping, spacer, and visible-ID geometry.
 - `src/cli.rs` — headless `bkmrk add <url>` command, duplicate check, help text, and exit codes.
 - `src/style.rs` / `src/theme.rs` — theme-aware styles and the palette catalog.
@@ -277,3 +283,7 @@ cargo build
 ```
 
 The interface is built on iced's `master` branch and uses Lucide icons from `iced_fonts`.
+
+## Releases and signing
+
+Pushing a `v*` tag whose version matches `Cargo.toml` runs the release workflow. After the Linux and Windows artifacts are built, the publish job installs pinned `zipsign` 0.2.1, decodes the `ZIPSIGN_PRIVATE_KEY` repository secret into a temporary key file in `$RUNNER_TEMP` (removed on exit), signs `bkmrk-x86_64-unknown-linux-gnu.tar.gz` and `bkmrk-x86_64-pc-windows-msvc.zip` in place while preserving their filenames, verifies both against `packaging/zipsign.pub`, and then generates `SHA256SUMS`. Signing or verification failure fails the release before upload. The job updates an existing release in place when re-run, so a partially completed tag can be republished without recreating the release. The embedded public key and the app's update verification use the same `packaging/zipsign.pub`.

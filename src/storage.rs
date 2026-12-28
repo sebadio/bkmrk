@@ -122,6 +122,9 @@ pub struct Settings {
     /// Whether bookmarks tagged `+18` or `18+` are hidden in All bookmarks.
     #[serde(default)]
     pub hide_restricted_in_all: bool,
+    /// Whether bkmrk checks GitHub for app updates.
+    #[serde(default = "default_check_for_updates")]
+    pub check_for_updates: bool,
     /// Optional total-size cap for the remote preview cache. `None` keeps the
     /// strict remove-unreferenced policy; `Some` retains unreferenced entries
     /// and trims the least-recently-used files once the cap is exceeded.
@@ -137,6 +140,10 @@ fn default_auto_previews() -> bool {
     true
 }
 
+fn default_check_for_updates() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -146,6 +153,7 @@ impl Default for Settings {
             library_path: None,
             auto_previews: true,
             hide_restricted_in_all: false,
+            check_for_updates: true,
             cache_max_bytes: None,
             media_max_bytes: None,
         }
@@ -1583,6 +1591,7 @@ mod tests {
         assert_eq!(settings.library_path, None);
         assert!(settings.auto_previews);
         assert!(!settings.hide_restricted_in_all);
+        assert!(settings.check_for_updates);
         assert_eq!(settings.cache_max_bytes, None);
         assert_eq!(settings.media_max_bytes, None);
         let policy = CleanupPolicy::from_settings(&settings);
@@ -1597,6 +1606,21 @@ mod tests {
         let policy = CleanupPolicy::from_settings(&capped);
         assert_eq!(policy.cache_max_bytes, Some(2048));
         assert_eq!(policy.media_max_bytes, Some(4096));
+    }
+
+    #[test]
+    fn update_checks_default_on_and_can_be_disabled() {
+        let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert!(old_settings.check_for_updates);
+
+        let disabled: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","check_for_updates":false}"#).unwrap();
+        assert!(!disabled.check_for_updates);
+        assert!(Settings::default().check_for_updates);
+
+        let (_dir, paths) = temp_paths();
+        save_settings(&paths, &disabled).unwrap();
+        assert!(!load_settings(&paths).unwrap().check_for_updates);
     }
 
     #[test]

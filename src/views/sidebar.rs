@@ -237,6 +237,20 @@ impl App {
                     .width(Length::Fill)
                     .direction(style::scroll_direction())
                     .style(style::scrollable_style),
+                if let Some(label) = self.update_sidebar_badge() {
+                    tooltip(
+                        button(icon(Icon::RotateCcw, 17.0, t.accent))
+                            .on_press(Message::Settings(crate::update::SettingsMessage::Toggle))
+                            .padding([7, 6])
+                            .style(style::nav_button(t.accent, false)),
+                        tooltip_box(String::from(label), t),
+                    )
+                    .position(TooltipPosition::Right)
+                    .gap(8)
+                    .boxed()
+                } else {
+                    space().width(0).boxed()
+                },
                 nav_item_collapsed(
                     t,
                     String::from("Settings"),
@@ -276,7 +290,28 @@ impl App {
                 self.show_settings,
                 Message::Settings(crate::update::SettingsMessage::Toggle),
             ))
-            .padding(pad(0.0, 10.0, 0.0, 0.0));
+            .padding(pad(0.0, 10.0, 0.0, 0.0))
+            .boxed();
+
+            let mut footer = column![].spacing(8).width(Length::Fill);
+            if let Some(label) = self.update_sidebar_badge() {
+                footer = footer.push(
+                    button(
+                        row![
+                            icon(Icon::RotateCcw, 13.0, t.accent),
+                            text(label).size(12).font(bold()).color(t.accent),
+                        ]
+                        .spacing(7)
+                        .align_y(Center),
+                    )
+                    .on_press(Message::Settings(crate::update::SettingsMessage::Toggle))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(style::nav_button(t.accent, false))
+                    .boxed(),
+                );
+            }
+            footer = footer.push(settings_item);
 
             column![
                 brand,
@@ -286,7 +321,7 @@ impl App {
                     .width(Length::Fill)
                     .direction(style::scroll_direction())
                     .style(style::scrollable_style),
-                settings_item,
+                footer,
             ]
             .height(Length::Fill)
             .width(Length::Fill)

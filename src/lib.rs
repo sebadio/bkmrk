@@ -35,7 +35,7 @@ use crate::core::store::Library;
 use crate::storage::Settings;
 use crate::update::{
     AddFormMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage, StartupData,
-    SwitchedLibrary,
+    SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
 };
 
 pub(crate) const CARD_HEIGHT: f32 = 396.0;
@@ -233,6 +233,7 @@ pub(crate) enum Message {
     AddForm(AddFormMessage),
     Search(SearchMessage),
     Settings(SettingsMessage),
+    Update(UpdateMessage),
     LibrarySwitch(LibrarySwitchMessage),
     LibrarySwitched(Result<Box<SwitchedLibrary>, String>),
     SelectView(View),
@@ -328,6 +329,9 @@ pub(crate) struct App {
     pub(crate) themes: Vec<Theme>,
     pub(crate) theme_index: usize,
     pub(crate) settings: Settings,
+    pub(crate) update_support: UpdateSupport,
+    pub(crate) update_state: UpdateState,
+    pub(crate) update_check_seq: u64,
     pub(crate) show_settings: bool,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) library_switch: Option<PathBuf>,
@@ -381,6 +385,9 @@ impl App {
             themes,
             theme_index,
             settings,
+            update_support: update::current_install_support(),
+            update_state: UpdateState::Idle,
+            update_check_seq: 0,
             show_settings: false,
             sidebar_collapsed,
             library_switch: None,

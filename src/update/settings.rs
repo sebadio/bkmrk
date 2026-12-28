@@ -16,6 +16,10 @@ pub(crate) enum SettingsMessage {
     ToggleSidebar,
     ToggleAutoPreviews(bool),
     ToggleHideRestricted(bool),
+    ToggleUpdateChecks(bool),
+    CheckForUpdates,
+    InstallUpdate,
+    RestartToApply,
     SetTheme(usize),
     PickLibraryFolder,
     LibraryFolderPicked(Option<PathBuf>),
@@ -70,6 +74,10 @@ impl App {
                 self.invalidate_visible();
                 Task::none()
             }
+            SettingsMessage::ToggleUpdateChecks(enabled) => self.set_update_checks_enabled(enabled),
+            SettingsMessage::CheckForUpdates => self.start_update_check(),
+            SettingsMessage::InstallUpdate => self.install_available_update(),
+            SettingsMessage::RestartToApply => self.restart_to_apply(),
             SettingsMessage::SetTheme(index) => {
                 if index < self.themes.len() {
                     self.theme_index = index;

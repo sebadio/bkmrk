@@ -8,12 +8,14 @@ mod library;
 mod search;
 mod settings;
 mod startup;
+mod updater;
 
 pub(crate) use add::AddFormMessage;
 pub(crate) use library::{LibrarySwitchMessage, SwitchedLibrary};
 pub(crate) use search::SearchMessage;
 pub(crate) use settings::SettingsMessage;
 pub(crate) use startup::{StartupData, load_startup};
+pub(crate) use updater::{UpdateMessage, UpdateState, UpdateSupport, current_install_support};
 
 use iced::Task;
 
@@ -30,6 +32,7 @@ impl App {
                 | Message::BookmarkSaved { .. }
                 | Message::FeedScrolled { .. }
                 | Message::FeedResized { .. }
+                | Message::Update(_)
         );
         if !background_message {
             if !matches!(&message, Message::Delete(_)) {
@@ -48,6 +51,7 @@ impl App {
             Message::AddForm(message) => self.handle_add_form(message),
             Message::Search(message) => self.handle_search(message),
             Message::Settings(message) => self.handle_settings(message),
+            Message::Update(message) => self.handle_update(message),
             Message::LibrarySwitch(message) => self.handle_library_switch(message),
             Message::LibrarySwitched(result) => self.handle_library_switched(result),
             Message::SelectView(view) => self.handle_select_view(view),

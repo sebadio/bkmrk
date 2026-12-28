@@ -96,7 +96,12 @@ impl App {
                     (!data.notes.is_empty()).then(|| Notice::Sidebar(data.notes.join(" ")));
                 let repair = self.repair_loaded_positions();
                 self.invalidate_visible();
-                Task::batch([repair, Task::batch(self.queue_library_loads())])
+                let update_check = self.maybe_start_update_check();
+                Task::batch([
+                    repair,
+                    Task::batch(self.queue_library_loads()),
+                    update_check,
+                ])
             }
             Err(error) => {
                 tracing::warn!(error = %error, "startup library load failed");

@@ -266,21 +266,47 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Install minisign
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Install zipsign
+        run: cargo install --locked --version 0.2.1 zipsign
+      - name: Sign and verify downloads
+        shell: bash
+        env:
+          ZIPSIGN_PRIVATE_KEY: ${{ secrets.ZIPSIGN_PRIVATE_KEY }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
-      - name: Create checksums and sign downloads
+          set -euo pipefail
+          if [ -z "${ZIPSIGN_PRIVATE_KEY:-}" ]; then
+            echo "Missing ZIPSIGN_PRIVATE_KEY secret" >&2
+            exit 1
+          fi
+          test -f packaging/zipsign.pub
+          linux_archive=dist/bkmrk-x86_64-unknown-linux-gnu.tar.gz
+          windows_zip=dist/bkmrk-x86_64-pc-windows-msvc.zip
+          test -f "$linux_archive"
+          test -f "$windows_zip"
+          key="$RUNNER_TEMP/zipsign.key"
+          umask 077
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ZIPSIGN_PRIVATE_KEY" | tr -d '\r\n' | base64 --decode > "$key"
+          chmod 600 "$key"
+          test "$(wc -c < "$key")" -eq 64
+          zipsign sign tar "$linux_archive" "$key"
+          zipsign sign zip "$windows_zip" "$key"
+          zipsign verify tar "$linux_archive" packaging/zipsign.pub
+          zipsign verify zip "$windows_zip" packaging/zipsign.pub
+      - name: Generate checksums
         shell: bash
         env:
           APP_VERSION: ${{ needs.checks.outputs.version }}
-          MINISIGN_SECRET_KEY: ${{ secrets.UPDATER_MINISIGN_SECRET_KEY }}
         run: |
           set -euo pipefail
           cd dist
@@ -294,17 +320,7 @@ jobs:
             exit 1
           fi
           sha256sum "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
-          if [ -z "${MINISIGN_SECRET_KEY:-}" ]; then
-            echo "Missing UPDATER_MINISIGN_SECRET_KEY secret" >&2
-            exit 1
-          fi
-          key="$RUNNER_TEMP/minisign.key"
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          chmod 600 "$key"
-          trap 'rm -f "$key"' EXIT
-          for file in "${files[@]}" SHA256SUMS; do
-            minisign -S -W -s "$key" -m "$file" -x "$file.minisig"
-          done
+          test -s SHA256SUMS
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}

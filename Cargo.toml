@@ -18,6 +18,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 fractional_index = { workspace = true }
+self_update = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -39,7 +40,7 @@ resolver = "3"
 members = ["core"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 
 [workspace.dependencies]
@@ -85,3 +86,13 @@ chrono = { version = "0.4", default-features = false, features = [
     "serde",
 ] }
 fractional_index = "2.0.2"
+self_update = { version = "1.3", default-features = false, features = [
+    "ureq",
+    "rustls",
+    "github",
+    "archive-tar",
+    "compression-tar-gz",
+    "archive-zip",
+    "compression-zip-deflate",
+    "signatures",
+] }

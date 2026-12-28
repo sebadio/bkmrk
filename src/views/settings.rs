@@ -10,7 +10,7 @@ use crate::style;
 use crate::theme;
 use crate::update::{LibrarySwitchMessage, SettingsMessage};
 use crate::views::{button_content, pad};
-use crate::widgets::{Icon, icon};
+use crate::widgets::{Icon, icon, spinner};
 use crate::{App, CONTROL_HEIGHT, MODAL_WIDTH, bold, shorten};
 
 impl App {
@@ -42,7 +42,7 @@ impl App {
         let header = row![
             column![
                 text("Settings").size(30).font(bold()).color(t.text),
-                text("Appearance, previews, visibility, and library housekeeping.")
+                text("Appearance, previews, visibility, updates, and library housekeeping.")
                     .size(13)
                     .color(t.text_muted),
             ]
@@ -173,6 +173,30 @@ impl App {
                 .line_height(1.4)
                 .color(t.text_soft)
                 .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
+        let update_section = container(
+            column![
+                row![
+                    icon(Icon::RotateCcw, 18.0, t.accent),
+                    column![
+                        text("Updates").size(18).font(bold()).color(t.text),
+                        text("Check GitHub releases and install signed updates.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                self.update_settings_body(),
             ]
             .spacing(12)
             .width(Length::Fill),
@@ -405,6 +429,7 @@ impl App {
                 theme_section,
                 preview_section,
                 content_section,
+                update_section,
                 folder_section,
                 starter_section
             ]
@@ -427,6 +452,162 @@ impl App {
         .height(Length::Fill)
         .padding(pad(24.0, 28.0, 0.0, 28.0))
         .boxed()
+    }
+
+    fn update_settings_body(&self) -> Element<'_, SettingsMessage> {
+        use crate::update::{UpdateState, UpdateSupport};
+
+        let t = self.tones();
+        if self.update_support != UpdateSupport::Supported {
+            return text(self.update_support.reason())
+                .size(12)
+                .line_height(1.4)
+                .color(t.text_soft)
+                .width(Length::Fill)
+                .boxed();
+        }
+
+        let toggle = row![
+            text("Check for updates automatically")
+                .size(12)
+                .font(bold())
+                .color(t.text_soft),
+            space::horizontal(),
+            toggler(self.settings.check_for_updates)
+                .on_toggle(SettingsMessage::ToggleUpdateChecks)
+                .size(22.0)
+                .text_size(13.0)
+                .spacing(10.0)
+                .style(style::toggler_style),
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let mut body = column![
+            text("bkmrk checks GitHub releases when it starts. Nothing is downloaded or installed until you choose to install an update.")
+                .size(12)
+                .line_height(1.4)
+                .color(t.text_soft)
+                .width(Length::Fill),
+            toggle,
+        ]
+        .spacing(12)
+        .width(Length::Fill);
+
+        if !self.settings.check_for_updates
+            && !matches!(
+                self.update_state,
+                UpdateState::Installing { .. } | UpdateState::Installed { .. }
+            )
+        {
+            body = body.push(
+                text("Update checks are off. Turn them on to check GitHub for a newer release.")
+                    .size(12)
+                    .line_height(1.4)
+                    .color(t.text_soft)
+                    .width(Length::Fill)
+                    .boxed(),
+            );
+            return body.boxed();
+        }
+
+        let second_button = |label: &'static str, message: SettingsMessage, primary: bool| {
+            let color = if primary { t.on_accent } else { t.text };
+            let button = button(text(label).size(13).font(bold()).color(color))
+                .on_press(message)
+                .padding([9, 14]);
+            if primary {
+                button.style(style::primary_button).boxed()
+            } else {
+                button.style(style::secondary_button).boxed()
+            }
+        };
+
+        let status: Element<'_, SettingsMessage> = match &self.update_state {
+            UpdateState::Idle => row![
+                space::horizontal(),
+                second_button("Check now", SettingsMessage::CheckForUpdates, false),
+            ]
+            .width(Length::Fill)
+            .boxed(),
+            UpdateState::Checking => row![
+                spinner(16.0, t.accent),
+                status_text("Checking for updates…", t)
+            ]
+            .spacing(9)
+            .align_y(Center)
+            .width(Length::Fill)
+            .boxed(),
+            UpdateState::UpToDate => row![
+                icon(Icon::CircleCheck, 14.0, t.success),
+                status_text("bkmrk is up to date.", t),
+                space::horizontal(),
+                second_button("Check again", SettingsMessage::CheckForUpdates, false),
+            ]
+            .spacing(9)
+            .align_y(Center)
+            .width(Length::Fill)
+            .boxed(),
+            UpdateState::Available { version, error } => {
+                let mut column = column![
+                    row![
+                        icon(Icon::CircleAlert, 14.0, t.accent),
+                        status_text(&format!("bkmrk {version} is available."), t),
+                        space::horizontal(),
+                        second_button("Install update", SettingsMessage::InstallUpdate, true),
+                    ]
+                    .spacing(9)
+                    .align_y(Center)
+                    .width(Length::Fill)
+                ]
+                .spacing(8)
+                .width(Length::Fill);
+                if let Some(error) = error {
+                    column = column.push(error_text(error, t));
+                }
+                column.boxed()
+            }
+            UpdateState::Installing { version } => row![
+                spinner(16.0, t.accent),
+                status_text(&format!("Installing bkmrk {version}…"), t),
+            ]
+            .spacing(9)
+            .align_y(Center)
+            .width(Length::Fill)
+            .boxed(),
+            UpdateState::Installed { version, error } => {
+                let mut column = column![
+                    row![
+                        icon(Icon::CircleCheck, 14.0, t.success),
+                        status_text(&format!("bkmrk {version} was installed."), t),
+                        space::horizontal(),
+                        second_button("Restart to apply", SettingsMessage::RestartToApply, true,),
+                    ]
+                    .spacing(9)
+                    .align_y(Center)
+                    .width(Length::Fill)
+                ]
+                .spacing(8)
+                .width(Length::Fill);
+                if let Some(error) = error {
+                    column = column.push(error_text(error, t));
+                }
+                column.boxed()
+            }
+            UpdateState::CheckFailed(message) => row![
+                icon(Icon::CircleAlert, 14.0, t.danger),
+                status_text(message, t),
+                space::horizontal(),
+                second_button("Try again", SettingsMessage::CheckForUpdates, false),
+            ]
+            .spacing(9)
+            .align_y(Center)
+            .width(Length::Fill)
+            .boxed(),
+        };
+
+        body.push(status).boxed()
     }
 
     pub(crate) fn theme_card<'a>(
@@ -576,4 +757,21 @@ impl App {
         .capture_scroll(true)
         .boxed()
     }
+}
+
+fn status_text(value: &str, t: style::Tones) -> Element<'static, SettingsMessage> {
+    text(value.to_string())
+        .size(12)
+        .font(bold())
+        .color(t.text)
+        .boxed()
+}
+
+fn error_text(value: &str, t: style::Tones) -> Element<'static, SettingsMessage> {
+    text(value.to_string())
+        .size(12)
+        .line_height(1.4)
+        .color(t.danger)
+        .width(Length::Fill)
+        .boxed()
 }
