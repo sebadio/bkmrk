@@ -10,6 +10,29 @@ use uuid::Uuid;
 
 use crate::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, EnrichStatus, Kind, PreviewData};
 use crate::classify::{self, AddError, humanize_slug};
+use crate::netscape::NetscapeEntry;
+
+/// Counts from planning a Netscape bookmark HTML import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    /// New bookmarks prepared for saving.
+    pub imported: usize,
+    /// Links already present in the library.
+    pub duplicates_existing: usize,
+    /// Repeated links within the imported file.
+    pub duplicates_in_file: usize,
+    /// Links that were blank, malformed, or had no `HREF`.
+    pub invalid: usize,
+    /// Unsupported schemes keyed by lower-case scheme name.
+    pub unsupported: BTreeMap<String, usize>,
+}
+
+impl ImportSummary {
+    /// Total duplicate links skipped.
+    pub fn duplicates(&self) -> usize {
+        self.duplicates_existing + self.duplicates_in_file
+    }
+}
 
 /// The whole saved library.
 #[derive(Debug, Clone, Default)]
@@ -62,6 +85,92 @@ impl Library {
         };
         self.bookmarks.push(bookmark.clone());
         Ok(bookmark)
+    }
+
+    /// Prepare an import from parsed Netscape bookmark HTML without mutating
+    /// this library. The returned bookmarks are positioned after all existing
+    /// items in source order and are ready to persist before committing.
+    pub fn plan_netscape_import(
+        &self,
+        entries: &[NetscapeEntry],
+        missing_href: usize,
+    ) -> (Vec<Bookmark>, ImportSummary) {
+        let mut staging = self.clone();
+        let mut summary = ImportSummary {
+            invalid: missing_href,
+            ..ImportSummary::default()
+        };
+        let original_len = self.bookmarks.len();
+
+        for entry in entries {
+            if let Some(scheme) = unsupported_scheme(&entry.url) {
+                *summary.unsupported.entry(scheme).or_default() += 1;
+                continue;
+            }
+            let parsed = match classify::classify(&entry.url) {
+                Ok(parsed) => parsed,
+                Err(AddError::UnsupportedScheme) => {
+                    let scheme = url::Url::parse(entry.url.trim())
+                        .map(|url| url.scheme().to_ascii_lowercase())
+                        .unwrap_or_else(|_| String::from("unknown"));
+                    *summary.unsupported.entry(scheme).or_default() += 1;
+                    continue;
+                }
+                Err(_) => {
+                    summary.invalid += 1;
+                    continue;
+                }
+            };
+
+            if self.duplicate_of_canonical(&parsed.url, None).is_some() {
+                summary.duplicates_existing += 1;
+                continue;
+            }
+            if staging.duplicate_of_canonical(&parsed.url, None).is_some() {
+                summary.duplicates_in_file += 1;
+                continue;
+            }
+
+            let bookmark = match staging.add_url(&entry.url) {
+                Ok(bookmark) => bookmark,
+                Err(_) => {
+                    summary.invalid += 1;
+                    continue;
+                }
+            };
+            let title = entry.title.trim();
+            if !title.is_empty() {
+                staging.set_title(bookmark.id, title);
+            }
+            let tags = folder_tags(&entry.folders);
+            if !tags.is_empty() {
+                staging.set_tags(bookmark.id, tags);
+            }
+        }
+
+        let last_position = self
+            .bookmarks
+            .iter()
+            .max_by(|left, right| {
+                left.position
+                    .cmp(&right.position)
+                    .then_with(|| left.id.cmp(&right.id))
+            })
+            .map(|bookmark| bookmark.position.clone());
+        let mut cursor = last_position;
+        for bookmark in staging.bookmarks.iter_mut().skip(original_len) {
+            let position = match &cursor {
+                Some(previous) => Pos::new_after(previous),
+                None => Pos::default(),
+            };
+            bookmark.position = position.clone();
+            bookmark.position_updated_at = bookmark.updated_at.clone();
+            cursor = Some(position);
+        }
+
+        let imported = staging.bookmarks[original_len..].to_vec();
+        summary.imported = imported.len();
+        (imported, summary)
     }
 
     /// Save a photo already stored in the library's media folder as an image bookmark.
@@ -772,6 +881,46 @@ fn position_between(above: Option<&Pos>, below: Option<&Pos>) -> Option<Pos> {
     }
 }
 
+fn unsupported_scheme(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let colon = trimmed.find(':')?;
+    let prefix = &trimmed[..colon];
+    if prefix.is_empty()
+        || prefix.contains('.')
+        || prefix.len() == 1
+        || prefix.eq_ignore_ascii_case("localhost")
+        || !prefix.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+    {
+        return None;
+    }
+    let scheme = prefix.to_ascii_lowercase();
+    (scheme != "http" && scheme != "https").then_some(scheme)
+}
+
+fn folder_tags(folders: &[String]) -> Vec<String> {
+    folders
+        .iter()
+        .enumerate()
+        .filter(|(index, name)| !(*index == 0 && is_browser_root_folder(name)))
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+fn is_browser_root_folder(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bookmarks bar"
+            | "bookmarks toolbar"
+            | "bookmarks menu"
+            | "other bookmarks"
+            | "mobile bookmarks"
+            | "favorites bar"
+            | "favorites"
+    )
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -833,6 +982,107 @@ mod tests {
             library.duplicate_of("ftp://example.com/file", None),
             Err(AddError::UnsupportedScheme)
         );
+    }
+
+    #[test]
+    fn netscape_import_plans_titles_tags_duplicates_and_order() {
+        let mut library = Library::new();
+        let existing = library
+            .add_url("https://example.com/existing?utm_source=mail")
+            .unwrap();
+
+        let entries = vec![
+            NetscapeEntry {
+                url: String::from("https://example.com/existing?fbclid=1"),
+                title: String::from("Already here"),
+                folders: vec![String::from("Bookmarks bar")],
+            },
+            NetscapeEntry {
+                url: String::from("file:///tmp/local.html"),
+                title: String::from("Local file"),
+                folders: vec![String::from("Bookmarks bar")],
+            },
+            NetscapeEntry {
+                url: String::from("javascript:alert(1)"),
+                title: String::from("Bookmarklet"),
+                folders: vec![String::from("Bookmarks bar")],
+            },
+            NetscapeEntry {
+                url: String::from("not a url at all"),
+                title: String::from("Bad"),
+                folders: vec![String::from("Bookmarks bar")],
+            },
+            NetscapeEntry {
+                url: String::from("https://example.com/first?utm_medium=test#frag"),
+                title: String::from("  First  "),
+                folders: vec![
+                    String::from("Bookmarks bar"),
+                    String::from("Home Stuff"),
+                    String::from("Nested"),
+                ],
+            },
+            NetscapeEntry {
+                url: String::from("https://example.com/first"),
+                title: String::from("Repeated in file"),
+                folders: vec![String::from("Bookmarks bar")],
+            },
+            NetscapeEntry {
+                url: String::from("https://example.com/second"),
+                title: String::new(),
+                folders: vec![String::from("Other bookmarks")],
+            },
+            NetscapeEntry {
+                url: String::from("https://example.com/third"),
+                title: String::from("Third"),
+                folders: vec![
+                    String::from("Bookmarks bar"),
+                    String::from("One"),
+                    String::from("Two"),
+                    String::from("Three"),
+                    String::from("Four"),
+                    String::from("Five"),
+                    String::from("Six"),
+                    String::from("Seven"),
+                    String::from("Eight"),
+                    String::from("Nine"),
+                ],
+            },
+        ];
+
+        let (bookmarks, summary) = library.plan_netscape_import(&entries, 2);
+        assert_eq!(summary.imported, 3);
+        assert_eq!(summary.duplicates_existing, 1);
+        assert_eq!(summary.duplicates(), 2);
+        assert_eq!(summary.duplicates_in_file, 1);
+        assert_eq!(summary.invalid, 3);
+        assert_eq!(summary.unsupported.get("file"), Some(&1));
+        assert_eq!(summary.unsupported.get("javascript"), Some(&1));
+        assert_eq!(bookmarks.len(), 3);
+        assert_eq!(bookmarks[0].url, "https://example.com/first");
+        assert_eq!(bookmarks[0].title, "First");
+        assert!(bookmarks[0].title_is_custom);
+        assert_eq!(bookmarks[0].tags, vec!["home-stuff", "nested"]);
+        assert_eq!(bookmarks[0].kind, Kind::Link);
+        assert!(!bookmarks[1].title.is_empty());
+        assert!(!bookmarks[1].title_is_custom);
+        assert!(bookmarks[1].tags.is_empty());
+        assert_eq!(bookmarks[2].tags.len(), 8);
+        assert_eq!(bookmarks[2].tags[0], "one");
+        assert_eq!(bookmarks[2].tags[7], "eight");
+
+        assert!(bookmarks[0].position > existing.position);
+        assert!(bookmarks[1].position > bookmarks[0].position);
+        assert!(bookmarks[2].position > bookmarks[1].position);
+        assert_eq!(library.bookmarks.len(), 1);
+        assert_eq!(library.bookmarks[0].id, existing.id);
+    }
+
+    #[test]
+    fn netscape_import_of_empty_entries_stays_empty() {
+        let library = Library::new();
+        let (bookmarks, summary) = library.plan_netscape_import(&[], 0);
+        assert!(bookmarks.is_empty());
+        assert_eq!(summary, ImportSummary::default());
     }
 
     #[test]

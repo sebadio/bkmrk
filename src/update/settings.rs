@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::core::query::View;
 use crate::storage::SidebarStyle;
+use crate::update::ImportMessage;
 use crate::widgets::CollapsibleSection;
 use crate::{App, ImageSlot, LibrarySwitchAction, Message, Notice, loader, storage, theme};
 
@@ -30,6 +31,13 @@ pub(crate) enum SettingsMessage {
     LibraryFolderPicked(Option<PathBuf>),
     OpenLibraryFolder,
     LibraryFolderOpened(Result<(), String>),
+    ExportLibrary,
+    ExportDestinationPicked(Option<PathBuf>),
+    ExportFinished {
+        path: PathBuf,
+        result: Result<storage::ExportSummary, String>,
+    },
+    ImportBookmarks,
     RemoveStarterBookmarks,
 }
 
@@ -117,11 +125,16 @@ impl App {
                 }
                 Task::none()
             }
-            SettingsMessage::PickLibraryFolder => Task::perform(
-                loader::pick_library_folder(),
-                SettingsMessage::LibraryFolderPicked,
-            )
-            .map(Message::Settings),
+            SettingsMessage::PickLibraryFolder => {
+                if self.importing || self.import_dialog.is_some() {
+                    return Task::none();
+                }
+                Task::perform(
+                    loader::pick_library_folder(),
+                    SettingsMessage::LibraryFolderPicked,
+                )
+                .map(Message::Settings)
+            }
             SettingsMessage::LibraryFolderPicked(Some(target)) => {
                 if self.library_switching {
                     return Task::none();
@@ -170,6 +183,85 @@ impl App {
                 }
                 Task::none()
             }
+            SettingsMessage::ExportLibrary => {
+                if self.exporting
+                    || self.importing
+                    || self.library_switching
+                    || self.import_dialog.is_some()
+                {
+                    return Task::none();
+                }
+                self.exporting = true;
+                Task::perform(
+                    loader::pick_export_destination(),
+                    SettingsMessage::ExportDestinationPicked,
+                )
+                .map(Message::Settings)
+            }
+            SettingsMessage::ExportDestinationPicked(Some(path)) => {
+                let target = if path.extension().is_none() {
+                    path.with_extension("zip")
+                } else {
+                    path
+                };
+                self.clear_settings_notice();
+                let library = self.paths.library.clone();
+                let export_path = target.clone();
+                Task::perform(
+                    async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            storage::export_library(&library, &export_path)
+                        })
+                        .await
+                        .map_err(|error| format!("export task failed: {error}"))?
+                        .map_err(|error| error.to_string());
+                        Ok::<_, String>((target, result))
+                    },
+                    |result| match result {
+                        Ok((path, result)) => SettingsMessage::ExportFinished { path, result },
+                        Err(error) => SettingsMessage::ExportFinished {
+                            path: PathBuf::new(),
+                            result: Err(error),
+                        },
+                    },
+                )
+                .map(Message::Settings)
+            }
+            SettingsMessage::ExportDestinationPicked(None) => {
+                self.exporting = false;
+                Task::none()
+            }
+            SettingsMessage::ExportFinished { path, result } => {
+                self.exporting = false;
+                match result {
+                    Ok(summary) => {
+                        self.notice = Some(Notice::SettingsSuccess(format!(
+                            "Exported {} {} and {} {} to {}.",
+                            summary.bookmarks,
+                            if summary.bookmarks == 1 {
+                                "bookmark"
+                            } else {
+                                "bookmarks"
+                            },
+                            summary.media,
+                            if summary.media == 1 {
+                                "image"
+                            } else {
+                                "images"
+                            },
+                            path.display()
+                        )));
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "couldn't export library");
+                        self.notice = Some(Notice::SettingsError(format!(
+                            "Couldn't export the library: {error}"
+                        )));
+                    }
+                }
+                Task::none()
+            }
+            SettingsMessage::ImportBookmarks => self.handle_import(ImportMessage::Open),
             SettingsMessage::RemoveStarterBookmarks => self.handle_remove_starter_bookmarks(),
         }
     }

@@ -316,6 +316,112 @@ impl App {
         .width(Length::Fill)
         .style(style::panel);
 
+        let can_export = !self.exporting
+            && !self.importing
+            && !self.library_switching
+            && self.import_dialog.is_none();
+        let export_icon: Element<'_, SettingsMessage> = if self.exporting {
+            spinner(14.0, t.text_faint).boxed()
+        } else {
+            icon(
+                Icon::Download,
+                14.0,
+                if can_export { t.accent } else { t.text_faint },
+            )
+        };
+        let export_color = if self.exporting || !can_export {
+            t.text_faint
+        } else {
+            t.accent
+        };
+        let export_button = button(
+            row![
+                export_icon,
+                text(if self.exporting {
+                    "Exporting…"
+                } else {
+                    "Export zip…"
+                })
+                .size(13)
+                .font(bold())
+                .color(export_color),
+            ]
+            .spacing(7)
+            .align_y(Center),
+        )
+        .on_press_maybe(can_export.then_some(SettingsMessage::ExportLibrary))
+        .padding([9, 14])
+        .style(style::secondary_button);
+
+        let can_import = !self.importing
+            && !self.exporting
+            && !self.library_switching
+            && self.import_dialog.is_none();
+        let import_icon: Element<'_, SettingsMessage> = if self.importing {
+            spinner(14.0, t.text_faint).boxed()
+        } else {
+            icon(
+                Icon::Upload,
+                14.0,
+                if can_import { t.accent } else { t.text_faint },
+            )
+        };
+        let import_color = if self.importing || !can_import {
+            t.text_faint
+        } else {
+            t.accent
+        };
+        let import_button = button(
+            row![
+                import_icon,
+                text(if self.importing {
+                    "Importing…"
+                } else {
+                    "Import HTML…"
+                })
+                .size(13)
+                .font(bold())
+                .color(import_color),
+            ]
+            .spacing(7)
+            .align_y(Center),
+        )
+        .on_press_maybe(can_import.then_some(SettingsMessage::ImportBookmarks))
+        .padding([9, 14])
+        .style(style::secondary_button);
+
+        let import_section = container(
+            column![
+                row![
+                    icon(Icon::Upload, 18.0, t.accent),
+                    column![
+                        text("Browser bookmarks").size(18).font(bold()).color(t.text),
+                        text("Import a Chrome, Chromium, Brave, Edge, or Firefox HTML export.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                text("Choose a Netscape-format bookmark HTML file to add its links to this library. Folder paths become tags, existing titles are kept, and every link uses the same validation and tracking-parameter removal as Add bookmark. Links already in the library, repeated links in the file, unsupported schemes such as file://, and invalid links are skipped and counted. A progress dialog blocks navigation until the import finishes, then shows a detailed summary.")
+                    .size(12)
+                    .line_height(1.4)
+                    .color(t.text_soft)
+                    .width(Length::Fill),
+                row![import_button]
+                    .width(Length::Fill)
+                    .align_y(Center)
+                    .boxed(),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
         let mut folder_body = column![
             text(
                 "Your bookmark records, Trash, and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
@@ -356,13 +462,17 @@ impl App {
                 .on_press(SettingsMessage::PickLibraryFolder)
                 .padding([9, 14])
                 .style(style::secondary_button),
-                text("Opening or moving into an existing library asks first.")
-                    .size(11)
-                    .color(t.text_faint),
+                export_button,
             ]
             .spacing(12)
             .align_y(Center)
             .boxed(),
+            text(
+                "Opening or moving into an existing library asks first. Export zip creates a backup of every active bookmark record and its local images; Trash, conflict copies, caches, and settings are not included."
+            )
+            .size(11)
+            .line_height(1.4)
+            .color(t.text_faint),
         ]
         .spacing(12)
         .width(Length::Fill);
@@ -465,6 +575,7 @@ impl App {
             appearance_section,
             preview_section,
             content_section,
+            import_section,
             folder_section
         ]
         .spacing(16)

@@ -50,6 +50,8 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     Swatch,
+    Download,
+    Upload,
 }
 
 pub(crate) fn kind_icon(kind: Kind) -> Icon {
@@ -108,6 +110,8 @@ pub(crate) fn icon<M: 'static>(kind: Icon, size: f32, color: Color) -> Element<'
         Icon::ChevronDown => lucide::chevron_down::<Theme>(),
         Icon::ChevronRight => lucide::chevron_right::<Theme>(),
         Icon::Swatch => lucide::swatch_book::<Theme>(),
+        Icon::Download => lucide::download::<Theme>(),
+        Icon::Upload => lucide::upload::<Theme>(),
     };
 
     glyph.size(size).line_height(1.0).color(color).boxed()

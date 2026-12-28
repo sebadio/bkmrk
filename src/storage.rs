@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::core::bookmark::Bookmark;
+use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION};
 use crate::core::sample;
 use crate::core::store::{Library, merge_conflict};
 use crate::theme::{self, ThemeId};
@@ -429,6 +429,68 @@ pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
 /// Save one bookmark atomically to `items/<uuid>.json`.
 pub fn save_bookmark(library_root: &Path, bookmark: &Bookmark) -> io::Result<()> {
     save_record_in_dir(&library_root.join("items"), bookmark)
+}
+
+/// Save a freshly imported batch of bookmarks. All files are staged first and
+/// rolled back if any write or rename fails, so a failed import does not leave
+/// new records behind.
+pub fn save_imported_bookmarks(library_root: &Path, bookmarks: &[Bookmark]) -> io::Result<()> {
+    if bookmarks.is_empty() {
+        return Ok(());
+    }
+    let items_dir = library_root.join("items");
+    fs::create_dir_all(&items_dir)?;
+
+    let mut targets = Vec::with_capacity(bookmarks.len());
+    for bookmark in bookmarks {
+        let target = items_dir.join(format!("{}.json", bookmark.id));
+        if target.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("bookmark {} already exists", bookmark.id),
+            ));
+        }
+        targets.push(target);
+    }
+
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(bookmarks.len());
+    let stage_result = (|| -> io::Result<()> {
+        for (bookmark, target) in bookmarks.iter().zip(targets.iter()) {
+            let json = serde_json::to_vec_pretty(bookmark)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let temp = items_dir.join(format!(".tmp-{}", Uuid::new_v4()));
+            let mut file = fs::File::create(&temp)?;
+            if let Err(error) = file.write_all(&json).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+            staged.push((temp, target.clone()));
+        }
+        Ok(())
+    })();
+    if let Err(error) = stage_result {
+        for (temp, _) in &staged {
+            let _ = fs::remove_file(temp);
+        }
+        return Err(error);
+    }
+
+    let mut committed: Vec<&PathBuf> = Vec::with_capacity(staged.len());
+    for (temp, target) in &staged {
+        if let Err(error) = fs::rename(temp, target) {
+            for (temp, _) in &staged {
+                let _ = remove_file_if_exists(temp);
+            }
+            for target in &committed {
+                let _ = remove_file_if_exists(target);
+            }
+            return Err(error);
+        }
+        committed.push(target);
+    }
+    // Best effort: persist the directory entries so the import survives a crash.
+    let _ = fs::File::open(&items_dir).and_then(|directory| directory.sync_all());
+    Ok(())
 }
 
 /// Hash the canonical bookmark content used to detect on-disk edits between saves.
@@ -1073,6 +1135,152 @@ pub fn target_has_library(target: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Result of writing a portable library archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSummary {
+    /// Number of canonical bookmark records included.
+    pub bookmarks: usize,
+    /// Number of referenced local image files included.
+    pub media: usize,
+}
+
+#[derive(Serialize)]
+struct ExportHeader<'a> {
+    format: &'static str,
+    version: u32,
+    app_version: &'a str,
+    schema_version: u32,
+    exported_at: String,
+    bookmarks: usize,
+    media: usize,
+}
+
+/// Write all active bookmark records and their referenced local images into a
+/// zip archive with a `bkmrk.json` header.
+///
+/// Canonical items are copied as-is so unknown fields and newer-schema records
+/// survive. Trash, conflict copies, and unreferenced media are not included.
+pub fn export_library(library_root: &Path, destination: &Path) -> io::Result<ExportSummary> {
+    let items_dir = library_root.join("items");
+    let mut records = Vec::new();
+    if items_dir.exists() {
+        for entry in fs::read_dir(&items_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Only canonical `<uuid>.json` records belong in a portable export.
+            let Some((_, false)) = parse_item_filename(&name) else {
+                continue;
+            };
+            let bytes = fs::read(entry.path())?;
+            records.push((name.into_owned(), bytes));
+        }
+    }
+    records.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut media = BTreeMap::new();
+    for (name, bytes) in &records {
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("couldn't read bookmark {name}: {error}"),
+            )
+        })?;
+        let Some(relative) = value.get("local_image").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let path = resolve_local_media(library_root, relative).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bookmark {name} references an invalid media path: {relative}"),
+            )
+        })?;
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("bookmark {name} references a missing image: {relative}"),
+            ));
+        }
+        let file_name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("bookmark {name} references an invalid media path: {relative}"),
+            )
+        })?;
+        media.insert(format!("media/{}", file_name.to_string_lossy()), path);
+    }
+
+    let summary = ExportSummary {
+        bookmarks: records.len(),
+        media: media.len(),
+    };
+    let header = ExportHeader {
+        format: "bkmrk-export",
+        version: 1,
+        app_version: env!("CARGO_PKG_VERSION"),
+        schema_version: CURRENT_SCHEMA_VERSION,
+        exported_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        bookmarks: summary.bookmarks,
+        media: summary.media,
+    };
+    let header = serde_json::to_vec_pretty(&header)
+        .map_err(|error| io::Error::other(format!("couldn't serialize export header: {error}")))?;
+
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = destination.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "export path has no file name")
+    })?;
+    let temp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        Uuid::new_v4()
+    ));
+
+    let write_result = (|| -> io::Result<()> {
+        let file = fs::File::create(&temp_path)?;
+        let mut archive = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        archive
+            .start_file("bkmrk.json", options)
+            .map_err(io::Error::other)?;
+        archive.write_all(&header)?;
+        for (name, bytes) in &records {
+            archive
+                .start_file(format!("items/{name}"), options)
+                .map_err(io::Error::other)?;
+            archive.write_all(bytes)?;
+        }
+        for (archive_path, source_path) in &media {
+            archive
+                .start_file(archive_path.as_str(), options)
+                .map_err(io::Error::other)?;
+            let mut image = fs::File::open(source_path)?;
+            io::copy(&mut image, &mut archive)?;
+        }
+        let file = archive.finish().map_err(io::Error::other)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, destination) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(summary)
 }
 
 /// Reject the same, nested, or overlapping library folders.
@@ -2716,5 +2924,188 @@ mod tests {
         );
         assert!(existing_target.join(&media).exists());
         assert!(paths.library.join(&media).exists());
+    }
+
+    fn read_archive_entry(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Vec<u8> {
+        use std::io::Read;
+        let mut entry = archive.by_name(name).unwrap();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn export_library_writes_header_records_and_referenced_media() {
+        let (_dir, paths) = temp_paths();
+        let png = tiny_png();
+        let media = store_media_bytes(&paths.library, &png).unwrap();
+        let mut library = Library::new();
+        let mut image = library.add_local_image(&media, "photo.png");
+        image.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        image.title = String::from("Archived photo");
+        image.tags = vec![String::from("keep")];
+        image.extra.insert(
+            String::from("future_field"),
+            serde_json::json!({"nested": true}),
+        );
+        save_bookmark(&paths.library, &image).unwrap();
+        let link = library.add_url("https://example.com/read-later").unwrap();
+        save_bookmark(&paths.library, &link).unwrap();
+        let trashed = library.add_url("https://example.com/trash").unwrap();
+        save_bookmark(&paths.library, &trashed).unwrap();
+        move_to_trash(&paths.library, trashed.id).unwrap();
+
+        let conflict = paths.library.join("items").join(format!(
+            "{}.sync-conflict-20260101-000000-ABCDEFG.json",
+            link.id
+        ));
+        fs::write(
+            &conflict,
+            fs::read(item_path(&paths.library, link.id)).unwrap(),
+        )
+        .unwrap();
+        fs::write(paths.library.join("media/orphan.png"), b"orphan").unwrap();
+
+        let destination = _dir.path().join("backup.zip");
+        fs::write(&destination, b"old backup").unwrap();
+        let summary = export_library(&paths.library, &destination).unwrap();
+        assert_eq!(
+            summary,
+            ExportSummary {
+                bookmarks: 2,
+                media: 1,
+            }
+        );
+
+        let file = fs::File::open(&destination).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names.len(), 4);
+        assert_eq!(names[0], "bkmrk.json");
+        assert!(names.contains(&format!("items/{}.json", image.id)));
+        assert!(names.contains(&format!("items/{}.json", link.id)));
+        assert!(names.contains(&media));
+        assert!(!names.iter().any(|name| name.contains("trash")));
+        assert!(!names.iter().any(|name| name.contains("sync-conflict")));
+        assert!(!names.iter().any(|name| name.contains("orphan")));
+
+        let header: serde_json::Value =
+            serde_json::from_slice(&read_archive_entry(&mut archive, "bkmrk.json")).unwrap();
+        assert_eq!(header["format"], "bkmrk-export");
+        assert_eq!(header["version"], 1);
+        assert_eq!(header["schema_version"], CURRENT_SCHEMA_VERSION);
+        assert_eq!(header["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(header["bookmarks"], 2);
+        assert_eq!(header["media"], 1);
+        assert!(
+            header["exported_at"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+
+        let image_name = format!("items/{}.json", image.id);
+        let exported_image = read_archive_entry(&mut archive, &image_name);
+        assert_eq!(
+            exported_image,
+            fs::read(item_path(&paths.library, image.id)).unwrap()
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&exported_image).unwrap();
+        assert_eq!(parsed["schema_version"], CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(parsed["future_field"], serde_json::json!({"nested": true}));
+
+        let link_name = format!("items/{}.json", link.id);
+        assert_eq!(
+            read_archive_entry(&mut archive, &link_name),
+            fs::read(item_path(&paths.library, link.id)).unwrap()
+        );
+        assert_eq!(read_archive_entry(&mut archive, &media), png);
+    }
+
+    #[test]
+    fn export_library_fails_on_missing_media_and_keeps_existing_destination() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_local_image("media/missing.png", "missing.png");
+        save_bookmark(&paths.library, &bookmark).unwrap();
+        let destination = _dir.path().join("backup.zip");
+        fs::write(&destination, b"existing backup").unwrap();
+
+        let error = export_library(&paths.library, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("missing image"));
+        assert_eq!(fs::read(&destination).unwrap(), b"existing backup");
+        let leftovers: Vec<_> = fs::read_dir(_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".backup.zip."))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn export_library_rejects_malformed_items() {
+        let (_dir, paths) = temp_paths();
+        let id = Uuid::new_v4();
+        let items = paths.library.join("items");
+        fs::create_dir_all(&items).unwrap();
+        fs::write(items.join(format!("{id}.json")), b"{not json").unwrap();
+        let destination = _dir.path().join("backup.zip");
+
+        let error = export_library(&paths.library, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("couldn't read bookmark"));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn export_library_writes_an_empty_archive_for_an_empty_library() {
+        let (_dir, paths) = temp_paths();
+        let destination = _dir.path().join("empty.zip");
+        let summary = export_library(&paths.library, &destination).unwrap();
+        assert_eq!(
+            summary,
+            ExportSummary {
+                bookmarks: 0,
+                media: 0,
+            }
+        );
+        let file = fs::File::open(&destination).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 1);
+        let header: serde_json::Value =
+            serde_json::from_slice(&read_archive_entry(&mut archive, "bkmrk.json")).unwrap();
+        assert_eq!(header["bookmarks"], 0);
+        assert_eq!(header["media"], 0);
+    }
+    #[test]
+    fn save_imported_bookmarks_writes_all_records_and_refuses_existing_ids() {
+        let (_dir, paths) = temp_paths();
+        let mut library = Library::new();
+        let first = library.add_url("https://example.com/one").unwrap();
+        let second = library.add_url("https://example.com/two").unwrap();
+        save_imported_bookmarks(&paths.library, &[first.clone(), second.clone()]).unwrap();
+
+        let loaded_first: Bookmark =
+            serde_json::from_slice(&fs::read(item_path(&paths.library, first.id)).unwrap())
+                .unwrap();
+        let loaded_second: Bookmark =
+            serde_json::from_slice(&fs::read(item_path(&paths.library, second.id)).unwrap())
+                .unwrap();
+        assert_eq!(loaded_first.url, first.url);
+        assert_eq!(loaded_second.url, second.url);
+
+        let third = library.add_url("https://example.com/three").unwrap();
+        let error = save_imported_bookmarks(&paths.library, &[third.clone(), first]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!item_path(&paths.library, third.id).exists());
     }
 }

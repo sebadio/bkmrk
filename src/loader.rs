@@ -421,6 +421,28 @@ pub async fn pick_image_file() -> Option<PathBuf> {
         .map(|handle| handle.path().to_path_buf())
 }
 
+/// Ask the desktop where to save a portable library archive.
+pub async fn pick_export_destination() -> Option<PathBuf> {
+    let file_name = format!("bkmrk-export-{}.zip", chrono::Utc::now().format("%Y-%m-%d"));
+    rfd::AsyncFileDialog::new()
+        .set_title("Export bkmrk library")
+        .set_file_name(file_name)
+        .add_filter("bkmrk export archive", &["zip"])
+        .save_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
+/// Ask the desktop for a Netscape bookmark HTML export to import.
+pub async fn pick_bookmark_import_file() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Import browser bookmarks")
+        .add_filter("Bookmark HTML export", &["html", "htm"])
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
 /// Ask the desktop for a library folder.
 pub async fn pick_library_folder() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()

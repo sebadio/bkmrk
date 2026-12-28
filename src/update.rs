@@ -4,6 +4,7 @@
 mod add;
 mod cards;
 mod drag;
+mod import;
 mod library;
 mod search;
 mod settings;
@@ -11,6 +12,7 @@ mod startup;
 mod updater;
 
 pub(crate) use add::AddFormMessage;
+pub(crate) use import::ImportMessage;
 pub(crate) use library::{LibrarySwitchMessage, SwitchedLibrary};
 pub(crate) use search::SearchMessage;
 pub(crate) use settings::SettingsMessage;
@@ -52,6 +54,7 @@ impl App {
             Message::AddForm(message) => self.handle_add_form(message),
             Message::Search(message) => self.handle_search(message),
             Message::Settings(message) => self.handle_settings(message),
+            Message::Import(message) => self.handle_import(message),
             Message::ToggleSection(section) => {
                 self.toggle_section(section);
                 Task::none()
@@ -117,6 +120,13 @@ impl App {
     fn handle_dismiss(&mut self) -> Task<Message> {
         if self.dragging.is_some() {
             self.clear_drag();
+            return Task::none();
+        }
+        if let Some(dialog) = &self.import_dialog {
+            if dialog.is_running() {
+                return Task::none();
+            }
+            self.import_dialog = None;
             return Task::none();
         }
         if self.library_switch.is_some() {

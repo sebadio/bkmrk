@@ -197,19 +197,28 @@ Add a **Library** section in Settings showing the current path and a **Change fo
 - [x] Add CLI integration tests using isolated config/data directories.
 - [x] Document CLI usage in README and help output.
 
-## 16. Browser bookmarks HTML import and export
+## 16. Portable library export and browser bookmark import
 
-- [ ] Add Netscape bookmarks HTML parsing and serialization.
-- [ ] Add Import/Export controls in Settings with file pickers.
-- [ ] Import recursively walks nested bookmark folders and maps folder names to tags, respecting normalization and the 8-tag limit.
-- [ ] Import validates and classifies URLs, preserves titles, skips invalid/unsupported entries, reports duplicates/skips, and shows a summary.
-- [ ] Export all bookmark URLs and titles as Netscape bookmarks HTML using `TAGS` and favorite metadata attributes where supported.
-- [ ] Report local-only image bookmarks that cannot be represented as browser URLs rather than silently dropping them.
-- [ ] Add tests for nested folders, HTML escaping, malformed input, tag limits, duplicate handling, and round-trip export/import.
-- [ ] Document the supported browser HTML subset and limitations.
+A zip archive keeps local image bookmarks and the full bookmark records intact.
+Browser bookmark HTML is handled through a separate Netscape-format import.
+
+- [x] Add an **Export zip…** control in Settings with a save-file picker.
+- [x] Export all active bookmark records plus their referenced local images into one `.zip`.
+- [x] Include a top-level `bkmrk.json` header (`format`, `version`, app/schema versions, timestamp, bookmark/image counts).
+- [x] Copy canonical item JSON unchanged so unknown fields and newer-schema records survive.
+- [x] Exclude Trash, Syncthing conflict copies, unreferenced media, remote-preview caches, and settings.
+- [x] Report exported bookmark/image counts or failures in Settings; a failed export leaves any existing destination archive untouched.
+- [x] Add tests for archive contents, media inclusion, malformed items, missing media, empty libraries, and replacing an existing archive.
+- [x] Add a core Netscape bookmark HTML parser for nested folders, entities, empty titles, BOM/CRLF, and non-Netscape input.
+- [x] Add an **Import HTML…** control in Settings with an `.html`/`.htm` file picker.
+- [x] Import links through `Library::add_url`, preserving non-empty titles as custom titles and mapping enclosing folder names to normalized tags (skipping a leading browser container such as Bookmarks bar).
+- [x] Skip canonical duplicates against the existing library and within the import file, and count skipped `file://`, other unsupported schemes, and invalid/missing links.
+- [x] Save imported records atomically with rollback on failure, update saved hashes, move starter bookmarks to Trash only when new bookmarks arrive, and queue previews only when automatic previews are enabled.
+- [x] Show a blocking progress modal while importing and detailed completion statistics; navigation and editing stay disabled until it finishes.
+- [x] Add parser, core import, storage, and UI tests, and document import behavior and limitations in README.
 
 ## 17. Verification and documentation
 
-- [ ] Update README for schema versioning, read-only newer items, trash location, automatic preview setting, refresh preview, duplicate warnings, virtualization, CLI, and import/export.
+- [ ] Update README for schema versioning, read-only newer items, trash location, automatic preview setting, refresh preview, duplicate warnings, virtualization, CLI, library export, and browser bookmark import.
 - [ ] Run `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build`.
 - [ ] Leave all changes uncommitted.

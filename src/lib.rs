@@ -32,11 +32,11 @@ use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData, is_restricted_tag};
 use crate::core::query::{self, Sort, View};
-use crate::core::store::Library;
+use crate::core::store::{ImportSummary, Library};
 use crate::storage::Settings;
 use crate::update::{
-    AddFormMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage, StartupData,
-    SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
+    AddFormMessage, ImportMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage,
+    StartupData, SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
 };
 use crate::widgets::CollapsibleSection;
 
@@ -219,6 +219,28 @@ impl AddForm {
     }
 }
 
+/// Progress or final stats for a Netscape bookmark HTML import.
+#[derive(Debug, Clone)]
+pub(crate) enum ImportPhase {
+    /// Parsing, validating, and saving imported bookmarks.
+    Running,
+    /// Import finished with a summary or an error message.
+    Done(Result<ImportSummary, String>),
+}
+
+/// State for the blocking import progress/results modal.
+#[derive(Debug, Clone)]
+pub(crate) struct ImportDialog {
+    pub(crate) file_name: String,
+    pub(crate) phase: ImportPhase,
+}
+
+impl ImportDialog {
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self.phase, ImportPhase::Running)
+    }
+}
+
 /// The single user-facing notification channel.
 #[derive(Debug, Clone)]
 pub(crate) enum Notice {
@@ -254,6 +276,7 @@ pub(crate) enum Message {
     AddForm(AddFormMessage),
     Search(SearchMessage),
     Settings(SettingsMessage),
+    Import(ImportMessage),
     ToggleSection(CollapsibleSection),
     Update(UpdateMessage),
     LibrarySwitch(LibrarySwitchMessage),
@@ -365,6 +388,9 @@ pub(crate) struct App {
     pub(crate) collapsed_sections: HashSet<CollapsibleSection>,
     pub(crate) library_switch: Option<PathBuf>,
     pub(crate) library_switching: bool,
+    pub(crate) exporting: bool,
+    pub(crate) importing: bool,
+    pub(crate) import_dialog: Option<ImportDialog>,
     pub(crate) visible_ids: Vec<Uuid>,
     pub(crate) visible_dirty: bool,
     pub(crate) feed_scroll_y: f32,
@@ -429,6 +455,9 @@ impl App {
             collapsed_sections: HashSet::new(),
             library_switch: None,
             library_switching: false,
+            exporting: false,
+            importing: false,
+            import_dialog: None,
             visible_ids: Vec::new(),
             visible_dirty: true,
             feed_scroll_y: 0.0,
@@ -458,7 +487,11 @@ impl App {
             return Subscription::none();
         }
         let keys = keyboard::listen()
-            .with((self.add_form.is_some(), self.show_settings, self.trash_open))
+            .with((
+                self.add_form.is_some() || self.importing || self.import_dialog.is_some(),
+                self.show_settings,
+                self.trash_open,
+            ))
             .filter_map(
                 |((modal_open, settings_open, trash_open), event)| match event {
                     keyboard::Event::KeyPressed { key, modifiers, .. } => {
@@ -473,7 +506,8 @@ impl App {
                                 Some(Message::Search(SearchMessage::Focused))
                             }
                             Key::Character(character)
-                                if modifiers.command()
+                                if !modal_open
+                                    && modifiers.command()
                                     && character.as_str().eq_ignore_ascii_case("l") =>
                             {
                                 Some(Message::AddForm(AddFormMessage::Open))
@@ -1241,6 +1275,50 @@ mod tests {
             Some(Notice::SettingsError(message)) => {
                 assert!(message.contains("Couldn't open the library folder"));
                 assert!(message.contains("no file manager available"));
+            }
+            other => panic!("expected a settings error notice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_flow_reports_summary_and_resets_progress_on_cancel_or_finish() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+
+        app.exporting = true;
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ExportDestinationPicked(
+            None,
+        )));
+        assert!(!app.exporting);
+
+        app.exporting = true;
+        let path = PathBuf::from("/tmp/bkmrk-backup.zip");
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ExportFinished {
+            path: path.clone(),
+            result: Ok(storage::ExportSummary {
+                bookmarks: 2,
+                media: 1,
+            }),
+        }));
+        assert!(!app.exporting);
+        match app.notice.as_ref() {
+            Some(Notice::SettingsSuccess(message)) => {
+                assert!(message.contains("Exported 2 bookmarks and 1 image"));
+                assert!(message.contains(&path.display().to_string()));
+            }
+            other => panic!("expected a settings success notice, got {other:?}"),
+        }
+
+        app.exporting = true;
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ExportFinished {
+            path: PathBuf::new(),
+            result: Err(String::from("disk full")),
+        }));
+        assert!(!app.exporting);
+        match app.notice.as_ref() {
+            Some(Notice::SettingsError(message)) => {
+                assert!(message.contains("Couldn't export the library"));
+                assert!(message.contains("disk full"));
             }
             other => panic!("expected a settings error notice, got {other:?}"),
         }

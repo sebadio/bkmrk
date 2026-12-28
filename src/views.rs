@@ -3,6 +3,7 @@
 mod add_dialog;
 mod cards;
 mod feed;
+mod import_dialog;
 mod settings;
 mod sidebar;
 mod toolbar;
@@ -51,6 +52,9 @@ pub(crate) fn view(app: &App) -> Element<'_, Message> {
         && let Some(ghost) = drag_ghost(app, id)
     {
         layers = layers.push(pin(ghost).x(cursor.x + 12.0).y(cursor.y + 12.0).boxed());
+    }
+    if app.import_dialog.is_some() {
+        layers = layers.push(app.import_modal().map(Message::Import).boxed());
     }
     layers.width(Length::Fill).height(Length::Fill).boxed()
 }
