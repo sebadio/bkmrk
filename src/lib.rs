@@ -37,6 +37,7 @@ use crate::update::{
     AddFormMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage, StartupData,
     SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
 };
+use crate::widgets::CollapsibleSection;
 
 pub(crate) const CARD_HEIGHT: f32 = 396.0;
 pub(crate) const CARD_MIN_WIDTH: f32 = 320.0;
@@ -233,6 +234,7 @@ pub(crate) enum Message {
     AddForm(AddFormMessage),
     Search(SearchMessage),
     Settings(SettingsMessage),
+    ToggleSection(CollapsibleSection),
     Update(UpdateMessage),
     LibrarySwitch(LibrarySwitchMessage),
     LibrarySwitched(Result<Box<SwitchedLibrary>, String>),
@@ -334,6 +336,7 @@ pub(crate) struct App {
     pub(crate) update_check_seq: u64,
     pub(crate) show_settings: bool,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) collapsed_sections: HashSet<CollapsibleSection>,
     pub(crate) library_switch: Option<PathBuf>,
     pub(crate) library_switching: bool,
     pub(crate) visible_ids: Vec<Uuid>,
@@ -350,6 +353,7 @@ impl App {
         let themes = theme::catalog();
         let theme_index = theme::resolve_index(settings.theme_id, &settings.theme);
         let sidebar_collapsed = settings.sidebar_collapsed;
+        style::set_rounded_corners(settings.rounded_corners);
 
         let app = Self {
             loading: true,
@@ -390,6 +394,7 @@ impl App {
             update_check_seq: 0,
             show_settings: false,
             sidebar_collapsed,
+            collapsed_sections: HashSet::new(),
             library_switch: None,
             library_switching: false,
             visible_ids: Vec::new(),
@@ -470,6 +475,16 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         views::view(self)
+    }
+
+    pub(crate) fn section_open(&self, section: CollapsibleSection) -> bool {
+        !self.collapsed_sections.contains(&section)
+    }
+
+    pub(crate) fn toggle_section(&mut self, section: CollapsibleSection) {
+        if !self.collapsed_sections.remove(&section) {
+            self.collapsed_sections.insert(section);
+        }
     }
 
     pub(crate) fn clear_drag(&mut self) {
@@ -1295,6 +1310,116 @@ mod tests {
         let _ = app.dispatch(Message::SelectView(View::Tag(String::from("+18"))));
         assert_eq!(app.visible_ids, vec![restricted.id]);
         assert!(app.settings.hide_restricted_in_all);
+    }
+
+    #[test]
+    fn rounded_corners_toggle_persists_and_updates_style_state() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.config_dir).unwrap();
+        assert!(app.settings.rounded_corners);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleRoundedCorners(
+            false,
+        )));
+        assert!(!app.settings.rounded_corners);
+        assert!(!storage::load_settings(&app.paths).unwrap().rounded_corners);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleRoundedCorners(
+            true,
+        )));
+        assert!(app.settings.rounded_corners);
+        assert!(storage::load_settings(&app.paths).unwrap().rounded_corners);
+    }
+
+    #[test]
+    fn adding_own_bookmark_removes_starter_shelf() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        let (library, note) = storage::load_or_seed(&app.paths);
+        assert!(note.is_none());
+        app.library = library;
+        assert_eq!(app.library.starter_count(), 8);
+
+        let mut form = AddForm::new();
+        form.url_input = String::from("https://example.com/mine");
+        app.add_form = Some(form);
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+
+        assert_eq!(app.library.starter_count(), 0);
+        assert_eq!(app.library.bookmarks.len(), 1);
+        assert!(!app.library.bookmarks[0].starter);
+        assert_eq!(app.trash.len(), 8);
+        assert!(app.add_form.is_none());
+    }
+
+    #[test]
+    fn collapsible_sections_toggle_independently() {
+        let (mut app, _startup_task) = App::new();
+        assert!(app.section_open(CollapsibleSection::Tags));
+        assert!(app.section_open(CollapsibleSection::Appearance));
+
+        let _ = app.dispatch(Message::ToggleSection(CollapsibleSection::Tags));
+        assert!(!app.section_open(CollapsibleSection::Tags));
+        assert!(app.section_open(CollapsibleSection::Appearance));
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleSection(
+            CollapsibleSection::Appearance,
+        )));
+        assert!(!app.section_open(CollapsibleSection::Tags));
+        assert!(!app.section_open(CollapsibleSection::Appearance));
+
+        let _ = app.dispatch(Message::ToggleSection(CollapsibleSection::Tags));
+        assert!(app.section_open(CollapsibleSection::Tags));
+    }
+
+    #[test]
+    fn sidebar_style_setting_persists_detached_appearance() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.config_dir).unwrap();
+        assert_eq!(app.settings.sidebar_style, storage::SidebarStyle::Attached);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetSidebarStyle(
+            storage::SidebarStyle::Detached,
+        )));
+        assert_eq!(app.settings.sidebar_style, storage::SidebarStyle::Detached);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().sidebar_style,
+            storage::SidebarStyle::Detached
+        );
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetSidebarStyle(
+            storage::SidebarStyle::Attached,
+        )));
+        assert_eq!(app.settings.sidebar_style, storage::SidebarStyle::Attached);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().sidebar_style,
+            storage::SidebarStyle::Attached
+        );
     }
 
     #[test]

@@ -224,6 +224,7 @@ impl App {
             self.library.set_position(id, position);
         }
 
+        let (_, starter_note) = self.trash_starter_bookmarks();
         self.close_add_modal();
         self.trash_open = false;
         let keeps_view = matches!(self.view, View::All)
@@ -233,6 +234,9 @@ impl App {
         }
         self.search.clear();
         self.search_open = false;
+        if let Some(note) = starter_note {
+            self.notice = Some(Notice::Sidebar(note));
+        }
         self.invalidate_visible();
         let mut tasks = vec![self.persist_bookmark(id)];
         if kind != Kind::Image {

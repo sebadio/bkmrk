@@ -36,6 +36,7 @@ pub(crate) struct CardDependency {
     enriching: bool,
     preview_failed: bool,
     auto_previews: bool,
+    rounded_corners: bool,
     hovered: bool,
     pending_delete: bool,
     drag_enabled: bool,
@@ -55,6 +56,7 @@ impl CardDependency {
             enriching: app.enriching.contains(&id),
             preview_failed: app.preview_failed.contains(&id),
             auto_previews: app.settings.auto_previews,
+            rounded_corners: app.settings.rounded_corners,
             hovered: app.hovered_card == Some(id),
             pending_delete: app.pending_delete == Some(id),
             drag_enabled: app.sort == Sort::Custom && !bookmark.is_read_only(),
@@ -124,6 +126,7 @@ impl Hash for CardDependency {
         self.enriching.hash(state);
         self.preview_failed.hash(state);
         self.auto_previews.hash(state);
+        self.rounded_corners.hash(state);
         self.hovered.hash(state);
         self.pending_delete.hash(state);
         self.drag_enabled.hash(state);
@@ -242,7 +245,7 @@ impl CardDependency {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .content_fit(ContentFit::Cover)
-                .border_radius(18)
+                .border_radius(style::corner_radius(18.0))
                 .boxed(),
             _ => container(
                 container(icon(kind_icon(kind), 84.0, accent.scale_alpha(0.28))).center(120),
@@ -456,7 +459,7 @@ impl CardDependency {
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .content_fit(ContentFit::Cover)
-                        .border_radius(10),
+                        .border_radius(style::corner_radius(10.0)),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -569,7 +572,7 @@ impl CardDependency {
                 .width(104)
                 .height(146)
                 .content_fit(ContentFit::Cover)
-                .border_radius(10)
+                .border_radius(style::corner_radius(10.0))
                 .boxed(),
             Some(ImageSlot::Loading) => manga_cover_placeholder(t, true, false),
             Some(ImageSlot::Failed) => {
@@ -714,7 +717,7 @@ impl CardDependency {
                 .width(Length::Fill)
                 .height(IMAGE_PREVIEW_HEIGHT)
                 .content_fit(ContentFit::Cover)
-                .border_radius(12)
+                .border_radius(style::corner_radius(12.0))
                 .boxed(),
             Some(ImageSlot::Failed) => retryable(
                 media_placeholder(
@@ -754,7 +757,7 @@ impl CardDependency {
                         .width(Length::Fill)
                         .height(VIDEO_PREVIEW_HEIGHT)
                         .content_fit(ContentFit::Cover)
-                        .border_radius(12),
+                        .border_radius(style::corner_radius(12.0)),
                     container(
                         container(icon(Icon::Play, 20.0, t.text))
                             .center(46)

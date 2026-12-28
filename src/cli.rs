@@ -138,6 +138,10 @@ fn add_bookmark(input: &str, allow_duplicate: bool) -> i32 {
         eprintln!("bkmrk: couldn't save bookmark: {error}");
         return EXIT_ERROR;
     }
+    let (_, starter_note) = storage::trash_starters(&paths.library, &mut library);
+    if let Some(note) = starter_note {
+        eprintln!("bkmrk: warning: {note}");
+    }
 
     println!("Added bookmark {}: {}", bookmark.id, bookmark.title);
     EXIT_OK

@@ -103,6 +103,17 @@ impl Paths {
     }
 }
 
+/// How the navigation sidebar sits in the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarStyle {
+    /// Flush against the window edges, matching the original layout.
+    #[default]
+    Attached,
+    /// Inset as a raised panel with all borders visible and a shadow.
+    Detached,
+}
+
 /// User preferences that are not part of the bookmark collection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,6 +125,10 @@ pub struct Settings {
     pub theme: String,
     /// Whether the sidebar is collapsed to an icon rail.
     pub sidebar_collapsed: bool,
+    /// Whether the sidebar is attached to the window edges or detached as a
+    /// raised, fully bordered panel.
+    #[serde(default)]
+    pub sidebar_style: SidebarStyle,
     /// User-selected library folder; `None` means the default data folder.
     pub library_path: Option<PathBuf>,
     /// Whether metadata and remote preview images are fetched automatically.
@@ -122,6 +137,9 @@ pub struct Settings {
     /// Whether bookmarks tagged `+18` or `18+` are hidden in All bookmarks.
     #[serde(default)]
     pub hide_restricted_in_all: bool,
+    /// Whether panels, cards, and controls use the rounded corner style.
+    #[serde(default = "default_rounded_corners")]
+    pub rounded_corners: bool,
     /// Whether bkmrk checks GitHub for app updates.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
@@ -140,6 +158,10 @@ fn default_auto_previews() -> bool {
     true
 }
 
+fn default_rounded_corners() -> bool {
+    true
+}
+
 fn default_check_for_updates() -> bool {
     true
 }
@@ -150,9 +172,11 @@ impl Default for Settings {
             theme_id: None,
             theme: String::from(theme::DEFAULT_NAME),
             sidebar_collapsed: false,
+            sidebar_style: SidebarStyle::Attached,
             library_path: None,
             auto_previews: true,
             hide_restricted_in_all: false,
+            rounded_corners: true,
             check_for_updates: true,
             cache_max_bytes: None,
             media_max_bytes: None,
@@ -392,6 +416,12 @@ pub fn load_or_seed(paths: &Paths) -> (Library, Option<String>) {
     notes.extend(load_notes);
     let mut library = Library::new();
     library.bookmarks = bookmarks;
+    if library.bookmarks.iter().any(|bookmark| !bookmark.starter) {
+        let (_, error) = trash_starters(&paths.library, &mut library);
+        if let Some(error) = error {
+            notes.push(error);
+        }
+    }
     let note = (!notes.is_empty()).then(|| notes.join(" "));
     (library, note)
 }
@@ -491,6 +521,39 @@ pub fn move_to_trash(library_root: &Path, id: Uuid) -> io::Result<()> {
         let _ = file.set_modified(SystemTime::now());
     }
     Ok(())
+}
+
+/// Move every mutable starter-shelf bookmark to Trash and remove it from `library`.
+/// Returns the removed bookmarks plus a user-facing error when a move failed.
+pub fn trash_starters(
+    library_root: &Path,
+    library: &mut Library,
+) -> (Vec<Bookmark>, Option<String>) {
+    let starters: Vec<Bookmark> = library
+        .bookmarks
+        .iter()
+        .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
+        .cloned()
+        .collect();
+    let mut removed = Vec::new();
+    let mut error_note = None;
+    for bookmark in starters {
+        match move_to_trash(library_root, bookmark.id) {
+            Ok(()) => {
+                library.remove(bookmark.id);
+                removed.push(bookmark);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    bookmark = %bookmark.id,
+                    error = %error,
+                    "couldn't move sample bookmark to Trash"
+                );
+                error_note = Some(format!("Couldn't move a sample bookmark to Trash: {error}"));
+            }
+        }
+    }
+    (removed, error_note)
 }
 
 /// Load every record in `trash/`, resolving Syncthing conflicts without dropping entries.
@@ -1588,9 +1651,11 @@ mod tests {
             ThemeId::Light.index()
         );
         assert!(!settings.sidebar_collapsed);
+        assert_eq!(settings.sidebar_style, SidebarStyle::Attached);
         assert_eq!(settings.library_path, None);
         assert!(settings.auto_previews);
         assert!(!settings.hide_restricted_in_all);
+        assert!(settings.rounded_corners);
         assert!(settings.check_for_updates);
         assert_eq!(settings.cache_max_bytes, None);
         assert_eq!(settings.media_max_bytes, None);
@@ -1606,6 +1671,39 @@ mod tests {
         let policy = CleanupPolicy::from_settings(&capped);
         assert_eq!(policy.cache_max_bytes, Some(2048));
         assert_eq!(policy.media_max_bytes, Some(4096));
+    }
+
+    #[test]
+    fn sidebar_style_defaults_attached_and_persists_detached() {
+        let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert_eq!(old_settings.sidebar_style, SidebarStyle::Attached);
+
+        let detached: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","sidebar_style":"detached"}"#).unwrap();
+        assert_eq!(detached.sidebar_style, SidebarStyle::Detached);
+        assert_eq!(Settings::default().sidebar_style, SidebarStyle::Attached);
+
+        let (_dir, paths) = temp_paths();
+        save_settings(&paths, &detached).unwrap();
+        assert_eq!(
+            load_settings(&paths).unwrap().sidebar_style,
+            SidebarStyle::Detached
+        );
+    }
+
+    #[test]
+    fn rounded_corners_default_on_and_can_be_disabled() {
+        let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert!(old_settings.rounded_corners);
+
+        let square: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","rounded_corners":false}"#).unwrap();
+        assert!(!square.rounded_corners);
+        assert!(Settings::default().rounded_corners);
+
+        let (_dir, paths) = temp_paths();
+        save_settings(&paths, &square).unwrap();
+        assert!(!load_settings(&paths).unwrap().rounded_corners);
     }
 
     #[test]
@@ -1682,6 +1780,28 @@ mod tests {
         let (reloaded, note) = load_or_seed(&paths);
         assert!(note.is_none());
         assert!(reloaded.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn loading_a_library_with_a_user_bookmark_trashes_starters() {
+        let (_dir, paths) = temp_paths();
+        let (mut library, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        let saved = library.add_url("https://example.com/mine").unwrap();
+        save_bookmark(&paths.library, &saved).unwrap();
+
+        let (loaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(loaded.bookmarks.len(), 1);
+        assert_eq!(loaded.bookmarks[0].id, saved.id);
+        assert_eq!(loaded.starter_count(), 0);
+        assert_eq!(
+            fs::read_dir(paths.library.join("items")).unwrap().count(),
+            1
+        );
+        let (trash, note) = load_trash(&paths.library);
+        assert!(note.is_none());
+        assert_eq!(trash.len(), 8);
     }
 
     #[test]

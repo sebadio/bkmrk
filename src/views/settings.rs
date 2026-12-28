@@ -6,11 +6,12 @@ use iced::widget::{
 use iced::{Center, Element, Font, Length, Theme, Widget};
 
 use crate::core::bookmark::Kind;
+use crate::storage::SidebarStyle;
 use crate::style;
 use crate::theme;
 use crate::update::{LibrarySwitchMessage, SettingsMessage};
 use crate::views::{button_content, pad};
-use crate::widgets::{Icon, icon, spinner};
+use crate::widgets::{CollapsibleSection, Icon, collapsible, icon, spinner};
 use crate::{App, CONTROL_HEIGHT, MODAL_WIDTH, bold, shorten};
 
 impl App {
@@ -22,7 +23,6 @@ impl App {
             .iter()
             .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
             .count();
-        let total = self.library.bookmarks.len();
 
         let back = button(
             row![
@@ -66,31 +66,142 @@ impl App {
             theme_rows = theme_rows.push(cards);
         }
 
-        let theme_section = container(
+        let theme_header = row![
+            icon(Icon::Swatch, 16.0, t.accent),
             column![
-                row![
-                    icon(Icon::Palette, 18.0, t.accent),
-                    column![
-                        text("Theme").size(18).font(bold()).color(t.text),
-                        text("Switch between iced's built-in themes or bkmrk's midnight palette.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                    space::horizontal(),
-                    text(format!("{} themes", self.themes.len()))
-                        .size(11)
-                        .color(t.text_faint),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                space().height(2),
-                theme_rows,
+                text("Theme").size(16).font(bold()).color(t.text),
+                text("Switch between iced's built-in themes or bkmrk's midnight palette.")
+                    .size(12)
+                    .color(t.text_muted),
             ]
-            .spacing(12)
+            .spacing(2),
+            space::horizontal(),
+            text(format!("{} themes", self.themes.len()))
+                .size(11)
+                .color(t.text_faint),
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let theme_block = column![theme_header, theme_rows]
+            .spacing(10)
+            .width(Length::Fill);
+
+        let shape_block = column![
+            row![
+                icon(Icon::LayoutGrid, 16.0, t.accent),
+                column![
+                    text("Shape").size(16).font(bold()).color(t.text),
+                    text("Personalize the corner style of panels, cards, and controls.")
+                        .size(12)
+                        .color(t.text_muted),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                text(if self.settings.rounded_corners {
+                    "Rounded"
+                } else {
+                    "Rectangle"
+                })
+                .size(12)
+                .font(bold())
+                .color(t.text_soft),
+                toggler(self.settings.rounded_corners)
+                    .on_toggle(SettingsMessage::ToggleRoundedCorners)
+                    .size(22.0)
+                    .text_size(13.0)
+                    .spacing(10.0)
+                    .style(style::toggler_style),
+            ]
+            .spacing(10)
+            .align_y(Center)
             .width(Length::Fill),
-        )
+            text(if self.settings.rounded_corners {
+                "Rounded corners are on, using bkmrk's default soft shapes across the interface."
+            } else {
+                "Rounded corners are off. Panels, cards, media, and controls use sharp rectangles while keeping the same spacing and colors."
+            })
+            .size(12)
+            .line_height(1.4)
+            .color(t.text_soft)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let sidebar_block = column![
+            row![
+                icon(Icon::PanelClose, 16.0, t.accent),
+                column![
+                    text("Sidebar").size(16).font(bold()).color(t.text),
+                    text("Personalize how the sidebar sits in the window.")
+                        .size(12)
+                        .color(t.text_muted),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                text(match self.settings.sidebar_style {
+                    SidebarStyle::Attached => "Attached",
+                    SidebarStyle::Detached => "Detached",
+                })
+                .size(12)
+                .font(bold())
+                .color(t.text_soft),
+                toggler(self.settings.sidebar_style == SidebarStyle::Detached)
+                    .on_toggle(|detached| {
+                        SettingsMessage::SetSidebarStyle(if detached {
+                            SidebarStyle::Detached
+                        } else {
+                            SidebarStyle::Attached
+                        })
+                    })
+                    .size(22.0)
+                    .text_size(13.0)
+                    .spacing(10.0)
+                    .style(style::toggler_style),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .width(Length::Fill),
+            text(match self.settings.sidebar_style {
+                SidebarStyle::Attached => "The sidebar is attached to the window edges, using the full sidebar column.",
+                SidebarStyle::Detached => "The sidebar floats as an inset raised panel with all borders visible and a shadow, while keeping the same footprint.",
+            })
+            .size(12)
+            .line_height(1.4)
+            .color(t.text_soft)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let appearance_header = row![
+            icon(Icon::Palette, 18.0, t.accent),
+            column![
+                text("Appearance").size(18).font(bold()).color(t.text),
+                text("Theme, corner shape, and sidebar style.")
+                    .size(12)
+                    .color(t.text_muted),
+            ]
+            .spacing(3),
+        ]
+        .spacing(10)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let appearance_content = column![theme_block, shape_block, sidebar_block]
+            .spacing(18)
+            .width(Length::Fill);
+
+        let appearance_section = container(collapsible(
+            t,
+            appearance_header,
+            self.section_open(CollapsibleSection::Appearance),
+            SettingsMessage::ToggleSection(CollapsibleSection::Appearance),
+            pad(5.0, 10.0, 5.0, 10.0),
+            appearance_content,
+        ))
         .padding(18)
         .width(Length::Fill)
         .style(style::panel);
@@ -310,132 +421,61 @@ impl App {
         .width(Length::Fill)
         .style(style::panel);
 
-        let mut library_body = column![
-            text(
-                "bkmrk planted a starter shelf on first launch. Removing the samples moves their bookmark records to Trash, where you can restore them or empty Trash to delete them permanently; unused sample artwork is removed by a later cleanup, and bookmarks you added are never touched."
-            )
-            .size(12)
-            .line_height(1.4)
-            .color(t.text_muted),
-        ]
-        .spacing(12)
-        .width(Length::Fill);
-
-        if starters > 0 {
-            library_body = library_body.push(
-                row![
-                    button(
-                        row![
-                            icon(Icon::Trash, 14.0, t.danger),
-                            text(format!(
-                                "Remove {starters} sample {}",
-                                if starters == 1 {
-                                    "bookmark"
-                                } else {
-                                    "bookmarks"
-                                }
-                            ))
-                            .size(13)
-                            .font(bold())
-                            .color(t.danger),
-                        ]
-                        .spacing(7)
-                        .align_y(Center),
-                    )
-                    .on_press(SettingsMessage::RemoveStarterBookmarks)
-                    .padding([9, 14])
-                    .style(style::danger_action_button),
-                    text("One click · no confirmation")
-                        .size(11)
-                        .color(t.text_faint),
-                ]
-                .spacing(12)
-                .align_y(Center)
-                .boxed(),
-            );
-        } else {
-            library_body = library_body.push(
-                row![
-                    icon(Icon::CircleCheck, 14.0, t.success),
-                    text("Starter shelf cleared — this library is entirely yours.")
-                        .size(12)
-                        .font(bold())
-                        .color(t.text_soft),
-                ]
-                .spacing(8)
-                .align_y(Center)
-                .boxed(),
-            );
-        }
-
-        library_body = library_body.push(
-            row![
-                icon(Icon::HardDrive, 12.0, t.text_faint),
-                text(format!(
-                    "{total} {} in the library · {}",
-                    if total == 1 { "bookmark" } else { "bookmarks" },
-                    self.paths.library.display()
-                ))
-                .size(11)
-                .color(t.text_faint),
-            ]
-            .spacing(6)
-            .align_y(Center)
-            .boxed(),
-        );
-
         let starter_section = container(
-            column![
-                row![
-                    icon(Icon::Sparkles, 18.0, t.accent),
-                    column![
-                        text("Starter bookmarks")
-                            .size(18)
-                            .font(bold())
-                            .color(t.text),
-                        text("A one-click clean-up for the bundled sample shelf.")
-                            .size(12)
-                            .color(t.text_muted),
+            row![
+                icon(Icon::Sparkles, 18.0, t.accent),
+                text("Starter bookmarks")
+                    .size(18)
+                    .font(bold())
+                    .color(t.text),
+                space::horizontal(),
+                button(
+                    row![
+                        icon(Icon::Trash, 14.0, t.danger),
+                        text(format!(
+                            "Remove {starters} sample {}",
+                            if starters == 1 {
+                                "bookmark"
+                            } else {
+                                "bookmarks"
+                            }
+                        ))
+                        .size(13)
+                        .font(bold())
+                        .color(t.danger),
                     ]
-                    .spacing(3),
-                    space::horizontal(),
-                    container(
-                        text(format!("{starters} of {total}"))
-                            .size(11)
-                            .font(bold())
-                            .color(if starters > 0 { t.accent } else { t.success }),
-                    )
-                    .padding([4, 9])
-                    .style(style::pill(if starters > 0 {
-                        t.accent.scale_alpha(0.14)
-                    } else {
-                        t.success.scale_alpha(0.14)
-                    },)),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                library_body,
+                    .spacing(7)
+                    .align_y(Center),
+                )
+                .on_press(SettingsMessage::RemoveStarterBookmarks)
+                .padding([9, 14])
+                .style(style::danger_action_button),
             ]
-            .spacing(12)
+            .spacing(10)
+            .align_y(Center)
             .width(Length::Fill),
         )
         .padding(18)
         .width(Length::Fill)
-        .style(style::panel);
+        .style(style::panel)
+        .boxed();
 
+        let mut sections = column![
+            update_section,
+            appearance_section,
+            preview_section,
+            content_section,
+            folder_section
+        ]
+        .spacing(16)
+        .width(Length::Fill);
+        if starters > 0 {
+            sections = sections.push(starter_section);
+        }
         let body = scrollable(
-            column![
-                theme_section,
-                preview_section,
-                content_section,
-                update_section,
-                folder_section,
-                starter_section
-            ]
-            .spacing(16)
-            .padding(pad(0.0, 4.0, 24.0, 2.0))
-            .width(Length::Fill),
+            sections
+                .padding(pad(0.0, 4.0, 24.0, 2.0))
+                .width(Length::Fill),
         )
         .height(Length::Fill)
         .width(Length::Fill)

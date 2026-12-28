@@ -297,6 +297,26 @@ impl App {
         self.invalidate_visible();
     }
 
+    /// Move removable starter bookmarks to Trash, clearing their UI state.
+    pub(crate) fn trash_starter_bookmarks(&mut self) -> (usize, Option<String>) {
+        let (removed, error_note) = storage::trash_starters(&self.paths.library, &mut self.library);
+        for bookmark in &removed {
+            self.clear_bookmark_state(bookmark.id);
+        }
+        let mut note = if removed.is_empty() {
+            None
+        } else {
+            self.refresh_trash()
+        };
+        if let Some(error) = error_note {
+            note = Some(error);
+        }
+        if !removed.is_empty() {
+            self.pending_delete = None;
+        }
+        (removed.len(), note)
+    }
+
     pub(crate) fn refresh_trash(&mut self) -> Option<String> {
         let (trash, note) = storage::load_trash(&self.paths.library);
         self.trash = trash;
@@ -369,6 +389,7 @@ impl App {
 
         self.paths = switched.paths;
         self.settings = switched.settings;
+        crate::style::set_rounded_corners(self.settings.rounded_corners);
         self.library = switched.library;
         self.clear_drag();
         self.trash = switched.trash;

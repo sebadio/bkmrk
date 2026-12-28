@@ -47,6 +47,9 @@ pub enum Icon {
     Pencil,
     RotateCcw,
     GripVertical,
+    ChevronDown,
+    ChevronRight,
+    Swatch,
 }
 
 pub(crate) fn kind_icon(kind: Kind) -> Icon {
@@ -102,6 +105,9 @@ pub(crate) fn icon<M: 'static>(kind: Icon, size: f32, color: Color) -> Element<'
         Icon::Pencil => lucide::pencil::<Theme>(),
         Icon::RotateCcw => lucide::rotate_ccw::<Theme>(),
         Icon::GripVertical => lucide::grip_vertical::<Theme>(),
+        Icon::ChevronDown => lucide::chevron_down::<Theme>(),
+        Icon::ChevronRight => lucide::chevron_right::<Theme>(),
+        Icon::Swatch => lucide::swatch_book::<Theme>(),
     };
 
     glyph.size(size).line_height(1.0).color(color).boxed()

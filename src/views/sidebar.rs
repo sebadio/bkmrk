@@ -6,9 +6,10 @@ use iced::{Center, Color, Element, Font, Length, Padding, Widget};
 
 use crate::core::bookmark::{Kind, is_restricted_tag};
 use crate::core::query::{View, tag_counts};
+use crate::storage::SidebarStyle;
 use crate::style;
 use crate::views::{pad, tooltip_box};
-use crate::widgets::{Icon, icon, kind_icon};
+use crate::widgets::{CollapsibleSection, Icon, collapsible, icon, kind_icon};
 use crate::{App, Message, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, bold, shorten};
 
 impl App {
@@ -140,7 +141,6 @@ impl App {
             }
 
             nav = nav.push(space().height(10).boxed());
-            nav = nav.push(section_label("TAGS", t));
 
             let mut tags: Vec<(String, usize)> = tag_counts(&self.library.bookmarks);
             if let Some(active) = active_tag
@@ -155,8 +155,9 @@ impl App {
                 tags.push((active.to_string(), count));
             }
 
+            let mut tags_content = column![].spacing(4).width(Length::Fill);
             if tags.is_empty() {
-                nav = nav.push(
+                tags_content = tags_content.push(
                     container(
                         text("Tags appear here as you add them.")
                             .size(11)
@@ -168,7 +169,7 @@ impl App {
             } else {
                 for (tag, count) in tags {
                     let selected = active_tag == Some(tag.as_str());
-                    nav = nav.push(
+                    tags_content = tags_content.push(
                         button(
                             row![
                                 icon(
@@ -199,6 +200,15 @@ impl App {
                     );
                 }
             }
+
+            nav = nav.push(collapsible(
+                t,
+                text("TAGS").size(10).font(bold()).color(t.text_faint),
+                self.section_open(CollapsibleSection::Tags),
+                Message::ToggleSection(CollapsibleSection::Tags),
+                pad(5.0, 10.0, 5.0, 10.0),
+                tags_content,
+            ));
         }
 
         let brand_tile = container(icon(Icon::Bookmark, 19.0, t.on_accent))
@@ -328,20 +338,38 @@ impl App {
             .boxed()
         };
 
-        container(content)
-            .width(if collapsed {
-                SIDEBAR_COLLAPSED_WIDTH
-            } else {
-                SIDEBAR_WIDTH
-            })
+        let outer_width = if collapsed {
+            SIDEBAR_COLLAPSED_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
+        match self.settings.sidebar_style {
+            SidebarStyle::Attached => container(content)
+                .width(outer_width)
+                .height(Length::Fill)
+                .padding(if collapsed {
+                    Padding::from([22, 10])
+                } else {
+                    Padding::from([22, 16])
+                })
+                .style(style::sidebar)
+                .boxed(),
+            SidebarStyle::Detached => container(
+                container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(if collapsed {
+                        Padding::from([12, 2])
+                    } else {
+                        Padding::from([12, 8])
+                    })
+                    .style(style::detached_sidebar),
+            )
+            .width(outer_width)
             .height(Length::Fill)
-            .padding(if collapsed {
-                Padding::from([22, 10])
-            } else {
-                Padding::from([22, 16])
-            })
-            .style(style::sidebar)
-            .boxed()
+            .padding(Padding::from([10, 8]))
+            .boxed(),
+        }
     }
 }
 

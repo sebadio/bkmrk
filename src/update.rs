@@ -51,6 +51,10 @@ impl App {
             Message::AddForm(message) => self.handle_add_form(message),
             Message::Search(message) => self.handle_search(message),
             Message::Settings(message) => self.handle_settings(message),
+            Message::ToggleSection(section) => {
+                self.toggle_section(section);
+                Task::none()
+            }
             Message::Update(message) => self.handle_update(message),
             Message::LibrarySwitch(message) => self.handle_library_switch(message),
             Message::LibrarySwitched(result) => self.handle_library_switched(result),

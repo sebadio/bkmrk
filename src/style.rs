@@ -3,6 +3,8 @@
 //! Every style closure reads the active iced theme, so switching themes updates
 //! the whole interface — including the custom cards and sidebar.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use iced::widget::{button, checkbox, container, scrollable, text_input, toggler};
 use iced::{Border, Color, Shadow, Theme, Vector};
 
@@ -23,6 +25,25 @@ const KIND_TINT_LIGHT_MIX: f32 = 0.07;
 const KIND_BORDER_DARK_MIX: f32 = 0.34;
 const KIND_BORDER_LIGHT_MIX: f32 = 0.30;
 const DROPDOWN_SURFACE_MIX: f32 = 0.035;
+
+/// Whether panels, cards, controls, and media use the rounded shape language.
+/// Kept in process-wide state because iced style callbacks only receive the active theme.
+static ROUNDED_CORNERS: AtomicBool = AtomicBool::new(true);
+
+/// Update the global corner style used by all style helpers.
+pub fn set_rounded_corners(rounded: bool) {
+    ROUNDED_CORNERS.store(rounded, Ordering::Relaxed);
+}
+
+fn radius_for(rounded_corners: bool, radius: f32) -> f32 {
+    if rounded_corners { radius } else { 0.0 }
+}
+
+/// Resolve a rounded design radius to either the current rounded value or a
+/// sharp rectangle when the user disables rounded corners.
+pub fn corner_radius(radius: f32) -> f32 {
+    radius_for(ROUNDED_CORNERS.load(Ordering::Relaxed), radius)
+}
 
 /// Concrete colors derived from the active theme, for use in view code.
 #[derive(Debug, Clone, Copy)]
@@ -187,8 +208,24 @@ pub fn sidebar(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border,
             width: 1.0,
-            radius: 0.0.into(),
+            radius: corner_radius(0.0).into(),
         },
+        ..container::Style::default()
+    }
+}
+
+/// Detached sidebar surface: an inset raised panel with every border visible.
+pub fn detached_sidebar(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_sidebar.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border_strong,
+            width: 1.0,
+            radius: corner_radius(14.0).into(),
+        },
+        shadow: shadow(tones, 20.0, 5.0),
         ..container::Style::default()
     }
 }
@@ -212,7 +249,7 @@ pub fn panel(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border,
             width: 1.0,
-            radius: 14.0.into(),
+            radius: corner_radius(14.0).into(),
         },
         shadow: shadow(tones, 14.0, 4.0),
         ..container::Style::default()
@@ -228,7 +265,7 @@ pub fn tooltip(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border_strong,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: corner_radius(8.0).into(),
         },
         shadow: shadow(tones, 10.0, 3.0),
         ..container::Style::default()
@@ -250,7 +287,7 @@ pub fn card(kind: Kind, drag_over: bool) -> impl Fn(&Theme) -> container::Style 
                     tones.kind_border(kind)
                 },
                 width: if drag_over { 2.5 } else { 1.0 },
-                radius: 18.0.into(),
+                radius: corner_radius(18.0).into(),
             },
             shadow: shadow(tones, if drag_over { 28.0 } else { 20.0 }, 8.0),
             ..container::Style::default()
@@ -270,7 +307,7 @@ pub fn restricted_veil(theme: &Theme) -> container::Style {
         ),
         text_color: Some(tones.text),
         border: Border {
-            radius: 18.0.into(),
+            radius: corner_radius(18.0).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -294,7 +331,7 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
                 tones.border
             },
             width: if focused { 1.5 } else { 1.0 },
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
         },
         placeholder: tones.text_faint,
         value: tones.text,
@@ -312,7 +349,7 @@ pub fn search_box(open: bool) -> impl Fn(&Theme) -> container::Style {
             border: Border {
                 color: if open { tones.accent } else { tones.border },
                 width: if open { 1.5 } else { 1.0 },
-                radius: 10.0.into(),
+                radius: corner_radius(10.0).into(),
             },
             ..container::Style::default()
         }
@@ -341,7 +378,7 @@ pub fn key_badge(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border,
             width: 1.0,
-            radius: 5.0.into(),
+            radius: corner_radius(5.0).into(),
         },
         ..container::Style::default()
     }
@@ -356,7 +393,7 @@ pub fn dropdown(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border,
             width: 1.0,
-            radius: 12.0.into(),
+            radius: corner_radius(12.0).into(),
         },
         shadow: shadow_with_alpha(tones, 40.0, 16.0, 0.45, 0.16),
         ..container::Style::default()
@@ -372,7 +409,7 @@ pub fn suggestion_row(theme: &Theme, status: button::Status) -> button::Style {
         background: hot.then(|| tones.bg_hover.into()),
         text_color: tones.text_soft,
         border: Border {
-            radius: 8.0.into(),
+            radius: corner_radius(8.0).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -403,7 +440,7 @@ pub fn modal_dialog(theme: &Theme) -> container::Style {
         border: Border {
             color: tones.border,
             width: 1.0,
-            radius: 16.0.into(),
+            radius: corner_radius(16.0).into(),
         },
         shadow: shadow_with_alpha(tones, 48.0, 18.0, 0.50, 0.20),
         ..container::Style::default()
@@ -425,7 +462,7 @@ pub fn upload_button(theme: &Theme, status: button::Status) -> button::Style {
                 tones.border_strong
             },
             width: 1.0,
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -457,7 +494,7 @@ pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Styl
                 tones.border_strong
             },
             width: 1.0,
-            radius: 5.0.into(),
+            radius: corner_radius(5.0).into(),
         },
         text_color: Some(tones.text_soft),
     }
@@ -498,7 +535,7 @@ pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
         text_color: Some(tones.text),
-        border_radius: Some(10.0.into()),
+        border_radius: Some(corner_radius(10.0).into()),
         padding_ratio: 0.18,
     }
 }
@@ -516,7 +553,7 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(background.into()),
         text_color: tones.on_accent,
         border: Border {
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -539,7 +576,7 @@ pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style 
         border: Border {
             color: border,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -558,7 +595,7 @@ pub fn ghost_button(theme: &Theme, status: button::Status) -> button::Style {
         background,
         text_color: tones.text_soft,
         border: Border {
-            radius: 9.0.into(),
+            radius: corner_radius(9.0).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -579,7 +616,7 @@ pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
             tones.text_muted
         },
         border: Border {
-            radius: 9.0.into(),
+            radius: corner_radius(9.0).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -603,7 +640,24 @@ pub fn danger_action_button(theme: &Theme, status: button::Status) -> button::St
         border: Border {
             color: tones.danger.scale_alpha(if hovered { 0.8 } else { 0.4 }),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Clickable header for collapsible sections.
+pub fn collapsible_header(theme: &Theme, status: button::Status) -> button::Style {
+    let tones = Tones::from_theme(theme);
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+
+    button::Style {
+        background: hot.then(|| tones.bg_hover.into()),
+        text_color: tones.text_soft,
+        border: Border {
+            radius: corner_radius(8.0).into(),
+            ..Border::default()
         },
         shadow: Shadow::default(),
         snap: true,
@@ -640,7 +694,7 @@ pub fn nav_button(
                     Color::TRANSPARENT
                 },
                 width: if selected { 1.0 } else { 0.0 },
-                radius: 10.0.into(),
+                radius: corner_radius(10.0).into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -667,7 +721,7 @@ pub fn tag_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::
                 tones.text_muted
             },
             border: Border {
-                radius: 8.0.into(),
+                radius: corner_radius(8.0).into(),
                 ..Border::default()
             },
             shadow: Shadow::default(),
@@ -684,7 +738,7 @@ pub fn chip_button(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(if hot { tones.bg_hover } else { tones.bg_chip }.into()),
         text_color: tones.text_soft,
         border: Border {
-            radius: 7.0.into(),
+            radius: corner_radius(7.0).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -717,7 +771,7 @@ pub fn theme_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::
                     tones.border
                 },
                 width: if selected { 1.5 } else { 1.0 },
-                radius: 12.0.into(),
+                radius: corner_radius(12.0).into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -731,7 +785,7 @@ pub fn notice(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: 10.0.into(),
+            radius: corner_radius(10.0).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -743,7 +797,7 @@ fn rounded_badge(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: 100.0.into(),
+            radius: corner_radius(100.0).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -768,7 +822,7 @@ pub fn swatch(background: Color) -> impl Fn(&Theme) -> container::Style {
         border: Border {
             color: Tones::from_theme(theme).border_strong,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: corner_radius(4.0).into(),
         },
         ..container::Style::default()
     }
@@ -780,7 +834,7 @@ pub fn media(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: 12.0.into(),
+            radius: corner_radius(12.0).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -809,7 +863,7 @@ pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable
         scroller: scrollable::Scroller {
             background: tones.text_muted.scale_alpha(0.5).into(),
             border: Border {
-                radius: 2.0.into(),
+                radius: corner_radius(2.0).into(),
                 ..Border::default()
             },
         },
@@ -819,4 +873,16 @@ pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable
     style.horizontal_rail = rail;
     style.gap = None;
     style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corner_radius_switches_between_rounded_and_rectangle() {
+        assert_eq!(radius_for(true, 14.0), 14.0);
+        assert_eq!(radius_for(false, 14.0), 0.0);
+        assert_eq!(radius_for(false, 100.0), 0.0);
+    }
 }

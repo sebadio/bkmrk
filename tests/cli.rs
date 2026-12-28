@@ -145,6 +145,46 @@ fn add_writes_one_item_and_rejects_duplicates() {
 }
 
 #[test]
+fn add_moves_starter_bookmarks_to_trash() {
+    let sandbox = Sandbox::new();
+    let library = sandbox.default_library();
+    let items = library.join("items");
+    fs::create_dir_all(&items).unwrap();
+    let starter_id = uuid::Uuid::new_v4();
+    let starter = serde_json::json!({
+        "id": starter_id,
+        "url": "https://example.com/sample",
+        "kind": "link",
+        "title": "Sample bookmark",
+        "description": "Sample",
+        "site": "Example",
+        "created_at": "2026-01-01T00:00:00.000Z",
+        "starter": true
+    });
+    fs::write(
+        items.join(format!("{starter_id}.json")),
+        serde_json::to_vec(&starter).unwrap(),
+    )
+    .unwrap();
+
+    let output = sandbox.run(&["add", "https://example.com/mine"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (id, _) = parse_added_line(&String::from_utf8_lossy(&output.stdout));
+    assert!(items.join(format!("{id}.json")).exists());
+    assert!(!items.join(format!("{starter_id}.json")).exists());
+    assert!(
+        library
+            .join("trash")
+            .join(format!("{starter_id}.json"))
+            .exists()
+    );
+}
+
+#[test]
 fn add_uses_the_configured_library_folder() {
     let sandbox = Sandbox::new();
     let custom_library = sandbox.root.join("custom-library");
