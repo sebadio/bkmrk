@@ -302,6 +302,10 @@ pub fn restricted_backdrop(kind: Kind, opacity: f32) -> impl Fn(&Theme) -> conta
         let tones = Tones::from_theme(theme);
         container::Style {
             background: Some(tones.kind_tint(kind).scale_alpha(opacity).into()),
+            border: Border {
+                radius: corner_radius(18.0).into(),
+                ..Border::default()
+            },
             ..container::Style::default()
         }
     }
@@ -899,5 +903,17 @@ mod tests {
         assert_eq!(radius_for(true, 14.0), 14.0);
         assert_eq!(radius_for(false, 14.0), 0.0);
         assert_eq!(radius_for(false, 100.0), 0.0);
+    }
+
+    #[test]
+    fn restricted_card_layers_match_the_card_border_radius() {
+        let theme = Theme::Dark;
+        let expected = corner_radius(18.0).into();
+        assert_eq!(card(Kind::Link, false)(&theme).border.radius, expected);
+        assert_eq!(
+            restricted_backdrop(Kind::Link, 1.0)(&theme).border.radius,
+            expected
+        );
+        assert_eq!(restricted_veil(1.0)(&theme).border.radius, expected);
     }
 }
