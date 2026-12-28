@@ -258,6 +258,16 @@ impl App {
         match result {
             Ok(outcome) => {
                 let image = outcome.image;
+                #[cfg(feature = "debug")]
+                let debug_detail = format!(
+                    "original={}x{} handle=[{}] blurred=[{}] total={} bytes",
+                    image.width,
+                    image.height,
+                    loader::debug_handle_info(&image.handle),
+                    loader::debug_handle_info(&image.blurred),
+                    loader::handle_pixel_bytes(&image.handle)
+                        + loader::handle_pixel_bytes(&image.blurred),
+                );
                 let dimensions = format!("{} × {}", image.width, image.height);
                 self.images.insert(
                     id,
@@ -268,6 +278,8 @@ impl App {
                         height: image.height,
                     },
                 );
+                #[cfg(feature = "debug")]
+                self.log_image_event("loaded", id, &debug_detail);
                 let mut changed = false;
                 if self
                     .library
@@ -387,6 +399,7 @@ impl App {
     pub(crate) fn schedule_visible_images(&mut self) -> Task<Message> {
         if self.loading || self.trash_open || self.show_settings {
             self.hovered_card = None;
+            self.retain_images_in_window(&[]);
             return Task::none();
         }
         let columns = columns_for_feed_width(self.feed_width).max(1);
@@ -396,6 +409,7 @@ impl App {
             self.feed_scroll_y,
             self.feed_height,
         );
+        self.retain_images_in_window(&ids);
         if let Some(hovered) = self.hovered_card
             && self.feed_width > 0.0
         {
@@ -436,6 +450,109 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Cache decoded image handles that leave the visible feed window in a
+    /// byte-bounded LRU so scrolling back can reuse them without decoding
+    /// again. In-flight loads stay registered until they finish so their
+    /// metadata and preview hashes can still be persisted. Non-ready slots
+    /// are dropped immediately.
+    pub(crate) fn retain_images_in_window(&mut self, visible: &[Uuid]) {
+        for id in visible {
+            self.remove_from_offscreen_lru(*id);
+        }
+        let images = &self.images;
+        self.offscreen_image_lru.retain(|id| {
+            !visible.contains(id) && matches!(images.get(id), Some(ImageSlot::Ready { .. }))
+        });
+
+        let stale: Vec<Uuid> = self
+            .images
+            .iter()
+            .filter(|(id, slot)| {
+                !visible.contains(id)
+                    && !matches!(slot, ImageSlot::Loading | ImageSlot::Ready { .. })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.remove_image_entry(id);
+        }
+
+        let mut newly_offscreen: Vec<Uuid> = self
+            .images
+            .iter()
+            .filter(|(id, slot)| {
+                !visible.contains(id)
+                    && matches!(slot, ImageSlot::Ready { .. })
+                    && !self.offscreen_image_lru.contains(id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        newly_offscreen.sort_unstable();
+        self.offscreen_image_lru.extend(newly_offscreen);
+
+        let mut offscreen_bytes: usize = self
+            .offscreen_image_lru
+            .iter()
+            .filter_map(|id| self.images.get(id))
+            .map(image_slot_bytes)
+            .sum();
+        while offscreen_bytes > self.offscreen_image_budget {
+            let Some(id) = self.offscreen_image_lru.pop_front() else {
+                break;
+            };
+            let slot_bytes = self.images.get(&id).map_or(0, image_slot_bytes);
+            let slot = self.images.remove(&id);
+            self.image_versions.remove(&id);
+            offscreen_bytes = offscreen_bytes.saturating_sub(slot_bytes);
+            if let Some(slot) = slot {
+                #[cfg(feature = "debug")]
+                let detail = describe_image_slot(&slot);
+                drop(slot);
+                #[cfg(feature = "debug")]
+                self.log_image_event("evicted", id, &detail);
+            }
+        }
+    }
+
+    pub(crate) fn remove_from_offscreen_lru(&mut self, id: Uuid) {
+        if let Some(position) = self
+            .offscreen_image_lru
+            .iter()
+            .position(|entry| *entry == id)
+        {
+            self.offscreen_image_lru.remove(position);
+        }
+    }
+
+    /// Drop a loaded image, its pending version, and any offscreen cache entry.
+    pub(crate) fn remove_image_entry(&mut self, id: Uuid) {
+        self.images.remove(&id);
+        self.image_versions.remove(&id);
+        self.remove_from_offscreen_lru(id);
+    }
+
+    #[cfg(feature = "debug")]
+    fn log_image_event(&self, event: &str, id: Uuid, detail: &str) {
+        let (ready, bytes) = self
+            .images
+            .values()
+            .fold((0usize, 0usize), |(ready, bytes), slot| match slot {
+                ImageSlot::Ready {
+                    handle, blurred, ..
+                } => (
+                    ready + 1,
+                    bytes
+                        + loader::handle_pixel_bytes(handle)
+                        + loader::handle_pixel_bytes(blurred),
+                ),
+                _ => (ready, bytes),
+            });
+        eprintln!(
+            "[bkmrk debug] image {event} {id}: {detail}; resident_ready={ready} total_handle_bytes={bytes} ({:.1} MiB)",
+            bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
+
     pub(crate) fn handle_font_loaded(
         &mut self,
         _result: Result<(), iced::font::Error>,
@@ -462,6 +579,7 @@ impl App {
             return Task::none();
         }
 
+        self.remove_from_offscreen_lru(id);
         self.request_seq = self.request_seq.wrapping_add(1);
         let version = self.request_seq;
         self.image_versions.insert(id, version);
@@ -654,5 +772,36 @@ impl App {
         } else {
             self.library.bookmarks.push(bookmark);
         }
+    }
+}
+
+fn image_slot_bytes(slot: &ImageSlot) -> usize {
+    match slot {
+        ImageSlot::Ready {
+            handle, blurred, ..
+        } => loader::handle_pixel_bytes(handle) + loader::handle_pixel_bytes(blurred),
+        ImageSlot::Loading | ImageSlot::Deferred | ImageSlot::Failed => 0,
+    }
+}
+
+#[cfg(feature = "debug")]
+fn describe_image_slot(slot: &ImageSlot) -> String {
+    match slot {
+        ImageSlot::Ready {
+            handle,
+            blurred,
+            width,
+            height,
+        } => format!(
+            "original={}x{} handle=[{}] blurred=[{}] total={} bytes",
+            width,
+            height,
+            loader::debug_handle_info(handle),
+            loader::debug_handle_info(blurred),
+            loader::handle_pixel_bytes(handle) + loader::handle_pixel_bytes(blurred),
+        ),
+        ImageSlot::Loading => String::from("Loading"),
+        ImageSlot::Deferred => String::from("Deferred"),
+        ImageSlot::Failed => String::from("Failed"),
     }
 }

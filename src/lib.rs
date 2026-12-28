@@ -8,6 +8,7 @@ pub use bkmrk_core as core;
 
 pub mod cli;
 mod feed_window;
+mod fonts;
 mod loader;
 mod storage;
 mod style;
@@ -16,7 +17,7 @@ mod update;
 mod views;
 mod widgets;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
@@ -65,6 +66,8 @@ pub(crate) const DROPDOWN_WIDTH: f32 = 640.0;
 pub(crate) const DROPDOWN_OFFSET: f32 = CONTROL_HEIGHT + 8.0;
 /// Maximum number of image/preview tasks allowed to run at once.
 pub(crate) const ENRICH_CONCURRENCY: usize = 6;
+/// Byte budget for decoded image handles kept offscreen for instant reuse.
+pub(crate) const OFFSCREEN_IMAGE_BUDGET: usize = 48 * 1024 * 1024;
 /// Built-in tag suggestions shown even when the library has no matching tags.
 pub(crate) const DEFAULT_TAG_SUGGESTIONS: &[&str] = &["+18"];
 /// Maximum number of tag suggestion chips shown in the Add/Edit dialog.
@@ -83,6 +86,7 @@ pub fn run() -> iced::Result {
     let _log_guard = init_logging(&paths);
     install_panic_hook();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting bkmrk");
+    fonts::restrict_system_fonts();
 
     iced::application(App::new, App::update, App::view)
         .title("bkmrk — bookmarks, unpacked")
@@ -141,7 +145,7 @@ fn theme(state: &App) -> Theme {
     state.active_theme().clone()
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) enum ImageSlot {
     Loading,
     Deferred,
@@ -310,6 +314,8 @@ pub(crate) struct App {
     pub(crate) add_form: Option<AddForm>,
     pub(crate) notice: Option<Notice>,
     pub(crate) images: HashMap<Uuid, ImageSlot>,
+    pub(crate) offscreen_image_lru: VecDeque<Uuid>,
+    pub(crate) offscreen_image_budget: usize,
     pub(crate) enriching: HashSet<Uuid>,
     pub(crate) preview_failed: HashSet<Uuid>,
     pub(crate) request_seq: u64,
@@ -368,6 +374,8 @@ impl App {
             add_form: None,
             notice: None,
             images: HashMap::new(),
+            offscreen_image_lru: VecDeque::new(),
+            offscreen_image_budget: OFFSCREEN_IMAGE_BUDGET,
             enriching: HashSet::new(),
             preview_failed: HashSet::new(),
             request_seq: 0,
@@ -866,8 +874,22 @@ mod tests {
             }
         }
 
+        let handle = Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+        let blurred = Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for (index, id) in expected.iter().enumerate() {
+            app.images.insert(
+                *id,
+                ImageSlot::Ready {
+                    handle: handle.clone(),
+                    blurred: blurred.clone(),
+                    width: 100,
+                    height: 100,
+                },
+            );
+            app.image_versions.insert(*id, index as u64 + 1);
+        }
+
         let offset = ROW_PITCH * 12.0 + 30.0;
-        app.images.clear();
         app.hovered_card = Some(app.visible_ids[0]);
         let pending_id = app.visible_ids[1];
         app.pending_delete = Some(pending_id);
@@ -879,11 +901,271 @@ mod tests {
 
         let scrolled = visible_ids_in_window(&app.visible_ids, columns, offset, 700.0);
         assert!(!scrolled.is_empty());
-        assert_eq!(app.images.len(), scrolled.len());
+        let new_ids = scrolled.iter().filter(|id| !expected.contains(id)).count();
+        assert_eq!(app.images.len(), expected.len() + new_ids);
         assert!(!scrolled.contains(&app.visible_ids[0]));
-        assert!(!app.images.contains_key(&app.visible_ids[0]));
+        for id in &expected {
+            assert!(
+                matches!(app.images.get(id), Some(ImageSlot::Ready { .. })),
+                "offscreen ready handles remain in the LRU"
+            );
+            assert!(app.image_versions.contains_key(id));
+            assert!(app.offscreen_image_lru.contains(id));
+        }
+        for id in &scrolled {
+            if expected.contains(id) {
+                assert!(matches!(app.images.get(id), Some(ImageSlot::Ready { .. })));
+            } else {
+                assert!(matches!(app.images.get(id), Some(ImageSlot::Loading)));
+            }
+        }
         assert_eq!(app.hovered_card, None);
         assert_eq!(app.pending_delete, Some(pending_id));
+    }
+
+    #[test]
+    fn scrolling_keeps_offscreen_ready_handles_in_lru_and_reuses_them() {
+        use crate::feed_window::{ROW_PITCH, visible_ids_in_window};
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.visible_dirty = false;
+        app.library = Library::new();
+        for index in 0..60 {
+            app.library
+                .add_url(&format!("https://images.example.com/photo-{index}.png"))
+                .unwrap();
+        }
+        app.visible_ids = app
+            .library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let _ = app.handle_feed_resized(1200.0, 700.0);
+
+        let columns = 3;
+        let initial = visible_ids_in_window(&app.visible_ids, columns, 0.0, 700.0);
+        let offset = ROW_PITCH * 12.0 + 30.0;
+        let scrolled = visible_ids_in_window(&app.visible_ids, columns, offset, 700.0);
+        let old_id = initial[0];
+        let kept_id = scrolled
+            .iter()
+            .copied()
+            .find(|id| !initial.contains(id))
+            .expect("scrolled window moves past the first row");
+        let old_handle = Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+        let old_handle_id = old_handle.id();
+        let kept_handle = Handle::from_rgba(1, 1, vec![0, 255, 0, 255]);
+        let kept_handle_id = kept_handle.id();
+        let blurred = Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        for id in &initial {
+            app.images.insert(
+                *id,
+                ImageSlot::Ready {
+                    handle: old_handle.clone(),
+                    blurred: blurred.clone(),
+                    width: 100,
+                    height: 100,
+                },
+            );
+        }
+        app.images.insert(
+            kept_id,
+            ImageSlot::Ready {
+                handle: kept_handle,
+                blurred,
+                width: 100,
+                height: 100,
+            },
+        );
+        app.image_versions.insert(old_id, 7);
+        app.image_versions.insert(kept_id, 8);
+
+        let _ = app.dispatch(Message::FeedScrolled {
+            offset_y: offset,
+            width: 1200.0,
+            height: 700.0,
+        });
+
+        match app.images.get(&old_id) {
+            Some(ImageSlot::Ready { handle, .. }) => assert_eq!(handle.id(), old_handle_id),
+            other => panic!("expected offscreen image to stay cached, got {other:?}"),
+        }
+        assert_eq!(app.image_versions.get(&old_id), Some(&7));
+        assert!(app.offscreen_image_lru.contains(&old_id));
+        match app.images.get(&kept_id) {
+            Some(ImageSlot::Ready { handle, .. }) => assert_eq!(handle.id(), kept_handle_id),
+            other => panic!("expected kept image to stay ready, got {other:?}"),
+        }
+        for id in &scrolled {
+            if *id != kept_id && !initial.contains(id) {
+                assert!(
+                    matches!(app.images.get(id), Some(ImageSlot::Loading)),
+                    "newly visible card should start loading"
+                );
+            }
+        }
+
+        let _ = app.dispatch(Message::FeedScrolled {
+            offset_y: 0.0,
+            width: 1200.0,
+            height: 700.0,
+        });
+        match app.images.get(&old_id) {
+            Some(ImageSlot::Ready { handle, .. }) => assert_eq!(handle.id(), old_handle_id),
+            other => panic!("expected cached image to be reused, got {other:?}"),
+        }
+        assert!(!app.offscreen_image_lru.contains(&old_id));
+
+        app.show_settings = true;
+        let _ = app.schedule_visible_images();
+        assert!(
+            app.images
+                .values()
+                .any(|slot| matches!(slot, ImageSlot::Ready { .. })),
+            "leaving the feed should cache decoded handles in the LRU"
+        );
+    }
+
+    #[test]
+    fn offscreen_image_lru_evicts_least_recently_used_beyond_budget() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let ids: Vec<Uuid> = (0..4)
+            .map(|index| {
+                app.library
+                    .add_url(&format!("https://images.example.com/lru-{index}.png"))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let handle = Handle::from_rgba(4, 4, vec![0; 4 * 4 * 4]);
+        let blurred = Handle::from_rgba(1, 1, vec![0; 4]);
+        for (index, id) in ids[..3].iter().enumerate() {
+            app.images.insert(
+                *id,
+                ImageSlot::Ready {
+                    handle: handle.clone(),
+                    blurred: blurred.clone(),
+                    width: 4,
+                    height: 4,
+                },
+            );
+            app.image_versions.insert(*id, index as u64 + 1);
+        }
+        // Each slot is 68 bytes (64 for the handle plus 4 for the blur).
+        app.offscreen_image_budget = 150;
+
+        app.retain_images_in_window(&[ids[1], ids[2]]);
+        assert_eq!(app.offscreen_image_lru, VecDeque::from([ids[0]]));
+        app.retain_images_in_window(&[ids[2]]);
+        assert_eq!(app.offscreen_image_lru, VecDeque::from([ids[0], ids[1]]));
+        app.retain_images_in_window(&[]);
+        assert_eq!(
+            app.offscreen_image_lru,
+            VecDeque::from([ids[1], ids[2]]),
+            "the oldest offscreen handle should be evicted first"
+        );
+        assert!(!app.images.contains_key(&ids[0]));
+        assert!(!app.image_versions.contains_key(&ids[0]));
+
+        // Reusing ids[1] makes it most recent, so ids[2] becomes the next
+        // eviction candidate when ids[3] joins the offscreen cache.
+        app.retain_images_in_window(&[ids[1]]);
+        assert_eq!(app.offscreen_image_lru, VecDeque::from([ids[2]]));
+        app.retain_images_in_window(&[]);
+        assert_eq!(app.offscreen_image_lru, VecDeque::from([ids[2], ids[1]]));
+        app.images.insert(
+            ids[3],
+            ImageSlot::Ready {
+                handle: handle.clone(),
+                blurred,
+                width: 4,
+                height: 4,
+            },
+        );
+        app.image_versions.insert(ids[3], 4);
+        app.retain_images_in_window(&[]);
+        assert_eq!(
+            app.offscreen_image_lru,
+            VecDeque::from([ids[1], ids[3]]),
+            "LRU should evict ids[2], not the recently reused ids[1]"
+        );
+        assert!(!app.images.contains_key(&ids[2]));
+        assert!(app.images.contains_key(&ids[1]));
+        assert!(app.images.contains_key(&ids[3]));
+    }
+
+    #[test]
+    fn offscreen_image_completion_persists_metadata_and_caches_handle() {
+        use crate::feed_window::{ROW_PITCH, visible_ids_in_window};
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.visible_dirty = false;
+        app.library = Library::new();
+        let target = app
+            .library
+            .add_local_image("media/offscreen.png", "offscreen.png");
+        for index in 0..60 {
+            app.library
+                .add_url(&format!("https://images.example.com/photo-{index}.png"))
+                .unwrap();
+        }
+        app.visible_ids = app
+            .library
+            .bookmarks
+            .iter()
+            .map(|bookmark| bookmark.id)
+            .collect();
+        let _ = app.handle_feed_resized(1200.0, 700.0);
+
+        let columns = 3;
+        let initial = visible_ids_in_window(&app.visible_ids, columns, 0.0, 700.0);
+        let offset = ROW_PITCH * 12.0 + 30.0;
+        let scrolled = visible_ids_in_window(&app.visible_ids, columns, offset, 700.0);
+        assert!(initial.contains(&target.id));
+        assert!(!scrolled.contains(&target.id));
+
+        app.image_versions.insert(target.id, 42);
+        app.images.insert(target.id, ImageSlot::Loading);
+        let _ = app.dispatch(Message::FeedScrolled {
+            offset_y: offset,
+            width: 1200.0,
+            height: 700.0,
+        });
+        assert!(matches!(
+            app.images.get(&target.id),
+            Some(ImageSlot::Loading)
+        ));
+
+        let loaded = crate::loader::LoadedBookmarkImage {
+            image: crate::loader::LoadedImage {
+                handle: Handle::from_rgba(2, 3, vec![0; 2 * 3 * 4]),
+                blurred: Handle::from_rgba(1, 1, vec![0; 4]),
+                width: 1200,
+                height: 800,
+            },
+            preview_hash: Some(String::from("cached-hash.jpg")),
+        };
+        let _ = app.dispatch(Message::ImageLoaded {
+            id: target.id,
+            version: 42,
+            result: Ok(loaded),
+            manual: false,
+        });
+
+        assert!(matches!(
+            app.images.get(&target.id),
+            Some(ImageSlot::Ready { .. })
+        ));
+        assert!(app.offscreen_image_lru.contains(&target.id));
+        assert_eq!(app.image_versions.get(&target.id), Some(&42));
+        let bookmark = app.library.find(target.id).unwrap();
+        assert_eq!(bookmark.meta.as_deref(), Some("1200 × 800"));
+        assert_eq!(bookmark.preview_hash.as_deref(), Some("cached-hash.jpg"));
     }
 
     #[test]

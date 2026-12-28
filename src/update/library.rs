@@ -325,10 +325,9 @@ impl App {
 
     pub(crate) fn clear_bookmark_state(&mut self, id: Uuid) {
         self.saved_hashes.remove(&id);
-        self.images.remove(&id);
+        self.remove_image_entry(id);
         self.enriching.remove(&id);
         self.preview_failed.remove(&id);
-        self.image_versions.remove(&id);
         self.preview_versions.remove(&id);
         self.pending_saves.remove(&id);
         if self.add_form.as_ref().and_then(|form| form.editing) == Some(id) {
@@ -401,6 +400,7 @@ impl App {
             .collect();
 
         self.images.clear();
+        self.offscreen_image_lru.clear();
         self.enriching.clear();
         self.preview_failed.clear();
         self.image_versions.clear();

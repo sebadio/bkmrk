@@ -2,8 +2,10 @@
 //!
 //! Everything here runs inside iced tasks; no iced state is touched directly.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -14,7 +16,7 @@ use crate::core::bookmark::{Bookmark, Kind, PreviewData};
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) bkmrk/0.1 Safari/537.36";
 const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
-const MAX_IMAGE_EDGE: u32 = 1400;
+const MAX_IMAGE_EDGE: u32 = 640;
 const MAX_DECODE_EDGE: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 const BLUR_MAX_EDGE: u32 = 180;
@@ -178,7 +180,7 @@ pub async fn load_image(
         let path = crate::storage::resolve_local_media(library_root, local).ok_or_else(|| {
             String::from("That local image path isn't inside the library media folder.")
         })?;
-        let image = blocking(move || load_local_image(&path)).await?;
+        let image = decode_blocking(move || load_local_image(&path)).await?;
         return Ok(LoadedBookmarkImage {
             image,
             preview_hash: None,
@@ -188,7 +190,7 @@ pub async fn load_image(
     if let Some(hash_name) = bookmark.preview_hash.as_deref()
         && let Some(path) = crate::storage::resolve_cache_file(cache_dir, hash_name)
     {
-        let image = blocking(move || {
+        let image = decode_blocking(move || {
             if !path.exists() {
                 return Ok(None);
             }
@@ -244,7 +246,7 @@ pub async fn load_image(
     .await?;
 
     let cache_dir = cache_dir.to_path_buf();
-    let (image, preview_hash) = blocking(move || {
+    let (image, preview_hash) = decode_blocking(move || {
         let image = decode_and_resize(&bytes)?;
         let preview_hash = crate::storage::store_cache_image(&cache_dir, &bytes)
             .map_err(|error| format!("Couldn't cache the preview image: {error}"))?;
@@ -257,14 +259,52 @@ pub async fn load_image(
     })
 }
 
-async fn blocking<T, F>(work: F) -> Result<T, String>
+type DecodeJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Serialize image file reads, decodes, and resizes on one long-lived worker
+/// thread. Running these jobs on the shared blocking pool spreads large
+/// transient decode buffers across several allocator arenas; each arena then
+/// keeps its peak committed for the lifetime of the process. One worker
+/// bounds the peak and lets each decode reuse that buffer space.
+async fn decode_blocking<T, F>(work: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    let sender = decode_worker()?;
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    let job: DecodeJob = Box::new(move || {
+        let result = catch_unwind(AssertUnwindSafe(work))
+            .unwrap_or_else(|_| Err(String::from("Image decoding failed unexpectedly.")));
+        let _ = result_sender.send(result);
+    });
+    sender
+        .lock()
+        .map_err(|_| String::from("The image decoder is unavailable."))?
+        .send(job)
+        .map_err(|_| String::from("The image decoder stopped unexpectedly."))?;
+    result_receiver
         .await
-        .map_err(|error| format!("Background image task failed: {error}"))?
+        .map_err(|_| String::from("The image decoder stopped unexpectedly."))?
+}
+
+fn decode_worker() -> Result<&'static Mutex<Sender<DecodeJob>>, String> {
+    static WORKER: OnceLock<Result<Mutex<Sender<DecodeJob>>, String>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<DecodeJob>();
+            std::thread::Builder::new()
+                .name(String::from("bkmrk-image-decode"))
+                .spawn(move || {
+                    while let Ok(job) = receiver.recv() {
+                        job();
+                    }
+                })
+                .map(|_| Mutex::new(sender))
+                .map_err(|error| format!("Couldn't start the image decoder: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
@@ -301,16 +341,17 @@ fn decode_and_resize(bytes: &[u8]) -> Result<LoadedImage, String> {
         return Err(String::from("That image has no pixels."));
     }
 
-    let resized = if width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE {
-        decoded.resize(
+    let rgba = if width > MAX_IMAGE_EDGE || height > MAX_IMAGE_EDGE {
+        let resized = decoded.resize(
             MAX_IMAGE_EDGE,
             MAX_IMAGE_EDGE,
             image::imageops::FilterType::Lanczos3,
-        )
+        );
+        drop(decoded);
+        resized.into_rgba8()
     } else {
-        decoded
+        decoded.into_rgba8()
     };
-    let rgba = resized.to_rgba8();
     let (texture_width, texture_height) = rgba.dimensions();
     let blurred = blur_handle(&rgba);
     let handle =
@@ -338,6 +379,36 @@ fn blur_handle(source: &image::RgbaImage) -> iced::widget::image::Handle {
     let blurred = image::imageops::fast_blur(&small, 9.0);
 
     iced::widget::image::Handle::from_rgba(blurred.width(), blurred.height(), blurred.into_raw())
+}
+
+#[cfg(feature = "debug")]
+pub(crate) fn debug_handle_info(handle: &iced::widget::image::Handle) -> String {
+    use iced::widget::image::Handle;
+
+    match handle {
+        Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } => format!(
+            "Rgba {width}x{height} pixels={} w*h*4={}",
+            pixels.len(),
+            (*width as usize) * (*height as usize) * 4
+        ),
+        Handle::Path(_, path) => format!("Path {path:?}"),
+        Handle::Bytes(_, bytes) => format!("Bytes encoded={} bytes", bytes.len()),
+    }
+}
+
+pub(crate) fn handle_pixel_bytes(handle: &iced::widget::image::Handle) -> usize {
+    use iced::widget::image::Handle;
+
+    match handle {
+        Handle::Rgba { width, height, .. } => (*width as usize) * (*height as usize) * 4,
+        Handle::Bytes(_, bytes) => bytes.len(),
+        Handle::Path(_, _) => 0,
+    }
 }
 
 /// Ask the desktop for an image file.
@@ -490,5 +561,67 @@ mod tests {
         ))
         .expect_err("uncached remote image should not fetch offline");
         assert!(remote_error.contains("automatic previews are off"));
+    }
+
+    #[test]
+    fn image_decodes_are_serialized_on_one_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        block_on(async {
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                tasks.push(decode_blocking(move || {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<(), String>(())
+                }));
+            }
+            for result in futures_util::future::join_all(tasks).await {
+                result.expect("decode job should finish");
+            }
+        });
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn decoded_card_textures_are_capped_but_report_original_dimensions() {
+        let png = include_bytes!("../assets/seed/kyoto-dusk.png");
+        let loaded = decode_and_resize(png).expect("seed image decodes");
+        assert_eq!((loaded.width, loaded.height), (1200, 800));
+
+        match &loaded.handle {
+            iced::widget::image::Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } => {
+                assert!(*width <= MAX_IMAGE_EDGE);
+                assert!(*height <= MAX_IMAGE_EDGE);
+                assert!((*width).max(*height) == MAX_IMAGE_EDGE);
+                assert_eq!(pixels.len(), (*width as usize) * (*height as usize) * 4);
+            }
+            other => panic!("expected RGBA handle, got {other:?}"),
+        }
+
+        match &loaded.blurred {
+            iced::widget::image::Handle::Rgba {
+                width,
+                height,
+                pixels,
+                ..
+            } => {
+                assert!((*width).max(*height) <= BLUR_MAX_EDGE);
+                assert_eq!(pixels.len(), (*width as usize) * (*height as usize) * 4);
+            }
+            other => panic!("expected blurred RGBA handle, got {other:?}"),
+        }
     }
 }

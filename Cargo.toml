@@ -28,6 +28,10 @@ iced_fonts = { git = "https://git.redhawkcodes.dev/redhawk18/iced_fonts", branch
     "lucide",
 ] }
 
+[features]
+# Enables iced's developer overlay and Comet debugger integration (F12).
+debug = ["iced/debug"]
+
 [dev-dependencies]
 tempfile = "3"
 
@@ -40,7 +44,7 @@ resolver = "3"
 members = ["core"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 [workspace.dependencies]

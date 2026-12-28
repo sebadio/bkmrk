@@ -22,6 +22,14 @@ cargo run --release
 
 The binary is written to `target/release/bkmrk`. On first launch bkmrk plants a **starter shelf of eight bookmarks** so every card type is visible immediately.
 
+For profiling, build and run with iced's developer overlay and Comet debugger integration enabled:
+
+```sh
+cargo run --features debug
+```
+
+Press `F12` to open the debugger. If Comet is not installed yet, iced shows an install prompt. With this feature enabled, image load and eviction events also log handle dimensions and estimated bytes to stderr. Release builds keep the debugger disabled.
+
 ### Headless CLI
 
 The same binary can add a bookmark without opening a window:
@@ -62,7 +70,7 @@ YouTube links get a reliable `hqdefault.jpg` thumbnail from the video ID immedia
 
 - Local photos are copied into the library's content-addressed `media/` folder. Source files larger than 64 MiB are rejected before reading, and removing a bookmark does not delete the original source file.
 - The file picker accepts PNG, JPEG, GIF, WebP, and BMP. Decoding supports those same formats.
-- Remote images are capped at 24 MiB and decoded/displayed at a maximum edge of 1400 px; the library records the original pixel dimensions. Both remote and local decodes use explicit dimension and allocation limits (16,384 px maximum edge, 256 MiB maximum decoder allocation) to reject decompression bombs. A blurred 180 px copy is generated locally for restricted cards.
+- Remote images are capped at 24 MiB and decoded/displayed at a maximum edge of 640 px for cards; the library records the original pixel dimensions. Both remote and local decodes use explicit dimension and allocation limits (16,384 px maximum edge, 256 MiB maximum decoder allocation) to reject decompression bombs. A blurred 180 px copy is generated locally for restricted cards.
 - Remote preview images are cached on disk by content hash and reused offline; local images are copied into the library's `media/` folder.
 
 ## The interface
@@ -142,7 +150,7 @@ Card tags show the first three tags plus a `+N` indicator when there are more. L
 
 ### Loading states
 
-While a thumbnail or preview is loading, cards show an animated eight-dot spinner instead of a static icon. Image and video cards show a neutral loading placeholder without a "Preview unavailable" message; once an image fails they show **Image preview unavailable** or **Video preview unavailable** and keep their title/footer actions. Other kinds may show **Updating preview…** or **Preview unavailable** in the meta row, and show fallback titles/descriptions. When automatic previews are off, incomplete metadata shows **Auto previews off**, and remote thumbnails that are neither local nor cached show **Preview downloads off** instead of spinning forever; local images and already-cached preview images still load. Image dimensions appear in the meta row once an image has loaded. Remote preview images are loaded and decoded only for cards in the visible rows plus a small overscan margin; pending cards keep their placeholders until they enter that window. Metadata enrichment never overwrites a custom title or an existing thumbnail.
+While a thumbnail or preview is loading, cards show an animated eight-dot spinner instead of a static icon. Image and video cards show a neutral loading placeholder without a "Preview unavailable" message; once an image fails they show **Image preview unavailable** or **Video preview unavailable** and keep their title/footer actions. Other kinds may show **Updating preview…** or **Preview unavailable** in the meta row, and show fallback titles/descriptions. When automatic previews are off, incomplete metadata shows **Auto previews off**, and remote thumbnails that are neither local nor cached show **Preview downloads off** instead of spinning forever; local images and already-cached preview images still load. Image dimensions appear in the meta row once an image has loaded. Preview images are loaded and decoded only for cards in the visible rows plus a small overscan margin; decoded handles that leave that window move into a 48 MiB LRU cache for quick reuse, and pending cards keep their placeholders until they enter it. Metadata enrichment never overwrites a custom title or an existing thumbnail.
 
 ### Restricted `+18` cards
 
@@ -255,7 +263,7 @@ The current item schema version is **2**. Existing files without `schema_version
 - Page previews rely on server-delivered HTML metadata; JavaScript-rendered pages, login walls, and bot-blocked sites may only show classifier fallbacks.
 - Tweets depend on FxTwitter's availability and its access to X; when FxTwitter fails or returns an error, bkmrk falls back to generic page HTML metadata, but deleted, protected, or unavailable posts still cannot be fully enriched.
 - A card shows at most three tag chips (with `+N` for the rest), and a bookmark stores at most eight tags.
-- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Remote preview images are loaded lazily for that same window. Drag reordering works on the visible cards with a non-interactive floating card copy following the pointer and without auto-scroll. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
+- The feed uses a responsive one-to-three-column grid with card widths clamped to 320–440 px. Bookmark metadata stays in memory for search, sorting, and sidebar counts, but only the visible fixed-height rows plus a one-row overscan margin are built into widgets; explicit spacer heights preserve scroll positions as rows enter and leave. Preview images are loaded lazily for that same window, and decoded handles leave it through a 48 MiB offscreen LRU cache. Drag reordering works on the visible cards with a non-interactive floating card copy following the pointer and without auto-scroll. The window minimum is 1040 × 700 so the expanded sidebar and at least one card always fit.
 - `+18`/`18+` cards are blurred as a visual convenience only; they are still stored in plain text in the bookmark JSON files.
 - In-app updates are available only for standalone Linux tarball installs (including `~/.local/bin/bkmrk`) and Windows portable or Inno Setup installs. macOS bundles, Cargo builds/installs, and package-manager installs must be updated through their original method.
 

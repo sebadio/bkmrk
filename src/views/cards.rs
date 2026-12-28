@@ -1102,3 +1102,58 @@ fn media_placeholder(
     .style(style::media(t.bg_field))
     .boxed()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImageSlot;
+    use crate::core::store::Library;
+
+    #[test]
+    fn card_dependencies_reuse_the_stored_image_handles() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://images.example.com/photo.png")
+            .unwrap();
+        let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]);
+        let blurred = iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let handle_id = handle.id();
+        let blurred_id = blurred.id();
+        app.images.insert(
+            bookmark.id,
+            ImageSlot::Ready {
+                handle,
+                blurred,
+                width: 100,
+                height: 100,
+            },
+        );
+
+        let tones = app.tones();
+        let first = CardDependency::new(&app, &bookmark, tones);
+        let second = CardDependency::new(&app, &bookmark, tones);
+        match (&first.image, &second.image) {
+            (
+                Some(ImageSlot::Ready {
+                    handle: first_handle,
+                    blurred: first_blurred,
+                    ..
+                }),
+                Some(ImageSlot::Ready {
+                    handle: second_handle,
+                    blurred: second_blurred,
+                    ..
+                }),
+            ) => {
+                assert_eq!(first_handle.id(), handle_id);
+                assert_eq!(second_handle.id(), handle_id);
+                assert_eq!(first_blurred.id(), blurred_id);
+                assert_eq!(second_blurred.id(), blurred_id);
+            }
+            _ => panic!("expected ready image slots"),
+        }
+    }
+}

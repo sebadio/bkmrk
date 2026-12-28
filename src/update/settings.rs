@@ -248,8 +248,7 @@ impl App {
             })
             .collect();
         for id in pending_images {
-            self.image_versions.remove(&id);
-            self.images.remove(&id);
+            self.remove_image_entry(id);
         }
     }
 

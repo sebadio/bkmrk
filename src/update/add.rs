@@ -335,8 +335,7 @@ impl App {
             if !keeps_view {
                 self.view = View::All;
             }
-            self.images.remove(&id);
-            self.image_versions.remove(&id);
+            self.remove_image_entry(id);
             self.enriching.remove(&id);
             self.preview_versions.remove(&id);
             self.preview_failed.remove(&id);
@@ -426,8 +425,7 @@ impl App {
             return Task::none();
         }
 
-        self.images.remove(&id);
-        self.image_versions.remove(&id);
+        self.remove_image_entry(id);
         self.preview_failed.remove(&id);
         self.enriching.remove(&id);
         self.preview_versions.remove(&id);
