@@ -25,7 +25,7 @@ use std::time::{Duration as StdDuration, Instant};
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::image::Handle;
-use iced::{Element, Point, Size, Subscription, Task, Theme, time, window};
+use iced::{Animation, Element, Point, Size, Subscription, Task, Theme, time, window};
 use iced_fonts::LUCIDE_FONT_BYTES;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -47,6 +47,8 @@ pub(crate) const CARD_GAP: f32 = 18.0;
 pub(crate) const CARD_MAX_COLUMNS: usize = 3;
 pub(crate) const SIDEBAR_WIDTH: f32 = 246.0;
 pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
+pub(crate) const SIDEBAR_ANIMATION_DURATION: StdDuration = StdDuration::from_millis(220);
+pub(crate) const RESTRICTED_REVEAL_DURATION: StdDuration = StdDuration::from_millis(180);
 /// Keeps the expanded sidebar, main padding, and at least one minimum-width
 /// card comfortably visible.
 pub(crate) const MIN_WINDOW_WIDTH: f32 = 1040.0;
@@ -68,6 +70,20 @@ pub(crate) const DROPDOWN_OFFSET: f32 = CONTROL_HEIGHT + 8.0;
 pub(crate) const ENRICH_CONCURRENCY: usize = 6;
 /// Byte budget for decoded image handles kept offscreen for instant reuse.
 pub(crate) const OFFSCREEN_IMAGE_BUDGET: usize = 48 * 1024 * 1024;
+/// Build the sidebar width animation from its logical collapsed state.
+pub(crate) fn sidebar_animation(collapsed: bool) -> Animation<f32> {
+    Animation::new(if collapsed { 0.0 } else { 1.0 })
+        .duration(SIDEBAR_ANIMATION_DURATION)
+        .easing(iced::animation::Easing::EaseInOut)
+}
+
+/// Crossfade used when a restricted card is revealed on hover.
+pub(crate) fn restricted_reveal_animation() -> Animation<f32> {
+    Animation::new(0.0)
+        .duration(RESTRICTED_REVEAL_DURATION)
+        .easing(iced::animation::Easing::EaseOutCubic)
+}
+
 /// Built-in tag suggestions shown even when the library has no matching tags.
 pub(crate) const DEFAULT_TAG_SUGGESTIONS: &[&str] = &["+18"];
 /// Maximum number of tag suggestion chips shown in the Add/Edit dialog.
@@ -291,6 +307,7 @@ pub(crate) enum Message {
         version: u64,
         result: Result<Box<storage::SaveOutcome>, String>,
     },
+    AnimationFrame(Instant),
     Dismiss,
     FontLoaded(Result<(), font::Error>),
 }
@@ -325,6 +342,7 @@ pub(crate) struct App {
     pub(crate) pending_saves: HashMap<Uuid, Bookmark>,
     pub(crate) enrich_semaphore: Arc<Semaphore>,
     pub(crate) hovered_card: Option<Uuid>,
+    pub(crate) restricted_reveals: HashMap<Uuid, Animation<f32>>,
     pub(crate) dragging: Option<Uuid>,
     pub(crate) drag_over: Option<Uuid>,
     pub(crate) cursor: Option<Point>,
@@ -342,6 +360,8 @@ pub(crate) struct App {
     pub(crate) update_check_seq: u64,
     pub(crate) show_settings: bool,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) sidebar_animation: Animation<f32>,
+    pub(crate) animation_now: Instant,
     pub(crate) collapsed_sections: HashSet<CollapsibleSection>,
     pub(crate) library_switch: Option<PathBuf>,
     pub(crate) library_switching: bool,
@@ -359,6 +379,7 @@ impl App {
         let themes = theme::catalog();
         let theme_index = theme::resolve_index(settings.theme_id, &settings.theme);
         let sidebar_collapsed = settings.sidebar_collapsed;
+        let sidebar_animation = sidebar_animation(sidebar_collapsed);
         style::set_rounded_corners(settings.rounded_corners);
 
         let app = Self {
@@ -385,6 +406,7 @@ impl App {
             pending_saves: HashMap::new(),
             enrich_semaphore: Arc::new(Semaphore::new(ENRICH_CONCURRENCY)),
             hovered_card: None,
+            restricted_reveals: HashMap::new(),
             dragging: None,
             drag_over: None,
             cursor: None,
@@ -402,6 +424,8 @@ impl App {
             update_check_seq: 0,
             show_settings: false,
             sidebar_collapsed,
+            sidebar_animation,
+            animation_now: Instant::now(),
             collapsed_sections: HashSet::new(),
             library_switch: None,
             library_switching: false,
@@ -478,6 +502,9 @@ impl App {
             subscriptions
                 .push(time::every(StdDuration::from_millis(500)).map(|_| Message::UndoExpired));
         }
+        if self.animations_active() {
+            subscriptions.push(window::frames().map(Message::AnimationFrame));
+        }
         Subscription::batch(subscriptions)
     }
 
@@ -487,6 +514,39 @@ impl App {
 
     pub(crate) fn section_open(&self, section: CollapsibleSection) -> bool {
         !self.collapsed_sections.contains(&section)
+    }
+
+    pub(crate) fn sidebar_progress(&self) -> f32 {
+        self.sidebar_animation
+            .interpolate(self.animation_now)
+            .clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn animations_active(&self) -> bool {
+        self.sidebar_animation.is_animating(self.animation_now)
+            || self
+                .restricted_reveals
+                .values()
+                .any(|animation| animation.is_animating(self.animation_now))
+    }
+
+    pub(crate) fn restricted_reveal_progress(&self, id: Uuid) -> f32 {
+        self.restricted_reveals
+            .get(&id)
+            .map(|animation| animation.interpolate(self.animation_now).clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    pub(crate) fn clear_hovered_card(&mut self) {
+        self.hovered_card = None;
+        self.restricted_reveals.clear();
+    }
+
+    pub(crate) fn clear_card_hover(&mut self, id: Uuid) {
+        if self.hovered_card == Some(id) {
+            self.hovered_card = None;
+        }
+        self.restricted_reveals.remove(&id);
     }
 
     pub(crate) fn toggle_section(&mut self, section: CollapsibleSection) {
@@ -1668,6 +1728,103 @@ mod tests {
 
         let _ = app.dispatch(Message::ToggleSection(CollapsibleSection::Tags));
         assert!(app.section_open(CollapsibleSection::Tags));
+    }
+
+    #[test]
+    fn restricted_card_hover_reveals_gradually_and_covers_immediately_on_exit() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://example.com/sensitive")
+            .unwrap();
+        let id = bookmark.id;
+        app.library.set_tags(id, vec![String::from("+18")]);
+        let plain = app.library.add_url("https://example.com/plain").unwrap();
+
+        let _ = app.dispatch(Message::CardHovered(plain.id));
+        assert!(!app.restricted_reveals.contains_key(&plain.id));
+
+        let _ = app.dispatch(Message::CardHovered(id));
+        let start = app.animation_now;
+        assert!(app.animations_active());
+        assert_eq!(app.restricted_reveal_progress(id), 0.0);
+
+        let _ = app.dispatch(Message::AnimationFrame(
+            start + StdDuration::from_millis(90),
+        ));
+        let middle = app.restricted_reveal_progress(id);
+        assert!(middle > 0.0 && middle < 1.0, "middle was {middle}");
+
+        let end = start + StdDuration::from_millis(500);
+        let _ = app.dispatch(Message::AnimationFrame(end));
+        assert!(!app.animations_active());
+        assert!((app.restricted_reveal_progress(id) - 1.0).abs() < 0.001);
+        assert!(app.restricted_reveals.contains_key(&id));
+
+        let _ = app.dispatch(Message::CardUnhovered(id));
+        assert_eq!(app.restricted_reveal_progress(id), 0.0);
+        assert!(!app.restricted_reveals.contains_key(&id));
+        assert!(!app.animations_active());
+    }
+
+    #[test]
+    fn sidebar_toggle_animates_between_expanded_and_collapsed() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.config_dir).unwrap();
+        app.sidebar_animation = sidebar_animation(false);
+        app.animation_now = Instant::now();
+        assert!((app.sidebar_progress() - 1.0).abs() < 0.001);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleSidebar));
+        assert!(app.sidebar_collapsed);
+        assert!(app.settings.sidebar_collapsed);
+        let start = app.animation_now;
+        assert!(app.sidebar_animation.is_animating(start));
+        let _ = app.dispatch(Message::AnimationFrame(
+            start + StdDuration::from_millis(110),
+        ));
+        let mid = app.sidebar_progress();
+        assert!(mid > 0.0 && mid < 1.0, "mid progress was {mid}");
+        let end = start + StdDuration::from_millis(400);
+        let _ = app.dispatch(Message::AnimationFrame(end));
+        assert!(!app.sidebar_animation.is_animating(end));
+        assert!(app.sidebar_progress().abs() < 0.001);
+        assert!(
+            storage::load_settings(&app.paths)
+                .unwrap()
+                .sidebar_collapsed
+        );
+
+        app.sidebar_animation = sidebar_animation(true);
+        app.animation_now = Instant::now();
+        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleSidebar));
+        assert!(!app.sidebar_collapsed);
+        let start = app.animation_now;
+        let _ = app.dispatch(Message::AnimationFrame(
+            start + StdDuration::from_millis(110),
+        ));
+        assert!(app.sidebar_animation.is_animating(app.animation_now));
+        assert!(app.sidebar_progress() > 0.0 && app.sidebar_progress() < 1.0);
+        let end = start + StdDuration::from_millis(400);
+        let _ = app.dispatch(Message::AnimationFrame(end));
+        assert!(!app.sidebar_animation.is_animating(end));
+        assert!((app.sidebar_progress() - 1.0).abs() < 0.001);
+        assert!(
+            !storage::load_settings(&app.paths)
+                .unwrap()
+                .sidebar_collapsed
+        );
     }
 
     #[test]

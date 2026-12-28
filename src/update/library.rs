@@ -59,7 +59,7 @@ impl App {
         self.trash_open = false;
         self.show_settings = false;
         self.clear_non_sidebar_notice();
-        self.hovered_card = None;
+        self.clear_hovered_card();
         self.search.clear();
         self.search_open = false;
         self.invalidate_visible();
@@ -71,7 +71,7 @@ impl App {
         self.trash_open = true;
         self.show_settings = false;
         self.clear_non_sidebar_notice();
-        self.hovered_card = None;
+        self.clear_hovered_card();
         self.search.clear();
         self.search_open = false;
         self.pending_delete = None;
@@ -334,7 +334,7 @@ impl App {
             self.close_add_modal();
         }
         if self.hovered_card == Some(id) {
-            self.hovered_card = None;
+            self.clear_hovered_card();
         }
         if self.pending_delete == Some(id) {
             self.pending_delete = None;
@@ -407,7 +407,7 @@ impl App {
         self.preview_versions.clear();
         self.save_versions.clear();
         self.pending_saves.clear();
-        self.hovered_card = None;
+        self.clear_hovered_card();
         self.pending_delete = None;
         self.pending_trash_delete = None;
         self.pending_empty_trash = false;

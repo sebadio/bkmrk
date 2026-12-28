@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind, PreviewData};
 use crate::feed_window::{columns_for_feed_width, visible_ids_in_viewport, visible_ids_in_window};
-use crate::{App, ImageSlot, Message, Notice, UndoTrash};
+use crate::{App, ImageSlot, Message, Notice, UndoTrash, has_restricted_tag};
 use crate::{loader, storage};
 
 impl App {
@@ -128,14 +128,28 @@ impl App {
     }
 
     pub(crate) fn handle_card_hovered(&mut self, id: Uuid) -> Task<Message> {
+        if self.hovered_card != Some(id) {
+            self.restricted_reveals.clear();
+        }
         self.hovered_card = Some(id);
+        let restricted = self
+            .library
+            .find(id)
+            .is_some_and(|bookmark| has_restricted_tag(&bookmark.tags));
+        if restricted {
+            let now = Instant::now();
+            self.animation_now = now;
+            let animation = self
+                .restricted_reveals
+                .entry(id)
+                .or_insert_with(crate::restricted_reveal_animation);
+            animation.go_mut(1.0, now);
+        }
         Task::none()
     }
 
     pub(crate) fn handle_card_unhovered(&mut self, id: Uuid) -> Task<Message> {
-        if self.hovered_card == Some(id) {
-            self.hovered_card = None;
-        }
+        self.clear_card_hover(id);
         Task::none()
     }
 
@@ -398,7 +412,7 @@ impl App {
     /// while their image decodes off the UI thread.
     pub(crate) fn schedule_visible_images(&mut self) -> Task<Message> {
         if self.loading || self.trash_open || self.show_settings {
-            self.hovered_card = None;
+            self.clear_hovered_card();
             self.retain_images_in_window(&[]);
             return Task::none();
         }
@@ -420,7 +434,7 @@ impl App {
                 self.feed_height,
             );
             if !viewport_ids.contains(&hovered) {
-                self.hovered_card = None;
+                self.clear_hovered_card();
             }
         }
         let mut tasks = Vec::new();

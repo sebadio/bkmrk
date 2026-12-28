@@ -1,7 +1,7 @@
 //! Sidebar navigation, brand header, and footer status.
 
 use iced::widget::tooltip::Position as TooltipPosition;
-use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text, tooltip};
 use iced::{Center, Color, Element, Font, Length, Padding, Widget};
 
 use crate::core::bookmark::{Kind, is_restricted_tag};
@@ -12,10 +12,20 @@ use crate::views::{pad, tooltip_box};
 use crate::widgets::{CollapsibleSection, Icon, collapsible, icon, kind_icon};
 use crate::{App, Message, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, bold, shorten};
 
+/// Shared vertical slots keep sidebar controls on the same rows while the
+/// sidebar changes width.
+const HEADER_HEIGHT: f32 = 38.0;
+const HEADER_GAP: f32 = 18.0;
+const SECTION_HEIGHT: f32 = 16.0;
+const SECTION_GAP: f32 = 10.0;
+const NAV_ITEM_HEIGHT: f32 = 38.0;
+
 impl App {
     pub(crate) fn sidebar(&self) -> Element<'_, Message> {
         let t = self.tones();
+        let progress = self.sidebar_progress();
         let collapsed = self.sidebar_collapsed;
+        let collapsed_layout = progress < 0.5;
         let on_library = !self.show_settings;
         let total = self.library.bookmarks.len();
         let all_total = if self.settings.hide_restricted_in_all {
@@ -40,7 +50,9 @@ impl App {
         };
 
         let mut nav = column![].spacing(4).width(Length::Fill);
-        if collapsed {
+        if collapsed_layout {
+            // Match the expanded "LIBRARY" label so the first row stays put.
+            nav = nav.push(space().height(SECTION_HEIGHT).boxed());
             nav = nav.push(nav_item_collapsed(
                 t,
                 String::from("All bookmarks"),
@@ -68,7 +80,21 @@ impl App {
                 on_library && self.trash_open,
                 Message::OpenTrash,
             ));
-            nav = nav.push(space().height(8).boxed());
+            // Occupy the same vertical band as the expanded "TYPES" label.
+            nav = nav.push(space().height(SECTION_GAP).boxed());
+            nav = nav.push(
+                container(rule::horizontal(1).style(move |_| rule::Style {
+                    color: t.border_strong,
+                    radius: 0.0.into(),
+                    fill_mode: rule::FillMode::Full,
+                    snap: true,
+                }))
+                .height(SECTION_HEIGHT)
+                .align_y(Center)
+                .padding([0, 10])
+                .width(Length::Fill)
+                .boxed(),
+            );
             for kind in Kind::ALL {
                 let count = self
                     .library
@@ -117,7 +143,7 @@ impl App {
                 on_library && self.trash_open,
                 Message::OpenTrash,
             ));
-            nav = nav.push(space().height(10).boxed());
+            nav = nav.push(space().height(SECTION_GAP).boxed());
             nav = nav.push(section_label("TYPES", t));
 
             for kind in Kind::ALL {
@@ -140,7 +166,7 @@ impl App {
                 ));
             }
 
-            nav = nav.push(space().height(10).boxed());
+            nav = nav.push(space().height(SECTION_GAP).boxed());
 
             let mut tags: Vec<(String, usize)> = tag_counts(&self.library.bookmarks);
             if let Some(active) = active_tag
@@ -212,36 +238,19 @@ impl App {
         }
 
         let brand_tile = container(icon(Icon::Bookmark, 19.0, t.on_accent))
-            .center(38)
+            .center(HEADER_HEIGHT)
             .style(style::round(t.accent));
 
-        let content: Element<'_, Message> = if collapsed {
-            let sidebar_notice = self.notice_for_sidebar();
-            let footer_tip = sidebar_notice
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{total} bookmarks · stored locally"));
-            let footer = container(icon(
-                if sidebar_notice.is_some() {
-                    Icon::CircleAlert
-                } else {
-                    Icon::CircleCheck
-                },
-                16.0,
-                if sidebar_notice.is_some() {
-                    t.danger
-                } else {
-                    t.success
-                },
-            ))
-            .center_x(Length::Fill)
-            .padding(10)
-            .style(style::panel);
+        let content: Element<'_, Message> = if collapsed_layout {
+            let header = container(sidebar_toggle_button(t, collapsed))
+                .width(Length::Fill)
+                .height(Length::Fixed(HEADER_HEIGHT))
+                .align_x(Center)
+                .align_y(Center);
 
-            column![
-                brand_tile,
-                space().height(8),
-                sidebar_toggle_button(t, true),
-                space().height(12),
+            let mut collapsed_column = column![
+                header,
+                space().height(HEADER_GAP),
                 scrollable(container(nav).padding(pad(0.0, 0.0, 8.0, 0.0)))
                     .height(Length::Fill)
                     .width(Length::Fill)
@@ -270,26 +279,37 @@ impl App {
                     self.show_settings,
                     Message::Settings(crate::update::SettingsMessage::Toggle),
                 ),
-                space().height(8),
-                tooltip(footer, tooltip_box(footer_tip, t))
+            ];
+            if let Some(label) = self.notice_for_sidebar() {
+                collapsed_column = collapsed_column.push(space().height(8).boxed()).push(
+                    tooltip(
+                        container(icon(Icon::CircleAlert, 16.0, t.danger))
+                            .center_x(Length::Fill)
+                            .padding(10)
+                            .style(style::panel),
+                        tooltip_box(String::from(label), t),
+                    )
                     .position(TooltipPosition::Right)
                     .gap(8)
                     .boxed(),
-            ]
-            .height(Length::Fill)
-            .width(Length::Fill)
-            .align_x(Center)
-            .boxed()
+                );
+            }
+            collapsed_column
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .align_x(Center)
+                .boxed()
         } else {
             let brand = row![
                 brand_tile,
                 text("bkmrk").size(24).font(bold()).color(t.text),
                 space::horizontal(),
-                sidebar_toggle_button(t, false),
+                sidebar_toggle_button(t, collapsed),
             ]
             .spacing(11)
             .align_y(Center)
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .height(Length::Fixed(HEADER_HEIGHT));
 
             let settings_item = container(nav_item(
                 t,
@@ -325,7 +345,7 @@ impl App {
 
             column![
                 brand,
-                space().height(18),
+                space().height(HEADER_GAP),
                 scrollable(container(nav).padding(pad(0.0, 10.0, 8.0, 0.0)))
                     .height(Length::Fill)
                     .width(Length::Fill)
@@ -338,44 +358,47 @@ impl App {
             .boxed()
         };
 
-        let outer_width = if collapsed {
-            SIDEBAR_COLLAPSED_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        };
+        let outer_width =
+            SIDEBAR_COLLAPSED_WIDTH + (SIDEBAR_WIDTH - SIDEBAR_COLLAPSED_WIDTH) * progress;
+        let horizontal_padding = sidebar_horizontal_padding(self.settings.sidebar_style, progress);
         match self.settings.sidebar_style {
             SidebarStyle::Attached => container(content)
                 .width(outer_width)
                 .height(Length::Fill)
-                .padding(if collapsed {
-                    Padding::from([22, 10])
-                } else {
-                    Padding::from([22, 16])
-                })
+                .padding(Padding::from([22.0, horizontal_padding]))
+                .clip(true)
                 .style(style::sidebar)
                 .boxed(),
             SidebarStyle::Detached => container(
                 container(content)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding(if collapsed {
-                        Padding::from([12, 2])
-                    } else {
-                        Padding::from([12, 8])
-                    })
+                    .padding(Padding::from([12.0, horizontal_padding]))
+                    .clip(true)
                     .style(style::detached_sidebar),
             )
             .width(outer_width)
             .height(Length::Fill)
             .padding(Padding::from([10, 8]))
+            .clip(true)
             .boxed(),
         }
     }
 }
 
+fn sidebar_horizontal_padding(style: SidebarStyle, progress: f32) -> f32 {
+    let collapsed = match style {
+        SidebarStyle::Attached => 10.0,
+        SidebarStyle::Detached => 2.0,
+    };
+    collapsed + 6.0 * progress
+}
+
 pub(crate) fn section_label(label: &'static str, t: style::Tones) -> Element<'static, Message> {
     container(text(label).size(10).font(bold()).color(t.text_faint))
-        .padding([2, 10])
+        .height(SECTION_HEIGHT)
+        .align_y(Center)
+        .padding([0, 10])
         .boxed()
 }
 
@@ -416,6 +439,7 @@ pub(crate) fn nav_item(
     button(row)
         .on_press(message)
         .width(Length::Fill)
+        .height(Length::Fixed(NAV_ITEM_HEIGHT))
         .padding([7, 9])
         .style(style::nav_button(accent, selected))
         .boxed()
@@ -430,28 +454,19 @@ pub(crate) fn nav_item_collapsed(
     selected: bool,
     message: Message,
 ) -> Element<'static, Message> {
-    let mut content = column![icon(
+    let content = column![icon(
         icon_kind,
         20.0,
         if selected { accent } else { t.text_muted },
     )]
     .align_x(Center)
-    .spacing(2)
     .width(Length::Fill);
 
-    if let Some(count) = count {
-        content = content.push(
-            text(count.to_string())
-                .size(9)
-                .color(if selected { accent } else { t.text_faint })
-                .boxed(),
-        );
-    }
-
-    let button = button(container(content).center_x(Length::Fill).padding([5, 0]))
+    let button = button(container(content).center_x(Length::Fill))
         .on_press(message)
-        .width(Length::Fill)
-        .padding([5, 4])
+        .width(Length::Fixed(NAV_ITEM_HEIGHT))
+        .height(Length::Fixed(NAV_ITEM_HEIGHT))
+        .padding([9, 4])
         .style(style::nav_button(accent, selected));
 
     let tip = match count {
@@ -459,10 +474,14 @@ pub(crate) fn nav_item_collapsed(
         None => label,
     };
 
-    tooltip(button, tooltip_box(tip, t))
-        .position(TooltipPosition::Right)
-        .gap(8)
-        .boxed()
+    container(
+        tooltip(button, tooltip_box(tip, t))
+            .position(TooltipPosition::Right)
+            .gap(8),
+    )
+    .width(Length::Fill)
+    .align_x(Center)
+    .boxed()
 }
 
 pub(crate) fn sidebar_toggle_button(t: style::Tones, collapsed: bool) -> Element<'static, Message> {
@@ -483,4 +502,23 @@ pub(crate) fn sidebar_toggle_button(t: style::Tones, collapsed: bool) -> Element
         .position(TooltipPosition::Bottom)
         .gap(8)
         .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_padding_interpolates_from_compact_to_expanded() {
+        assert_eq!(
+            sidebar_horizontal_padding(SidebarStyle::Attached, 0.0),
+            10.0
+        );
+        assert_eq!(
+            sidebar_horizontal_padding(SidebarStyle::Attached, 1.0),
+            16.0
+        );
+        assert_eq!(sidebar_horizontal_padding(SidebarStyle::Detached, 0.0), 2.0);
+        assert_eq!(sidebar_horizontal_padding(SidebarStyle::Detached, 1.0), 8.0);
+    }
 }

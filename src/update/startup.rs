@@ -92,6 +92,8 @@ impl App {
                 self.theme_index =
                     theme::resolve_index(self.settings.theme_id, &self.settings.theme);
                 self.sidebar_collapsed = self.settings.sidebar_collapsed;
+                self.sidebar_animation = crate::sidebar_animation(self.sidebar_collapsed);
+                self.animation_now = iced::time::Instant::now();
                 crate::style::set_rounded_corners(self.settings.rounded_corners);
                 self.notice =
                     (!data.notes.is_empty()).then(|| Notice::Sidebar(data.notes.join(" ")));

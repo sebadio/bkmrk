@@ -37,7 +37,7 @@ pub(crate) struct CardDependency {
     preview_failed: bool,
     auto_previews: bool,
     rounded_corners: bool,
-    hovered: bool,
+    restricted_reveal: f32,
     pending_delete: bool,
     drag_enabled: bool,
     drag_over: bool,
@@ -57,7 +57,7 @@ impl CardDependency {
             preview_failed: app.preview_failed.contains(&id),
             auto_previews: app.settings.auto_previews,
             rounded_corners: app.settings.rounded_corners,
-            hovered: app.hovered_card == Some(id),
+            restricted_reveal: app.restricted_reveal_progress(id),
             pending_delete: app.pending_delete == Some(id),
             drag_enabled: app.sort == Sort::Custom && !bookmark.is_read_only(),
             drag_over: app.drag_over == Some(id),
@@ -127,7 +127,7 @@ impl Hash for CardDependency {
         self.preview_failed.hash(state);
         self.auto_previews.hash(state);
         self.rounded_corners.hash(state);
-        self.hovered.hash(state);
+        self.restricted_reveal.to_bits().hash(state);
         self.pending_delete.hash(state);
         self.drag_enabled.hash(state);
         self.drag_over.hash(state);
@@ -139,91 +139,28 @@ impl CardDependency {
         let kind = self.bookmark.kind;
         let restricted = has_restricted_tag(&self.bookmark.tags);
 
-        let card: Element<'static, Message> = if restricted && !self.hovered {
-            self.restricted_cover()
-        } else {
-            let body = if kind == Kind::Tweet {
-                column![
-                    container(self.tweet_main())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .clip(true),
-                    divider(kind),
-                    self.footer(),
-                ]
-                .spacing(8)
-                .width(Length::Fill)
-                .height(Length::Fill)
+        let inner: Element<'static, Message> = if restricted {
+            let reveal = self.restricted_reveal;
+            if reveal <= 0.0 {
+                self.restricted_cover(1.0)
+            } else if reveal >= 1.0 {
+                self.clear_card()
             } else {
-                let main: Element<'static, Message> = match kind {
-                    Kind::Image => self.image_main(),
-                    Kind::Manga => self.manga_main(),
-                    Kind::Video => self.video_main(),
-                    Kind::Article | Kind::Link | Kind::Tweet => self.text_main(),
-                };
-
-                column![
-                    self.meta_row(),
-                    container(main)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .clip(true),
-                    container(self.tags_row()).width(Length::Fill).clip(true),
-                    divider(kind),
-                    self.footer(),
-                ]
-                .spacing(8)
-                .width(Length::Fill)
-                .height(Length::Fill)
-            };
-
-            let inner: Element<'static, Message> = match kind {
-                Kind::Image | Kind::Video => {
-                    let preview = if kind == Kind::Image {
-                        self.image_preview()
-                    } else {
-                        self.video_preview()
-                    };
-                    let preview: Element<'static, Message> = if self.drag_enabled {
-                        let height = if kind == Kind::Image {
-                            IMAGE_PREVIEW_HEIGHT
-                        } else {
-                            VIDEO_PREVIEW_HEIGHT
-                        };
-                        stack![preview, pin(self.drag_handle(true)).x(8.0).y(8.0),]
-                            .width(Length::Fill)
-                            .height(Length::Fixed(height))
-                            .boxed()
-                    } else {
-                        preview
-                    };
-                    column![
-                        container(preview)
-                            .width(Length::Fill)
-                            .padding(pad(10.0, 10.0, 0.0, 10.0)),
-                        container(body)
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .padding(pad(12.0, 16.0, 12.0, 16.0)),
-                    ]
+                stack![self.clear_card(), self.restricted_cover(1.0 - reveal)]
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .boxed()
-                }
-                _ => container(body)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(pad(16.0, 18.0, 14.0, 18.0))
-                    .boxed(),
-            };
-
-            container(inner)
-                .width(Length::Fill)
-                .height(CARD_HEIGHT)
-                .clip(true)
-                .style(style::card(kind, self.drag_over))
-                .boxed()
+            }
+        } else {
+            self.clear_card()
         };
+
+        let card: Element<'static, Message> = container(inner)
+            .width(Length::Fill)
+            .height(CARD_HEIGHT)
+            .clip(true)
+            .style(style::card(kind, self.drag_over))
+            .boxed();
 
         if restricted {
             mouse_area(card)
@@ -235,10 +172,94 @@ impl CardDependency {
         }
     }
 
-    fn restricted_cover(&self) -> Element<'static, Message> {
+    fn clear_card(&self) -> Element<'static, Message> {
+        let kind = self.bookmark.kind;
+        let body = if kind == Kind::Tweet {
+            column![
+                container(self.tweet_main())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true),
+                divider(kind),
+                self.footer(),
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+        } else {
+            let main: Element<'static, Message> = match kind {
+                Kind::Image => self.image_main(),
+                Kind::Manga => self.manga_main(),
+                Kind::Video => self.video_main(),
+                Kind::Article | Kind::Link | Kind::Tweet => self.text_main(),
+            };
+
+            column![
+                self.meta_row(),
+                container(main)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true),
+                container(self.tags_row()).width(Length::Fill).clip(true),
+                divider(kind),
+                self.footer(),
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .height(Length::Fill)
+        };
+
+        match kind {
+            Kind::Image | Kind::Video => {
+                let preview = if kind == Kind::Image {
+                    self.image_preview()
+                } else {
+                    self.video_preview()
+                };
+                let preview: Element<'static, Message> = if self.drag_enabled {
+                    let height = if kind == Kind::Image {
+                        IMAGE_PREVIEW_HEIGHT
+                    } else {
+                        VIDEO_PREVIEW_HEIGHT
+                    };
+                    stack![preview, pin(self.drag_handle(true)).x(8.0).y(8.0),]
+                        .width(Length::Fill)
+                        .height(Length::Fixed(height))
+                        .boxed()
+                } else {
+                    preview
+                };
+                column![
+                    container(preview)
+                        .width(Length::Fill)
+                        .padding(pad(10.0, 10.0, 0.0, 10.0)),
+                    container(body)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding(pad(12.0, 16.0, 12.0, 16.0)),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .boxed()
+            }
+            _ => container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(pad(16.0, 18.0, 14.0, 18.0))
+                .boxed(),
+        }
+    }
+
+    fn restricted_cover(&self, opacity: f32) -> Element<'static, Message> {
         let t = self.tones;
         let kind = self.bookmark.kind;
         let accent = t.kind_accent(kind);
+        let opacity = opacity.clamp(0.0, 1.0);
+
+        let backdrop = container(space())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::restricted_backdrop(kind, opacity));
 
         let background: Element<'static, Message> = match self.image.as_ref() {
             Some(ImageSlot::Ready { blurred, .. }) => image(blurred.clone())
@@ -246,9 +267,15 @@ impl CardDependency {
                 .height(Length::Fill)
                 .content_fit(ContentFit::Cover)
                 .border_radius(style::corner_radius(18.0))
+                .opacity(opacity)
                 .boxed(),
             _ => container(
-                container(icon(kind_icon(kind), 84.0, accent.scale_alpha(0.28))).center(120),
+                container(icon(
+                    kind_icon(kind),
+                    84.0,
+                    accent.scale_alpha(0.28 * opacity),
+                ))
+                .center(120),
             )
             .center(Length::Fill)
             .boxed(),
@@ -257,17 +284,27 @@ impl CardDependency {
         let veil = container(space())
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(style::restricted_veil);
+            .style(style::restricted_veil(opacity));
 
         let hint = container(
             column![
-                container(text("+18").size(20).font(bold()).color(t.accent))
-                    .center(64)
-                    .style(style::round(t.accent.scale_alpha(0.22))),
-                text("Hover to reveal").size(13).font(bold()).color(t.text),
+                container(
+                    text("+18")
+                        .size(20)
+                        .font(bold())
+                        .color(t.accent.scale_alpha(opacity)),
+                )
+                .center(64)
+                .style(style::round(t.accent.scale_alpha(0.22 * opacity))),
+                text("Hover to reveal")
+                    .size(13)
+                    .font(bold())
+                    .color(t.text.scale_alpha(opacity)),
                 row![
-                    icon(Icon::Eye, 13.0, t.text_soft),
-                    text("Sensitive content").size(11).color(t.text_soft),
+                    icon(Icon::Eye, 13.0, t.text_soft.scale_alpha(opacity)),
+                    text("Sensitive content")
+                        .size(11)
+                        .color(t.text_soft.scale_alpha(opacity)),
                 ]
                 .spacing(5)
                 .align_y(Center),
@@ -278,14 +315,13 @@ impl CardDependency {
         .center(Length::Fill);
 
         container(
-            stack![background, veil, hint]
+            stack![backdrop, background, veil, hint]
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
         .width(Length::Fill)
-        .height(CARD_HEIGHT)
+        .height(Length::Fill)
         .clip(true)
-        .style(style::card(kind, self.drag_over))
         .boxed()
     }
 
@@ -1108,6 +1144,31 @@ mod tests {
     use super::*;
     use crate::ImageSlot;
     use crate::core::store::Library;
+
+    #[test]
+    fn card_dependency_hash_changes_with_restricted_reveal_progress() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://example.com/sensitive")
+            .unwrap();
+        app.library.set_tags(bookmark.id, vec![String::from("+18")]);
+        let tones = app.tones();
+        let covered = CardDependency::new(&app, &bookmark, tones);
+        let mut middle = covered.clone();
+        middle.restricted_reveal = 0.5;
+
+        let hash = |dependency: &CardDependency| {
+            let mut hasher = DefaultHasher::new();
+            dependency.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(hash(&covered), hash(&middle));
+    }
 
     #[test]
     fn card_dependencies_reuse_the_stored_image_handles() {

@@ -1,6 +1,7 @@
 //! Settings view update handling.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use iced::Task;
 use uuid::Uuid;
@@ -50,6 +51,10 @@ impl App {
             SettingsMessage::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.settings.sidebar_collapsed = self.sidebar_collapsed;
+                let now = Instant::now();
+                self.animation_now = now;
+                self.sidebar_animation
+                    .go_mut(if self.sidebar_collapsed { 0.0 } else { 1.0 }, now);
                 self.persist_settings();
                 Task::none()
             }

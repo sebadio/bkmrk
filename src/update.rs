@@ -26,6 +26,7 @@ impl App {
         let background_message = matches!(
             &message,
             Message::UndoExpired
+                | Message::AnimationFrame(_)
                 | Message::FontLoaded(_)
                 | Message::ImageLoaded { .. }
                 | Message::PreviewFetched { .. }
@@ -101,6 +102,10 @@ impl App {
                 version,
                 result,
             } => self.handle_bookmark_saved(id, version, result),
+            Message::AnimationFrame(now) => {
+                self.animation_now = now;
+                Task::none()
+            }
             Message::Dismiss => self.handle_dismiss(),
             Message::FontLoaded(result) => self.handle_font_loaded(result),
         };

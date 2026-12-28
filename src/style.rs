@@ -295,22 +295,37 @@ pub fn card(kind: Kind, drag_over: bool) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
+/// Opaque card surface that lets the restrictive cover fade over the clear card.
+pub fn restricted_backdrop(kind: Kind, opacity: f32) -> impl Fn(&Theme) -> container::Style {
+    let opacity = opacity.clamp(0.0, 1.0);
+    move |theme| {
+        let tones = Tones::from_theme(theme);
+        container::Style {
+            background: Some(tones.kind_tint(kind).scale_alpha(opacity).into()),
+            ..container::Style::default()
+        }
+    }
+}
+
 /// Frosted veil layered over a restricted card's blurred preview.
-pub fn restricted_veil(theme: &Theme) -> container::Style {
-    let tones = Tones::from_theme(theme);
-    container::Style {
-        background: Some(
-            tones
-                .bg
-                .scale_alpha(if tones.is_dark { 0.46 } else { 0.60 })
-                .into(),
-        ),
-        text_color: Some(tones.text),
-        border: Border {
-            radius: corner_radius(18.0).into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
+pub fn restricted_veil(opacity: f32) -> impl Fn(&Theme) -> container::Style {
+    let opacity = opacity.clamp(0.0, 1.0);
+    move |theme| {
+        let tones = Tones::from_theme(theme);
+        container::Style {
+            background: Some(
+                tones
+                    .bg
+                    .scale_alpha(if tones.is_dark { 0.46 } else { 0.60 } * opacity)
+                    .into(),
+            ),
+            text_color: Some(tones.text.scale_alpha(opacity)),
+            border: Border {
+                radius: corner_radius(18.0).into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        }
     }
 }
 

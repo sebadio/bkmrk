@@ -81,7 +81,7 @@ impl App {
                 if self.add_form.is_none() {
                     self.add_form = Some(AddForm::new());
                     self.search_open = false;
-                    self.hovered_card = None;
+                    self.clear_hovered_card();
                 }
                 operation::focus(Id::new(URL_INPUT_ID))
             }
@@ -109,7 +109,7 @@ impl App {
                     form.favorite = bookmark.favorite;
                     self.add_form = Some(form);
                     self.search_open = false;
-                    self.hovered_card = None;
+                    self.clear_hovered_card();
                     operation::focus(Id::new(URL_INPUT_ID))
                 } else {
                     Task::none()
@@ -339,9 +339,7 @@ impl App {
             self.enriching.remove(&id);
             self.preview_versions.remove(&id);
             self.preview_failed.remove(&id);
-            if self.hovered_card == Some(id) {
-                self.hovered_card = None;
-            }
+            self.clear_card_hover(id);
         }
         self.invalidate_visible();
         let save_task = self.persist_bookmark(id);
