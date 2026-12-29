@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "bkmrk"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bkmrk-core",
  "chrono",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "bkmrk-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "fractional_index",
