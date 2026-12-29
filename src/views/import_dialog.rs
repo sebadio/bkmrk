@@ -1,13 +1,16 @@
-//! Blocking Netscape bookmark HTML import modal.
+//! Blocking bookmark import modal for browser HTML and bkmrk export archives.
 
 use iced::widget::{button, column, container, mouse_area, opaque, row, space, text};
 use iced::{Center, Color, Element, Length, Widget};
 
+use crate::storage::ArchiveImportSummary;
 use crate::style;
 use crate::update::ImportMessage;
 use crate::views::{button_content, pad};
 use crate::widgets::{Icon, icon, spinner};
-use crate::{App, CONTROL_HEIGHT, ImportPhase, MODAL_WIDTH, bold, shorten};
+use crate::{
+    App, CONTROL_HEIGHT, ImportKind, ImportOutcome, ImportPhase, MODAL_WIDTH, bold, shorten,
+};
 
 impl App {
     pub(crate) fn import_modal(&self) -> Element<'_, ImportMessage> {
@@ -17,7 +20,10 @@ impl App {
         };
         let running = dialog.is_running();
         let title = match &dialog.phase {
-            ImportPhase::Running => "Importing bookmarks",
+            ImportPhase::Running => match dialog.kind {
+                ImportKind::Browser => "Importing bookmarks",
+                ImportKind::Archive => "Importing archive",
+            },
             ImportPhase::Done(Ok(_)) => "Import finished",
             ImportPhase::Done(Err(_)) => "Import failed",
         };
@@ -62,15 +68,20 @@ impl App {
 
         let content: Element<'_, ImportMessage> = match &dialog.phase {
             ImportPhase::Running => {
+                let detail = match dialog.kind {
+                    ImportKind::Browser => {
+                        "Parsing folders, checking links, skipping duplicates, and saving new bookmarks."
+                    }
+                    ImportKind::Archive => {
+                        "Reading bookmark records, merging changes, and restoring referenced images."
+                    }
+                };
                 let progress_copy = column![
                     text(format!("Importing from {}", shorten(&dialog.file_name, 48)))
                         .size(14)
                         .font(bold())
                         .color(t.text),
-                    text("Parsing folders, checking links, skipping duplicates, and saving new bookmarks.")
-                        .size(12)
-                        .line_height(1.4)
-                        .color(t.text_soft),
+                    text(detail).size(12).line_height(1.4).color(t.text_soft),
                 ]
                 .spacing(3)
                 .width(Length::Fill);
@@ -99,7 +110,7 @@ impl App {
                 .width(Length::Fill)
                 .boxed()
             }
-            ImportPhase::Done(Ok(summary)) => {
+            ImportPhase::Done(Ok(ImportOutcome::Browser(summary))) => {
                 let mut stats = column![].spacing(10).width(Length::Fill);
                 stats = stats.push(stat_row(
                     "Imported",
@@ -170,6 +181,7 @@ impl App {
                 .width(Length::Fill)
                 .boxed()
             }
+            ImportPhase::Done(Ok(ImportOutcome::Archive(summary))) => archive_summary(summary, t),
             ImportPhase::Done(Err(error)) => column![
                 container(
                     row![
@@ -215,6 +227,83 @@ impl App {
         .capture_scroll(true)
         .boxed()
     }
+}
+
+fn archive_summary(
+    summary: &ArchiveImportSummary,
+    t: style::Tones,
+) -> Element<'static, ImportMessage> {
+    let mut stats = column![].spacing(10).width(Length::Fill);
+    stats = stats.push(stat_row(
+        "New bookmarks imported",
+        summary.imported,
+        t.success,
+        t.text_faint,
+        t,
+    ));
+    stats = stats.push(stat_row(
+        "Bookmarks updated or merged",
+        summary.updated,
+        t.accent,
+        t.text_faint,
+        t,
+    ));
+    stats = stats.push(stat_row(
+        "Already present unchanged",
+        summary.unchanged,
+        t.text_soft,
+        t.text_faint,
+        t,
+    ));
+    if summary.skipped_read_only > 0 {
+        stats = stats.push(stat_row(
+            "Read-only records skipped",
+            summary.skipped_read_only,
+            t.accent,
+            t.text_faint,
+            t,
+        ));
+    }
+    stats = stats.push(stat_row(
+        "Images added",
+        summary.media_imported,
+        t.success,
+        t.text_faint,
+        t,
+    ));
+    stats = stats.push(stat_row(
+        "Images already present",
+        summary.media_existing,
+        t.accent,
+        t.text_faint,
+        t,
+    ));
+    let mut body = column![
+        text("Import summary")
+            .size(13)
+            .font(bold())
+            .color(t.text_soft),
+        container(stats)
+            .padding(14)
+            .width(Length::Fill)
+            .style(style::panel),
+    ]
+    .spacing(12)
+    .width(Length::Fill);
+    if summary.skipped_read_only > 0 {
+        body = body.push(
+            text("Newer-schema records were left untouched so a future bkmrk version can still read them.")
+                .size(11)
+                .line_height(1.4)
+                .color(t.text_muted)
+                .width(Length::Fill)
+                .boxed(),
+        );
+    }
+    body.push(import_footer("Done", t))
+        .spacing(16)
+        .width(Length::Fill)
+        .boxed()
 }
 
 fn stat_row(

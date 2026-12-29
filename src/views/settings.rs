@@ -468,6 +468,34 @@ impl App {
         .padding([9, 14])
         .style(style::secondary_button);
 
+        let archive_import_icon: Element<'_, SettingsMessage> = if self.importing {
+            spinner(14.0, t.text_faint).boxed()
+        } else {
+            icon(
+                Icon::Upload,
+                14.0,
+                if can_import { t.accent } else { t.text_faint },
+            )
+        };
+        let archive_import_button = button(
+            row![
+                archive_import_icon,
+                text(if self.importing {
+                    "Importing…"
+                } else {
+                    "Import zip…"
+                })
+                .size(13)
+                .font(bold())
+                .color(import_color),
+            ]
+            .spacing(7)
+            .align_y(Center),
+        )
+        .on_press_maybe(can_import.then_some(SettingsMessage::ImportArchive))
+        .padding([9, 14])
+        .style(style::secondary_button);
+
         let import_section = container(
             column![
                 row![
@@ -540,13 +568,14 @@ impl App {
                 .on_press(SettingsMessage::PickLibraryFolder)
                 .padding([9, 14])
                 .style(style::secondary_button),
+                archive_import_button,
                 export_button,
             ]
             .spacing(12)
             .align_y(Center)
             .boxed(),
             text(
-                "Opening or moving into an existing library asks first. Export zip creates a backup of every active bookmark record and its local images; Trash, conflict copies, caches, and settings are not included."
+                "Opening or moving into an existing library asks first. Export zip creates a backup of every active bookmark record and its local images; Import zip merges active records and referenced images from a bkmrk export archive. Trash, conflict copies, caches, and settings are not included."
             )
             .size(11)
             .line_height(1.4)

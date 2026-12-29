@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -45,6 +45,17 @@ pub const MEDIA_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Maximum size of a local image accepted from disk.
 pub const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum size of a bkmrk export zip accepted for import.
+const MAX_IMPORT_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of zip entries accepted in an export archive.
+const MAX_IMPORT_ARCHIVE_ENTRIES: usize = 100_000;
+/// Maximum combined uncompressed size of entries in an export archive.
+const MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum size of the `bkmrk.json` archive header.
+const MAX_ARCHIVE_HEADER_BYTES: u64 = 64 * 1024;
+/// Maximum size of one serialized bookmark record in an export archive.
+const MAX_ARCHIVE_ITEM_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Prefix used by rolling diagnostic log files in the cache folder.
 pub const LOG_FILE_PREFIX: &str = "bkmrk.log";
@@ -651,10 +662,21 @@ pub fn trash_starters(
     library_root: &Path,
     library: &mut Library,
 ) -> (Vec<Bookmark>, Option<String>) {
+    trash_starters_except(library_root, library, &HashSet::new())
+}
+
+/// Move mutable starter-shelf bookmarks to Trash, keeping the supplied IDs.
+pub fn trash_starters_except(
+    library_root: &Path,
+    library: &mut Library,
+    keep: &HashSet<Uuid>,
+) -> (Vec<Bookmark>, Option<String>) {
     let starters: Vec<Bookmark> = library
         .bookmarks
         .iter()
-        .filter(|bookmark| bookmark.starter && !bookmark.is_read_only())
+        .filter(|bookmark| {
+            bookmark.starter && !bookmark.is_read_only() && !keep.contains(&bookmark.id)
+        })
         .cloned()
         .collect();
     let mut removed = Vec::new();
@@ -1365,6 +1387,488 @@ pub fn export_library(library_root: &Path, destination: &Path) -> io::Result<Exp
         return Err(error);
     }
     Ok(summary)
+}
+
+/// Result of merging a bkmrk export zip into the active library.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveImportSummary {
+    /// New bookmark records added to the library.
+    pub imported: usize,
+    /// Existing writable records merged with archive records.
+    pub updated: usize,
+    /// Records already present with no change.
+    pub unchanged: usize,
+    /// Colliding newer-schema or read-only records left untouched.
+    pub skipped_read_only: usize,
+    /// Referenced local images copied into the library.
+    pub media_imported: usize,
+    /// Referenced local images already present with matching contents.
+    pub media_existing: usize,
+}
+
+#[derive(Deserialize)]
+struct ExportHeaderRead {
+    #[serde(rename = "format")]
+    archive_format: String,
+    version: u32,
+    bookmarks: usize,
+    media: usize,
+}
+
+#[derive(Default)]
+struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn cleanup(&mut self) {
+        for path in self.paths.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+struct StagedMediaFile {
+    target: PathBuf,
+    temp: PathBuf,
+}
+
+struct RecordWrite {
+    target: PathBuf,
+    bytes: Vec<u8>,
+    backup: Option<Vec<u8>>,
+}
+
+fn invalid_archive(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn parse_archive_item_name(name: &str) -> Option<Uuid> {
+    let rest = name.strip_prefix("items/")?;
+    if rest.contains('/') || rest.contains('\\') {
+        return None;
+    }
+    let (uuid, conflict) = parse_item_filename(rest)?;
+    (!conflict).then_some(uuid)
+}
+
+fn parse_archive_media_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("media/")?;
+    if rest.is_empty()
+        || rest == "."
+        || rest == ".."
+        || rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains('\0')
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+fn read_archive_entry_limited<R: Read>(reader: R, limit: u64, label: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid_archive(format!("{label} is too large.")));
+    }
+    Ok(bytes)
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Merge a bkmrk export zip into the library without replacing existing items.
+///
+/// New UUIDs are copied from the archive unchanged, colliding writable records
+/// use the same deterministic conflict merge as Syncthing conflicts, and
+/// read-only/newer-schema collisions are left untouched. Referenced local images
+/// are copied only when missing. All reads and validation finish before files
+/// are committed; a failure rolls back newly written records and media.
+pub fn import_library_zip(
+    library_root: &Path,
+    archive_path: &Path,
+) -> io::Result<(ArchiveImportSummary, Vec<Bookmark>)> {
+    let metadata = fs::metadata(archive_path)?;
+    if metadata.len() > MAX_IMPORT_ARCHIVE_BYTES {
+        return Err(invalid_archive(format!(
+            "That bkmrk archive is larger than {} MiB.",
+            MAX_IMPORT_ARCHIVE_BYTES / (1024 * 1024)
+        )));
+    }
+    let file = fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| invalid_archive(format!("Couldn't open that zip archive: {error}")))?;
+    if archive.len() > MAX_IMPORT_ARCHIVE_ENTRIES {
+        return Err(invalid_archive(format!(
+            "That bkmrk archive contains more than {} entries.",
+            MAX_IMPORT_ARCHIVE_ENTRIES
+        )));
+    }
+
+    let media_dir = library_root.join("media");
+    let mut temp_files = TempFileGuard::default();
+    let mut header: Option<ExportHeaderRead> = None;
+    let mut items: Vec<(Uuid, Vec<u8>, Bookmark)> = Vec::new();
+    let mut item_ids = HashSet::new();
+    let mut media_names = HashSet::new();
+    let mut staged_media = Vec::new();
+    let mut media_existing = 0usize;
+    let mut archive_media_count = 0usize;
+    let mut total_uncompressed = 0u64;
+
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| invalid_archive(format!("Couldn't read bkmrk archive: {error}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|error| invalid_archive(format!("Couldn't read archive entry name: {error}")))?
+            .into_owned();
+        let declared = entry.size();
+        if total_uncompressed.saturating_add(declared) > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(invalid_archive(
+                "That bkmrk archive expands beyond the size limit.",
+            ));
+        }
+
+        if name == "bkmrk.json" {
+            if header.is_some() {
+                return Err(invalid_archive("That bkmrk archive has duplicate headers."));
+            }
+            if declared > MAX_ARCHIVE_HEADER_BYTES {
+                return Err(invalid_archive("The bkmrk.json header is too large."));
+            }
+            let bytes =
+                read_archive_entry_limited(&mut entry, MAX_ARCHIVE_HEADER_BYTES, "bkmrk.json")?;
+            total_uncompressed = total_uncompressed.saturating_add(bytes.len() as u64);
+            if total_uncompressed > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES {
+                return Err(invalid_archive(
+                    "That bkmrk archive expands beyond the size limit.",
+                ));
+            }
+            header = Some(
+                serde_json::from_slice::<ExportHeaderRead>(&bytes).map_err(|error| {
+                    invalid_archive(format!("Couldn't read bkmrk.json: {error}"))
+                })?,
+            );
+        } else if let Some(uuid) = parse_archive_item_name(&name) {
+            if !item_ids.insert(uuid) {
+                return Err(invalid_archive(format!(
+                    "That bkmrk archive contains duplicate bookmark {uuid}."
+                )));
+            }
+            if declared > MAX_ARCHIVE_ITEM_BYTES {
+                return Err(invalid_archive(format!(
+                    "Bookmark record {name} is too large."
+                )));
+            }
+            let bytes = read_archive_entry_limited(
+                &mut entry,
+                MAX_ARCHIVE_ITEM_BYTES,
+                &format!("bookmark record {name}"),
+            )?;
+            total_uncompressed = total_uncompressed.saturating_add(bytes.len() as u64);
+            if total_uncompressed > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES {
+                return Err(invalid_archive(
+                    "That bkmrk archive expands beyond the size limit.",
+                ));
+            }
+            let mut bookmark: Bookmark = serde_json::from_slice(&bytes).map_err(|error| {
+                invalid_archive(format!("Couldn't read bookmark record {name}: {error}"))
+            })?;
+            if bookmark.id != uuid {
+                return Err(invalid_archive(format!(
+                    "Bookmark record {name} doesn't match its file name."
+                )));
+            }
+            if bookmark.updated_at.is_empty() {
+                bookmark.updated_at = bookmark.created_at.clone();
+            }
+            if bookmark.position_updated_at.is_empty() {
+                bookmark.position_updated_at = bookmark.updated_at.clone();
+            }
+            items.push((uuid, bytes, bookmark));
+        } else if let Some(media_name) = parse_archive_media_name(&name) {
+            let media_name = media_name.to_string();
+            if !media_names.insert(media_name.clone()) {
+                return Err(invalid_archive(format!(
+                    "That bkmrk archive contains duplicate image {media_name}."
+                )));
+            }
+            if declared > MAX_LOCAL_IMAGE_BYTES {
+                return Err(invalid_archive(format!(
+                    "Archive image {media_name} is larger than {} MiB.",
+                    MAX_LOCAL_IMAGE_BYTES / (1024 * 1024)
+                )));
+            }
+            archive_media_count += 1;
+            fs::create_dir_all(&media_dir)?;
+            let temp_path = media_dir.join(format!(".tmp-{}", Uuid::new_v4()));
+            let mut output = fs::File::create(&temp_path)?;
+            temp_files.track(temp_path.clone());
+            let mut hasher = Sha256::new();
+            let mut prefix = Vec::with_capacity(512);
+            let mut buffer = [0u8; 64 * 1024];
+            let mut byte_count = 0u64;
+            loop {
+                let read = entry.read(&mut buffer).map_err(|error| {
+                    invalid_archive(format!("Couldn't read archive image {media_name}: {error}"))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                byte_count += read as u64;
+                if byte_count > MAX_LOCAL_IMAGE_BYTES
+                    || total_uncompressed.saturating_add(byte_count)
+                        > MAX_IMPORT_ARCHIVE_UNCOMPRESSED_BYTES
+                {
+                    return Err(invalid_archive(
+                        "That bkmrk archive expands beyond the size limit.",
+                    ));
+                }
+                hasher.update(&buffer[..read]);
+                if prefix.len() < 512 {
+                    let take = (512 - prefix.len()).min(read);
+                    prefix.extend_from_slice(&buffer[..take]);
+                }
+                output.write_all(&buffer[..read])?;
+            }
+            output.sync_all()?;
+            total_uncompressed += byte_count;
+            let ext = detect_image_ext(&prefix).map_err(|_| {
+                invalid_archive(format!(
+                    "Archive image {media_name} isn't a supported image."
+                ))
+            })?;
+            let hash = hex::encode(hasher.finalize());
+            if media_name != format!("{hash}.{ext}") {
+                return Err(invalid_archive(format!(
+                    "Archive image {media_name} doesn't match its contents."
+                )));
+            }
+            let target = media_dir.join(&media_name);
+            if target.exists() {
+                let existing_len = fs::metadata(&target)?.len();
+                let existing_hash = sha256_file(&target)?;
+                if existing_len != byte_count || existing_hash != hash {
+                    return Err(invalid_archive(format!(
+                        "Archive image {media_name} conflicts with an existing library image."
+                    )));
+                }
+                media_existing += 1;
+                let _ = fs::remove_file(&temp_path);
+            } else {
+                staged_media.push(StagedMediaFile {
+                    target,
+                    temp: temp_path,
+                });
+            }
+        } else {
+            return Err(invalid_archive(format!(
+                "Unexpected file {name} in bkmrk archive."
+            )));
+        }
+    }
+
+    let header = header
+        .ok_or_else(|| invalid_archive("That zip doesn't contain a bkmrk.json export header."))?;
+    if header.archive_format != "bkmrk-export" {
+        return Err(invalid_archive("That zip isn't a bkmrk export archive."));
+    }
+    if header.version != 1 {
+        return Err(invalid_archive(format!(
+            "That bkmrk archive uses unsupported format version {}.",
+            header.version
+        )));
+    }
+    if header.bookmarks != items.len() {
+        return Err(invalid_archive(
+            "The bkmrk archive bookmark count doesn't match its header.",
+        ));
+    }
+    if header.media != archive_media_count {
+        return Err(invalid_archive(
+            "The bkmrk archive image count doesn't match its header.",
+        ));
+    }
+
+    let mut referenced_media = HashSet::new();
+    for (_, _, bookmark) in &items {
+        let Some(relative) = bookmark.local_image.as_deref() else {
+            continue;
+        };
+        let path = resolve_local_media(library_root, relative).ok_or_else(|| {
+            invalid_archive(format!(
+                "Bookmark {} references an invalid image path.",
+                bookmark.id
+            ))
+        })?;
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(invalid_archive(format!(
+                "Bookmark {} references an invalid image path.",
+                bookmark.id
+            )));
+        };
+        if !media_names.contains(file_name) {
+            return Err(invalid_archive(format!(
+                "Archive is missing image {relative} referenced by bookmark {}.",
+                bookmark.id
+            )));
+        }
+        referenced_media.insert(file_name.to_string());
+    }
+    if let Some(extra) = media_names
+        .iter()
+        .find(|name| !referenced_media.contains(*name))
+    {
+        return Err(invalid_archive(format!(
+            "Archive contains unreferenced image {extra}."
+        )));
+    }
+
+    let items_dir = library_root.join("items");
+    let mut summary = ArchiveImportSummary {
+        media_existing,
+        ..ArchiveImportSummary::default()
+    };
+    let mut record_writes = Vec::new();
+    let mut changed = Vec::new();
+    for (uuid, raw, parsed) in items {
+        let target = items_dir.join(format!("{uuid}.json"));
+        if target.exists() {
+            let existing = read_bookmark(&target, uuid)?;
+            if existing.is_read_only() || parsed.is_read_only() {
+                if existing == parsed {
+                    summary.unchanged += 1;
+                } else {
+                    summary.skipped_read_only += 1;
+                }
+                continue;
+            }
+            let merged = merge_conflict(&existing, &parsed);
+            if merged == existing {
+                summary.unchanged += 1;
+            } else {
+                let bytes = serde_json::to_vec_pretty(&merged)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let backup = fs::read(&target)?;
+                record_writes.push(RecordWrite {
+                    target,
+                    bytes,
+                    backup: Some(backup),
+                });
+                changed.push(merged);
+                summary.updated += 1;
+            }
+        } else {
+            record_writes.push(RecordWrite {
+                target,
+                bytes: raw,
+                backup: None,
+            });
+            changed.push(parsed);
+            summary.imported += 1;
+        }
+    }
+
+    if !record_writes.is_empty() {
+        fs::create_dir_all(&items_dir)?;
+    }
+    let mut staged_records: Vec<(PathBuf, &RecordWrite)> = Vec::with_capacity(record_writes.len());
+    for write in &record_writes {
+        let temp = items_dir.join(format!(".tmp-{}", Uuid::new_v4()));
+        let mut file = fs::File::create(&temp)?;
+        temp_files.track(temp.clone());
+        file.write_all(&write.bytes)?;
+        file.sync_all()?;
+        staged_records.push((temp, write));
+    }
+
+    let mut committed_media = Vec::new();
+    for (index, media) in staged_media.iter().enumerate() {
+        if let Err(error) = fs::rename(&media.temp, &media.target) {
+            rollback_archive_import(
+                &staged_media,
+                &committed_media,
+                &record_writes,
+                &[],
+                &mut temp_files,
+            );
+            return Err(error);
+        }
+        committed_media.push(index);
+    }
+    let mut committed_records = Vec::new();
+    for (index, (temp, write)) in staged_records.iter().enumerate() {
+        if let Err(error) = fs::rename(temp, &write.target) {
+            rollback_archive_import(
+                &staged_media,
+                &committed_media,
+                &record_writes,
+                &committed_records,
+                &mut temp_files,
+            );
+            return Err(error);
+        }
+        committed_records.push(index);
+    }
+    let _ = fs::File::open(&items_dir).and_then(|directory| directory.sync_all());
+    if let Some(media) = staged_media.first()
+        && let Some(parent) = media.target.parent()
+    {
+        let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+    }
+    summary.media_imported = staged_media.len();
+    temp_files.cleanup();
+    Ok((summary, changed))
+}
+
+fn rollback_archive_import(
+    staged_media: &[StagedMediaFile],
+    committed_media: &[usize],
+    record_writes: &[RecordWrite],
+    committed_records: &[usize],
+    temp_files: &mut TempFileGuard,
+) {
+    for index in committed_media {
+        let _ = fs::remove_file(&staged_media[*index].target);
+    }
+    for index in committed_records {
+        let write = &record_writes[*index];
+        if let Some(backup) = &write.backup {
+            let _ = atomic_write(&write.target, backup);
+        } else {
+            let _ = fs::remove_file(&write.target);
+        }
+    }
+    temp_files.cleanup();
 }
 
 /// Reject the same, nested, or overlapping library folders.
@@ -3057,6 +3561,18 @@ mod tests {
         bytes
     }
 
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            archive.start_file(*name, options).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+
     #[test]
     fn export_library_writes_header_records_and_referenced_media() {
         let (_dir, paths) = temp_paths();
@@ -3209,6 +3725,236 @@ mod tests {
         assert_eq!(header["bookmarks"], 0);
         assert_eq!(header["media"], 0);
     }
+    #[test]
+    fn import_library_zip_restores_records_media_and_preserves_newer_schema_bytes() {
+        let (_source_dir, source) = temp_paths();
+        let (_target_dir, target) = temp_paths();
+        let png = tiny_png();
+        let media = store_media_bytes(&source.library, &png).unwrap();
+        let mut library = Library::new();
+        let mut image = library.add_local_image(&media, "photo.png");
+        image.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        image.title = String::from("Archived photo");
+        image.extra.insert(
+            String::from("future_field"),
+            serde_json::json!({"nested": true}),
+        );
+        save_bookmark(&source.library, &image).unwrap();
+        let link = library.add_url("https://example.com/read-later").unwrap();
+        save_bookmark(&source.library, &link).unwrap();
+        let archive = _source_dir.path().join("backup.zip");
+        export_library(&source.library, &archive).unwrap();
+        let raw_image = fs::read(item_path(&source.library, image.id)).unwrap();
+
+        let (summary, changed) = import_library_zip(&target.library, &archive).unwrap();
+        assert_eq!(
+            summary,
+            ArchiveImportSummary {
+                imported: 2,
+                media_imported: 1,
+                ..ArchiveImportSummary::default()
+            }
+        );
+        assert_eq!(changed.len(), 2);
+        assert_eq!(
+            fs::read(item_path(&target.library, image.id)).unwrap(),
+            raw_image
+        );
+        assert_eq!(fs::read(target.library.join(&media)).unwrap(), png);
+        let restored = read_bookmark(&item_path(&target.library, image.id), image.id).unwrap();
+        assert_eq!(restored.schema_version, CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(
+            restored.extra.get("future_field"),
+            Some(&serde_json::json!({"nested": true}))
+        );
+        assert!(read_bookmark(&item_path(&target.library, link.id), link.id).is_ok());
+
+        let leftovers: Vec<_> = fs::read_dir(target.library.join("media"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn import_library_zip_merges_collisions_and_is_idempotent() {
+        let (_source_dir, source) = temp_paths();
+        let (_target_dir, target) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        let mut source_bookmark = bookmark.clone();
+        source_bookmark.title = String::from("Source newer");
+        source_bookmark.tags = vec![String::from("source")];
+        source_bookmark.updated_at = String::from("2026-02-01T00:00:00.000Z");
+        save_bookmark(&source.library, &source_bookmark).unwrap();
+        let archive = _source_dir.path().join("backup.zip");
+        export_library(&source.library, &archive).unwrap();
+
+        let mut target_bookmark = bookmark.clone();
+        target_bookmark.title = String::from("Target older");
+        target_bookmark.tags = vec![String::from("target")];
+        target_bookmark.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        save_bookmark(&target.library, &target_bookmark).unwrap();
+
+        let (summary, changed) = import_library_zip(&target.library, &archive).unwrap();
+        assert_eq!(
+            summary,
+            ArchiveImportSummary {
+                updated: 1,
+                ..ArchiveImportSummary::default()
+            }
+        );
+        assert_eq!(changed.len(), 1);
+        let merged = read_bookmark(&item_path(&target.library, bookmark.id), bookmark.id).unwrap();
+        assert_eq!(merged.title, "Source newer");
+        assert_eq!(
+            merged.tags,
+            vec![String::from("source"), String::from("target")]
+        );
+
+        let (second, changed) = import_library_zip(&target.library, &archive).unwrap();
+        assert_eq!(
+            second,
+            ArchiveImportSummary {
+                unchanged: 1,
+                ..ArchiveImportSummary::default()
+            }
+        );
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn import_library_zip_skips_read_only_collisions_without_touching_them() {
+        let (_source_dir, source) = temp_paths();
+        let (_target_dir, target) = temp_paths();
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/future").unwrap();
+        save_bookmark(&source.library, &bookmark).unwrap();
+        let archive = _source_dir.path().join("backup.zip");
+        export_library(&source.library, &archive).unwrap();
+
+        let mut future = bookmark.clone();
+        future.schema_version = CURRENT_SCHEMA_VERSION + 1;
+        future.title = String::from("Future title");
+        future
+            .extra
+            .insert(String::from("future_field"), serde_json::json!("keep"));
+        save_bookmark(&target.library, &future).unwrap();
+        let before = fs::read(item_path(&target.library, bookmark.id)).unwrap();
+
+        let (summary, changed) = import_library_zip(&target.library, &archive).unwrap();
+        assert_eq!(
+            summary,
+            ArchiveImportSummary {
+                skipped_read_only: 1,
+                ..ArchiveImportSummary::default()
+            }
+        );
+        assert!(changed.is_empty());
+        assert_eq!(
+            fs::read(item_path(&target.library, bookmark.id)).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn import_library_zip_rejects_invalid_archives_without_writing() {
+        let (dir, paths) = temp_paths();
+
+        let wrong_format = dir.path().join("wrong.zip");
+        let header = br#"{"format":"other","version":1,"bookmarks":0,"media":0}"#;
+        write_test_zip(&wrong_format, &[("bkmrk.json", header)]);
+        let error = import_library_zip(&paths.library, &wrong_format).unwrap_err();
+        assert!(error.to_string().contains("isn't a bkmrk export"));
+        assert!(!paths.library.join("items").exists());
+
+        let traversal = dir.path().join("traversal.zip");
+        let header = br#"{"format":"bkmrk-export","version":1,"bookmarks":0,"media":1}"#;
+        let png = tiny_png();
+        write_test_zip(
+            &traversal,
+            &[
+                ("bkmrk.json", header),
+                ("media/../escape.png", png.as_slice()),
+            ],
+        );
+        let error = import_library_zip(&paths.library, &traversal).unwrap_err();
+        assert!(error.to_string().contains("Unexpected file"));
+        assert!(!paths.library.join("escape.png").exists());
+
+        let missing_image = dir.path().join("missing-image.zip");
+        let bookmark = Library::new().add_local_image("media/missing.png", "missing.png");
+        let bookmark_bytes = serde_json::to_vec(&bookmark).unwrap();
+        let header = br#"{"format":"bkmrk-export","version":1,"bookmarks":1,"media":0}"#;
+        let item_name = format!("items/{}.json", bookmark.id);
+        write_test_zip(
+            &missing_image,
+            &[
+                ("bkmrk.json", header),
+                (item_name.as_str(), &bookmark_bytes),
+            ],
+        );
+        let error = import_library_zip(&paths.library, &missing_image).unwrap_err();
+        assert!(error.to_string().contains("missing image"));
+        assert!(!item_path(&paths.library, bookmark.id).exists());
+    }
+
+    #[test]
+    fn import_library_zip_rejects_conflicting_existing_media_without_writing_records() {
+        let (_source_dir, source) = temp_paths();
+        let (_target_dir, target) = temp_paths();
+        let png = tiny_png();
+        let media = store_media_bytes(&source.library, &png).unwrap();
+        let mut library = Library::new();
+        let bookmark = library.add_local_image(&media, "photo.png");
+        save_bookmark(&source.library, &bookmark).unwrap();
+        let archive = _source_dir.path().join("backup.zip");
+        export_library(&source.library, &archive).unwrap();
+
+        let conflicting = target.library.join(&media);
+        fs::create_dir_all(conflicting.parent().unwrap()).unwrap();
+        fs::write(&conflicting, b"different bytes").unwrap();
+        let error = import_library_zip(&target.library, &archive).unwrap_err();
+        assert!(error.to_string().contains("conflicts with an existing"));
+        assert!(!item_path(&target.library, bookmark.id).exists());
+    }
+
+    #[test]
+    fn import_library_zip_rolls_back_committed_records_and_media_on_commit_failure() {
+        let (_source_dir, source) = temp_paths();
+        let (_target_dir, target) = temp_paths();
+        let png = tiny_png();
+        let media = store_media_bytes(&source.library, &png).unwrap();
+        let mut library = Library::new();
+        let image = library.add_local_image(&media, "photo.png");
+        save_bookmark(&source.library, &image).unwrap();
+        let link = library.add_url("https://example.com/rollback").unwrap();
+        save_bookmark(&source.library, &link).unwrap();
+        let archive = _source_dir.path().join("backup.zip");
+        export_library(&source.library, &archive).unwrap();
+
+        let mut ordered = [image.id, link.id];
+        ordered.sort_by_key(|id| format!("{id}.json"));
+        let first = ordered[0];
+        let blocked = ordered[1];
+        let blocked_path = item_path(&target.library, blocked);
+        fs::create_dir_all(&blocked_path).unwrap();
+
+        assert!(import_library_zip(&target.library, &archive).is_err());
+        assert!(!item_path(&target.library, first).exists());
+        assert!(blocked_path.is_dir());
+        assert!(!target.library.join(&media).exists());
+        for directory in [target.library.join("items"), target.library.join("media")] {
+            let leftovers: Vec<_> = fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover temp files in {directory:?}");
+        }
+    }
+
     #[test]
     fn save_imported_bookmarks_writes_all_records_and_refuses_existing_ids() {
         let (_dir, paths) = temp_paths();

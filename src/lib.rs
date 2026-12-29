@@ -35,7 +35,7 @@ use uuid::Uuid;
 use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData, is_restricted_tag};
 use crate::core::query::{self, Sort, View};
 use crate::core::store::{ImportSummary, Library};
-use crate::storage::{LogLevel, Settings};
+use crate::storage::{ArchiveImportSummary, LogLevel, Settings};
 use crate::update::{
     AddFormMessage, ImportMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage,
     StartupData, SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
@@ -278,19 +278,36 @@ impl AddForm {
     }
 }
 
-/// Progress or final stats for a Netscape bookmark HTML import.
+/// Which picker and copy an import dialog uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportKind {
+    /// Netscape browser bookmark HTML.
+    Browser,
+    /// bkmrk portable export zip archive.
+    Archive,
+}
+
+/// Final stats from a completed import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImportOutcome {
+    Browser(ImportSummary),
+    Archive(ArchiveImportSummary),
+}
+
+/// Progress or final stats for a bookmark or archive import.
 #[derive(Debug, Clone)]
 pub(crate) enum ImportPhase {
     /// Parsing, validating, and saving imported bookmarks.
     Running,
     /// Import finished with a summary or an error message.
-    Done(Result<ImportSummary, String>),
+    Done(Result<ImportOutcome, String>),
 }
 
 /// State for the blocking import progress/results modal.
 #[derive(Debug, Clone)]
 pub(crate) struct ImportDialog {
     pub(crate) file_name: String,
+    pub(crate) kind: ImportKind,
     pub(crate) phase: ImportPhase,
 }
 

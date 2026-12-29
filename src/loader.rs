@@ -443,6 +443,16 @@ pub async fn pick_bookmark_import_file() -> Option<PathBuf> {
         .map(|handle| handle.path().to_path_buf())
 }
 
+/// Ask the desktop for a bkmrk export archive to import.
+pub async fn pick_library_import_file() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new()
+        .set_title("Import bkmrk archive")
+        .add_filter("bkmrk export archive", &["zip"])
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf())
+}
+
 /// Ask the desktop for a library folder.
 pub async fn pick_library_folder() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()

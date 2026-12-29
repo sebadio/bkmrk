@@ -39,6 +39,7 @@ pub(crate) enum SettingsMessage {
         result: Result<storage::ExportSummary, String>,
     },
     ImportBookmarks,
+    ImportArchive,
     RemoveStarterBookmarks,
 }
 
@@ -277,6 +278,7 @@ impl App {
                 Task::none()
             }
             SettingsMessage::ImportBookmarks => self.handle_import(ImportMessage::Open),
+            SettingsMessage::ImportArchive => self.handle_import(ImportMessage::OpenArchive),
             SettingsMessage::RemoveStarterBookmarks => self.handle_remove_starter_bookmarks(),
         }
     }

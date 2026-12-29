@@ -1,5 +1,6 @@
-//! Netscape browser-bookmark HTML import handling.
+//! Browser bookmark HTML and bkmrk export archive import handling.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,10 @@ use uuid::Uuid;
 use crate::core::bookmark::Bookmark;
 use crate::core::netscape;
 use crate::core::store::{ImportSummary, Library};
-use crate::{App, ImportDialog, ImportPhase, Message, Notice, loader, storage};
+use crate::storage::ArchiveImportSummary;
+use crate::{
+    App, ImportDialog, ImportKind, ImportOutcome, ImportPhase, Message, Notice, loader, storage,
+};
 
 /// Largest bookmark HTML file accepted for import.
 const MAX_IMPORT_HTML_BYTES: u64 = 32 * 1024 * 1024;
@@ -21,12 +25,24 @@ pub(crate) struct ImportFinished {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ArchiveImportFinished {
+    pub(crate) bookmarks: Vec<Bookmark>,
+    pub(crate) summary: ArchiveImportSummary,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum ImportMessage {
     Open,
     FilePicked(Option<PathBuf>),
     Finished {
         file_name: String,
         result: Result<Box<ImportFinished>, String>,
+    },
+    OpenArchive,
+    ArchiveFilePicked(Option<PathBuf>),
+    ArchiveFinished {
+        file_name: String,
+        result: Result<Box<ArchiveImportFinished>, String>,
     },
     Close,
 }
@@ -60,6 +76,7 @@ impl App {
                     .to_string();
                 self.import_dialog = Some(ImportDialog {
                     file_name: file_name.clone(),
+                    kind: ImportKind::Browser,
                     phase: ImportPhase::Running,
                 });
                 let library = self.library.clone();
@@ -79,11 +96,70 @@ impl App {
                 )
                 .map(Message::Import)
             }
+            ImportMessage::OpenArchive => {
+                if self.importing
+                    || self.exporting
+                    || self.library_switching
+                    || self.import_dialog.is_some()
+                {
+                    return Task::none();
+                }
+                if !self.save_versions.is_empty() || !self.pending_saves.is_empty() {
+                    self.notice = Some(Notice::SettingsError(String::from(
+                        "Wait for pending bookmark saves to finish before importing an archive.",
+                    )));
+                    return Task::none();
+                }
+                self.importing = true;
+                let picker = loader::pick_library_import_file();
+                Task::perform(picker, ImportMessage::ArchiveFilePicked).map(Message::Import)
+            }
+            ImportMessage::ArchiveFilePicked(None) => {
+                self.importing = false;
+                Task::none()
+            }
+            ImportMessage::ArchiveFilePicked(Some(path)) => {
+                if !self.save_versions.is_empty() || !self.pending_saves.is_empty() {
+                    self.importing = false;
+                    self.notice = Some(Notice::SettingsError(String::from(
+                        "Wait for pending bookmark saves to finish before importing an archive.",
+                    )));
+                    return Task::none();
+                }
+                self.clear_drag();
+                self.clear_settings_notice();
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("bkmrk-export.zip")
+                    .to_string();
+                self.import_dialog = Some(ImportDialog {
+                    file_name: file_name.clone(),
+                    kind: ImportKind::Archive,
+                    phase: ImportPhase::Running,
+                });
+                let library_root = self.paths.library.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            perform_archive_import(&path, &library_root)
+                        })
+                        .await
+                        .map_err(|error| format!("Import task failed: {error}"))?
+                    },
+                    move |result| ImportMessage::ArchiveFinished {
+                        file_name,
+                        result: result.map(Box::new),
+                    },
+                )
+                .map(Message::Import)
+            }
             ImportMessage::Finished { file_name, result } => {
-                let current = self
-                    .import_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.file_name == file_name && dialog.is_running());
+                let current = self.import_dialog.as_ref().is_some_and(|dialog| {
+                    dialog.file_name == file_name
+                        && dialog.kind == ImportKind::Browser
+                        && dialog.is_running()
+                });
                 if !current {
                     return Task::none();
                 }
@@ -131,7 +207,7 @@ impl App {
                             )));
                         }
                         if let Some(dialog) = self.import_dialog.as_mut() {
-                            dialog.phase = ImportPhase::Done(Ok(summary));
+                            dialog.phase = ImportPhase::Done(Ok(ImportOutcome::Browser(summary)));
                         }
                         let mut tasks = Vec::new();
                         for id in new_ids {
@@ -143,6 +219,97 @@ impl App {
                         tracing::warn!(error = %error, "couldn't import bookmarks");
                         self.notice = Some(Notice::SettingsError(format!(
                             "Couldn't import bookmarks: {error}"
+                        )));
+                        if let Some(dialog) = self.import_dialog.as_mut() {
+                            dialog.phase = ImportPhase::Done(Err(error));
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            ImportMessage::ArchiveFinished { file_name, result } => {
+                let current = self.import_dialog.as_ref().is_some_and(|dialog| {
+                    dialog.file_name == file_name
+                        && dialog.kind == ImportKind::Archive
+                        && dialog.is_running()
+                });
+                if !current {
+                    return Task::none();
+                }
+                self.importing = false;
+                match result {
+                    Ok(outcome) => {
+                        let ArchiveImportFinished { bookmarks, summary } = *outcome;
+                        tracing::info!(
+                            file = %file_name,
+                            imported = summary.imported,
+                            updated = summary.updated,
+                            unchanged = summary.unchanged,
+                            skipped_read_only = summary.skipped_read_only,
+                            media_imported = summary.media_imported,
+                            media_existing = summary.media_existing,
+                            "library archive imported"
+                        );
+                        let changed_ids: Vec<Uuid> =
+                            bookmarks.iter().map(|bookmark| bookmark.id).collect();
+                        let keep: HashSet<Uuid> = changed_ids.iter().copied().collect();
+                        for bookmark in bookmarks {
+                            let id = bookmark.id;
+                            self.remove_image_entry(id);
+                            self.enriching.remove(&id);
+                            self.preview_failed.remove(&id);
+                            self.preview_versions.remove(&id);
+                            self.upsert_bookmark(bookmark);
+                        }
+                        if summary.imported > 0 {
+                            let (removed, error_note) = storage::trash_starters_except(
+                                &self.paths.library,
+                                &mut self.library,
+                                &keep,
+                            );
+                            for bookmark in &removed {
+                                self.clear_bookmark_state(bookmark.id);
+                            }
+                            let mut starter_note = if removed.is_empty() {
+                                None
+                            } else {
+                                self.refresh_trash()
+                            };
+                            if let Some(error) = error_note {
+                                starter_note = Some(error);
+                            }
+                            if let Some(note) = starter_note {
+                                tracing::warn!(
+                                    note = %note,
+                                    "couldn't clean up starters after archive import"
+                                );
+                            }
+                            if !removed.is_empty() {
+                                tracing::info!(
+                                    count = removed.len(),
+                                    "sample bookmarks moved to Trash"
+                                );
+                                self.pending_delete = None;
+                            }
+                        }
+                        self.invalidate_visible();
+                        self.notice = Some(Notice::SettingsSuccess(archive_notice(
+                            &file_name, &summary,
+                        )));
+                        if let Some(dialog) = self.import_dialog.as_mut() {
+                            dialog.phase = ImportPhase::Done(Ok(ImportOutcome::Archive(summary)));
+                        }
+                        let mut tasks = Vec::new();
+                        for id in changed_ids {
+                            tasks.push(self.queue_bookmark_preview(id));
+                        }
+                        tasks.push(self.repair_loaded_positions());
+                        Task::batch(tasks)
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "couldn't import library archive");
+                        self.notice = Some(Notice::SettingsError(format!(
+                            "Couldn't import library archive: {error}"
                         )));
                         if let Some(dialog) = self.import_dialog.as_mut() {
                             dialog.phase = ImportPhase::Done(Err(error));
@@ -164,6 +331,49 @@ impl App {
             }
         }
     }
+}
+
+fn plural_bookmarks(count: usize) -> &'static str {
+    if count == 1 { "bookmark" } else { "bookmarks" }
+}
+
+fn archive_notice(file_name: &str, summary: &ArchiveImportSummary) -> String {
+    let mut message = match (summary.imported, summary.updated) {
+        (0, 0) => format!("No new bookmarks imported from {file_name}."),
+        (imported, 0) => format!(
+            "Imported {imported} {} from {file_name}.",
+            plural_bookmarks(imported)
+        ),
+        (0, updated) => format!(
+            "Updated {updated} {} from {file_name}.",
+            plural_bookmarks(updated)
+        ),
+        (imported, updated) => format!(
+            "Imported {imported} new {} and updated {updated} from {file_name}.",
+            plural_bookmarks(imported)
+        ),
+    };
+    if summary.skipped_read_only > 0 {
+        message.push_str(&format!(
+            " Skipped {} read-only {}.",
+            summary.skipped_read_only,
+            if summary.skipped_read_only == 1 {
+                "record"
+            } else {
+                "records"
+            }
+        ));
+    }
+    message
+}
+
+fn perform_archive_import(
+    archive_path: &Path,
+    library_root: &Path,
+) -> Result<ArchiveImportFinished, String> {
+    let (summary, bookmarks) = storage::import_library_zip(library_root, archive_path)
+        .map_err(|error| format!("Couldn't import that bkmrk archive: {error}"))?;
+    Ok(ArchiveImportFinished { bookmarks, summary })
 }
 
 fn perform_import(
@@ -206,7 +416,7 @@ mod tests {
     use super::*;
     use crate::core::bookmark::Bookmark;
     use crate::storage::Paths;
-    use crate::{ImportDialog, ImportPhase};
+    use crate::{ImportDialog, ImportKind, ImportOutcome, ImportPhase};
     use std::fs;
 
     fn temp_paths() -> (tempfile::TempDir, Paths) {
@@ -317,6 +527,7 @@ mod tests {
         app.importing = true;
         app.import_dialog = Some(ImportDialog {
             file_name: String::from("bookmarks.html"),
+            kind: ImportKind::Browser,
             phase: ImportPhase::Running,
         });
 
@@ -351,7 +562,9 @@ mod tests {
         assert!(app.library.find(bookmark.id).is_some());
         assert!(app.saved_hashes.contains_key(&bookmark.id));
         match app.import_dialog.as_ref().map(|dialog| &dialog.phase) {
-            Some(ImportPhase::Done(Ok(stored))) => assert_eq!(stored, &summary),
+            Some(ImportPhase::Done(Ok(ImportOutcome::Browser(stored)))) => {
+                assert_eq!(stored, &summary)
+            }
             _ => panic!("expected a completed import dialog"),
         }
         match app.notice.as_ref() {
@@ -377,6 +590,7 @@ mod tests {
         app.importing = true;
         app.import_dialog = Some(ImportDialog {
             file_name: String::from("broken.html"),
+            kind: ImportKind::Browser,
             phase: ImportPhase::Running,
         });
 
@@ -440,6 +654,7 @@ mod tests {
         app.importing = true;
         app.import_dialog = Some(ImportDialog {
             file_name: String::from("empty.html"),
+            kind: ImportKind::Browser,
             phase: ImportPhase::Running,
         });
         let _ = app.dispatch(Message::Import(ImportMessage::Finished {
@@ -461,6 +676,7 @@ mod tests {
         app.importing = true;
         app.import_dialog = Some(ImportDialog {
             file_name: String::from("bookmarks.html"),
+            kind: ImportKind::Browser,
             phase: ImportPhase::Running,
         });
         let mut source = Library::new();
@@ -477,5 +693,173 @@ mod tests {
         }));
         assert_eq!(app.library.starter_count(), 0);
         assert_eq!(app.trash.len(), 8);
+    }
+
+    #[test]
+    fn archive_import_finish_merges_library_and_cleans_starters_on_new_records() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        let (_dir, paths) = temp_paths();
+        app.paths = paths.clone();
+        let (library, note) = storage::load_or_seed(&paths);
+        assert!(note.is_none());
+        app.library = library;
+        assert_eq!(app.library.starter_count(), 8);
+        app.importing = true;
+        app.import_dialog = Some(ImportDialog {
+            file_name: String::from("backup.zip"),
+            kind: ImportKind::Archive,
+            phase: ImportPhase::Running,
+        });
+
+        let _ = app.dispatch(Message::Import(ImportMessage::Close));
+        assert!(app.import_dialog.is_some());
+
+        let unchanged = ArchiveImportSummary {
+            unchanged: 1,
+            ..ArchiveImportSummary::default()
+        };
+        let _ = app.dispatch(Message::Import(ImportMessage::ArchiveFinished {
+            file_name: String::from("backup.zip"),
+            result: Ok(Box::new(ArchiveImportFinished {
+                bookmarks: Vec::new(),
+                summary: unchanged.clone(),
+            })),
+        }));
+        assert!(!app.importing);
+        assert_eq!(app.library.starter_count(), 8);
+        assert!(app.trash.is_empty());
+        match app.notice.as_ref() {
+            Some(Notice::SettingsSuccess(message)) => {
+                assert!(message.contains("No new bookmarks imported"));
+            }
+            other => panic!("expected a settings success notice, got {other:?}"),
+        }
+        match app.import_dialog.as_ref().map(|dialog| &dialog.phase) {
+            Some(ImportPhase::Done(Ok(ImportOutcome::Archive(stored)))) => {
+                assert_eq!(stored, &unchanged)
+            }
+            _ => panic!("expected a completed archive import dialog"),
+        }
+        let _ = app.dispatch(Message::Import(ImportMessage::Close));
+        assert!(app.import_dialog.is_none());
+
+        app.importing = true;
+        app.import_dialog = Some(ImportDialog {
+            file_name: String::from("backup.zip"),
+            kind: ImportKind::Archive,
+            phase: ImportPhase::Running,
+        });
+        let mut source = Library::new();
+        let bookmark = source.add_url("https://example.com/from-backup").unwrap();
+        let summary = ArchiveImportSummary {
+            imported: 1,
+            media_imported: 1,
+            ..ArchiveImportSummary::default()
+        };
+        let _ = app.dispatch(Message::Import(ImportMessage::ArchiveFinished {
+            file_name: String::from("backup.zip"),
+            result: Ok(Box::new(ArchiveImportFinished {
+                bookmarks: vec![bookmark.clone()],
+                summary: summary.clone(),
+            })),
+        }));
+        assert!(!app.importing);
+        assert!(app.library.find(bookmark.id).is_some());
+        assert!(app.saved_hashes.contains_key(&bookmark.id));
+        assert_eq!(app.library.starter_count(), 0);
+        assert_eq!(app.trash.len(), 8);
+        match app.notice.as_ref() {
+            Some(Notice::SettingsSuccess(message)) => {
+                assert!(message.contains("Imported 1 bookmark"));
+                assert!(message.contains("backup.zip"));
+            }
+            other => panic!("expected a settings success notice, got {other:?}"),
+        }
+        match app.import_dialog.as_ref().map(|dialog| &dialog.phase) {
+            Some(ImportPhase::Done(Ok(ImportOutcome::Archive(stored)))) => {
+                assert_eq!(stored, &summary)
+            }
+            _ => panic!("expected a completed archive import dialog"),
+        }
+    }
+
+    #[test]
+    fn archive_import_failure_and_stale_completion_are_safe() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        let (_dir, paths) = temp_paths();
+        app.paths = paths;
+        app.library = Library::new();
+        app.importing = true;
+        app.import_dialog = Some(ImportDialog {
+            file_name: String::from("backup.zip"),
+            kind: ImportKind::Archive,
+            phase: ImportPhase::Running,
+        });
+
+        let _ = app.dispatch(Message::Import(ImportMessage::ArchiveFinished {
+            file_name: String::from("other.zip"),
+            result: Err(String::from("stale")),
+        }));
+        assert!(app.importing);
+        assert!(app.notice.is_none());
+        assert!(
+            app.import_dialog
+                .as_ref()
+                .is_some_and(ImportDialog::is_running)
+        );
+
+        let _ = app.dispatch(Message::Import(ImportMessage::ArchiveFinished {
+            file_name: String::from("backup.zip"),
+            result: Err(String::from("That zip isn't a bkmrk export archive.")),
+        }));
+        assert!(!app.importing);
+        match app.import_dialog.as_ref().map(|dialog| &dialog.phase) {
+            Some(ImportPhase::Done(Err(error))) => {
+                assert!(error.contains("bkmrk export archive"));
+            }
+            _ => panic!("expected a failed archive import dialog"),
+        }
+        match app.notice.as_ref() {
+            Some(Notice::SettingsError(message)) => {
+                assert!(message.contains("Couldn't import library archive"));
+                assert!(message.contains("bkmrk export archive"));
+            }
+            other => panic!("expected a settings error notice, got {other:?}"),
+        }
+        let _ = app.dispatch(Message::Import(ImportMessage::Close));
+        assert!(app.import_dialog.is_none());
+    }
+
+    #[test]
+    fn archive_import_open_is_blocked_by_busy_state_and_pending_saves() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        let (_dir, paths) = temp_paths();
+        app.paths = paths;
+
+        app.exporting = true;
+        let _ = app.dispatch(Message::Import(ImportMessage::OpenArchive));
+        assert!(!app.importing);
+        app.exporting = false;
+
+        app.save_versions.insert(Uuid::new_v4(), 1);
+        let _ = app.dispatch(Message::Import(ImportMessage::OpenArchive));
+        assert!(!app.importing);
+        match app.notice.as_ref() {
+            Some(Notice::SettingsError(message)) => {
+                assert!(message.contains("Wait for pending bookmark saves"));
+            }
+            other => panic!("expected a settings error notice, got {other:?}"),
+        }
+        app.save_versions.clear();
+        app.notice = None;
+
+        let _ = app.dispatch(Message::Import(ImportMessage::OpenArchive));
+        assert!(app.importing);
+        let _ = app.dispatch(Message::Import(ImportMessage::ArchiveFilePicked(None)));
+        assert!(!app.importing);
+        assert!(app.import_dialog.is_none());
     }
 }
