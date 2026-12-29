@@ -1,12 +1,12 @@
 //! Settings view: themes, library folder switching, and starter clean-up.
 
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
+    button, column, container, mouse_area, opaque, pick_list, row, scrollable, space, text, toggler,
 };
 use iced::{Center, Element, Font, Length, Theme, Widget};
 
 use crate::core::bookmark::Kind;
-use crate::storage::SidebarStyle;
+use crate::storage::{LogLevel, SidebarStyle};
 use crate::style;
 use crate::theme;
 use crate::update::{LibrarySwitchMessage, SettingsMessage};
@@ -42,9 +42,11 @@ impl App {
         let header = row![
             column![
                 text("Settings").size(30).font(bold()).color(t.text),
-                text("Appearance, previews, visibility, updates, and library housekeeping.")
-                    .size(13)
-                    .color(t.text_muted),
+                text(
+                    "Appearance, previews, visibility, updates, logging, and library housekeeping."
+                )
+                .size(13)
+                .color(t.text_muted),
             ]
             .spacing(3),
             space::horizontal(),
@@ -316,6 +318,82 @@ impl App {
         .width(Length::Fill)
         .style(style::panel);
 
+        let log_level_picker = pick_list(Some(self.settings.log_level), LogLevel::ALL, |level| {
+            level.label().to_string()
+        })
+        .on_select(SettingsMessage::SetLogLevel)
+        .padding([9, 12])
+        .text_size(13)
+        .width(Length::Fixed(180.0))
+        .style(style::picker)
+        .menu_style(style::picker_menu);
+
+        let log_level_description = match self.settings.log_level {
+            LogLevel::Error => "Only errors are written to the log.",
+            LogLevel::Warn => "Warnings and errors are written; routine actions are omitted.",
+            LogLevel::Info => {
+                "Default: app opens and closes, library actions, imports and exports, updates, cleanup summaries, and warnings or errors are written."
+            }
+            LogLevel::Debug => {
+                "Info entries plus debug-level diagnostics from bkmrk and its libraries."
+            }
+            LogLevel::Trace => {
+                "Most verbose: includes trace-level diagnostics from bkmrk and its libraries and may produce large log files."
+            }
+        };
+
+        let log_section = container(
+            column![
+                row![
+                    icon(Icon::FileText, 18.0, t.accent),
+                    column![
+                        text("Logging").size(18).font(bold()).color(t.text),
+                        text("Choose how much diagnostic detail bkmrk writes to local log files.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                row![
+                    text("Log level")
+                        .size(12)
+                        .font(bold())
+                        .color(t.text_soft),
+                    space::horizontal(),
+                    log_level_picker,
+                ]
+                .spacing(10)
+                .align_y(Center)
+                .width(Length::Fill),
+                text(log_level_description)
+                    .size(12)
+                    .line_height(1.4)
+                    .color(t.text_soft)
+                    .width(Length::Fill),
+                row![
+                    icon(Icon::HardDrive, 14.0, t.text_soft),
+                    text(format!(
+                        "{} — daily files kept for 7 days; changes apply immediately and stay on this device.",
+                        self.paths.cache_dir.display()
+                    ))
+                    .size(12)
+                    .color(t.text_soft)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Center)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel);
+
         let can_export = !self.exporting
             && !self.importing
             && !self.library_switching
@@ -572,6 +650,7 @@ impl App {
 
         let mut sections = column![
             update_section,
+            log_section,
             appearance_section,
             preview_section,
             content_section,

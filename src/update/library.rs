@@ -93,6 +93,7 @@ impl App {
                     self.undo_trash = None;
                 }
                 let restored_id = bookmark.id;
+                tracing::info!(bookmark = %restored_id, "bookmark restored from Trash");
                 self.upsert_bookmark(bookmark);
                 let note = self.refresh_trash();
                 self.set_sidebar_notice(note);
@@ -135,7 +136,10 @@ impl App {
         }
         self.pending_trash_delete = None;
         match storage::delete_trash_item(&self.paths.library, id) {
-            Ok(_) => {
+            Ok(removed) => {
+                if removed {
+                    tracing::info!(bookmark = %id, "bookmark permanently deleted");
+                }
                 self.trash.retain(|item| item.bookmark.id != id);
                 if self.undo_trash.as_ref().is_some_and(|undo| undo.id == id) {
                     self.undo_trash = None;
@@ -172,6 +176,7 @@ impl App {
                 self.undo_trash = None;
                 let trash_note = self.refresh_trash();
                 let kept = self.trash.len();
+                tracing::info!(removed, kept, "trash emptied");
                 if let Some(note) = trash_note {
                     self.notice = Some(Notice::Sidebar(note));
                 } else if kept > 0 && removed > 0 {
@@ -208,6 +213,7 @@ impl App {
         match storage::restore_from_trash(&self.paths.library, undo.id) {
             Ok(Some(bookmark)) => {
                 let restored_id = bookmark.id;
+                tracing::info!(bookmark = %restored_id, "bookmark restored from Trash");
                 self.upsert_bookmark(bookmark);
                 let note = self.refresh_trash();
                 self.set_sidebar_notice(note);
@@ -312,6 +318,7 @@ impl App {
             note = Some(error);
         }
         if !removed.is_empty() {
+            tracing::info!(count = removed.len(), "sample bookmarks moved to Trash");
             self.pending_delete = None;
         }
         (removed.len(), note)
@@ -386,6 +393,13 @@ impl App {
             }
         };
 
+        tracing::info!(
+            library = %switched.paths.library.display(),
+            bookmarks = switched.library.bookmarks.len(),
+            trash = switched.trash.len(),
+            notes = switched.notes.len(),
+            "library switched"
+        );
         self.paths = switched.paths;
         self.settings = switched.settings;
         crate::style::set_rounded_corners(self.settings.rounded_corners);

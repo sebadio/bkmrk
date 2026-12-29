@@ -91,6 +91,15 @@ impl App {
                 match result {
                     Ok(outcome) => {
                         let ImportFinished { bookmarks, summary } = *outcome;
+                        tracing::info!(
+                            file = %file_name,
+                            imported = summary.imported,
+                            duplicates_existing = summary.duplicates_existing,
+                            duplicates_in_file = summary.duplicates_in_file,
+                            invalid = summary.invalid,
+                            unsupported = summary.unsupported.values().sum::<usize>(),
+                            "browser bookmarks imported"
+                        );
                         let new_ids: Vec<Uuid> =
                             bookmarks.iter().map(|bookmark| bookmark.id).collect();
                         for bookmark in bookmarks {

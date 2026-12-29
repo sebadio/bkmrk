@@ -114,6 +114,51 @@ pub enum SidebarStyle {
     Detached,
 }
 
+/// Minimum severity written to the daily log file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    /// Levels shown in Settings, ordered from quietest to most verbose.
+    pub const ALL: &[Self] = &[
+        Self::Error,
+        Self::Warn,
+        Self::Info,
+        Self::Debug,
+        Self::Trace,
+    ];
+
+    /// Human-readable name for the settings control.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "Error",
+            Self::Warn => "Warn",
+            Self::Info => "Info",
+            Self::Debug => "Debug",
+            Self::Trace => "Trace",
+        }
+    }
+
+    /// Tracing filter corresponding to this severity threshold.
+    pub fn level_filter(self) -> tracing::level_filters::LevelFilter {
+        match self {
+            Self::Error => tracing::level_filters::LevelFilter::ERROR,
+            Self::Warn => tracing::level_filters::LevelFilter::WARN,
+            Self::Info => tracing::level_filters::LevelFilter::INFO,
+            Self::Debug => tracing::level_filters::LevelFilter::DEBUG,
+            Self::Trace => tracing::level_filters::LevelFilter::TRACE,
+        }
+    }
+}
+
 /// User preferences that are not part of the bookmark collection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -143,6 +188,9 @@ pub struct Settings {
     /// Whether bkmrk checks GitHub for app updates.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// Minimum severity written to the daily log file.
+    #[serde(default)]
+    pub log_level: LogLevel,
     /// Optional total-size cap for the remote preview cache. `None` keeps the
     /// strict remove-unreferenced policy; `Some` retains unreferenced entries
     /// and trims the least-recently-used files once the cap is exceeded.
@@ -178,6 +226,7 @@ impl Default for Settings {
             hide_restricted_in_all: false,
             rounded_corners: true,
             check_for_updates: true,
+            log_level: LogLevel::Info,
             cache_max_bytes: None,
             media_max_bytes: None,
         }
@@ -270,6 +319,17 @@ pub fn load_settings(paths: &Paths) -> io::Result<Settings> {
             }
         }
     }
+}
+
+/// Read only the saved log-level preference, falling back to the default if
+/// settings are missing or unreadable. Used before logging is initialized.
+pub fn load_log_level(paths: &Paths) -> LogLevel {
+    read_settings_file(&paths.settings)
+        .ok()
+        .flatten()
+        .or_else(|| read_settings_file(&paths.settings_backup()).ok().flatten())
+        .map(|settings| settings.log_level)
+        .unwrap_or_default()
 }
 
 /// Load preferences with a user-facing note explaining any backup or default fallback.
@@ -833,27 +893,44 @@ pub fn run_startup_cleanup_with_policy(
     }
 
     let now = now_timestamp();
-    if let Err(error) = cleanup_cache_with_limit(paths, library, trash, policy.cache_max_bytes) {
-        tracing::warn!(error = %error, "cache cleanup failed");
-        notes.push(format!("Cache cleanup failed: {error}."));
-    } else {
-        state.last_cache_cleanup = Some(now.clone());
+    let mut cache_removed = 0;
+    match cleanup_cache_with_limit(paths, library, trash, policy.cache_max_bytes) {
+        Ok(removed) => {
+            cache_removed = removed;
+            state.last_cache_cleanup = Some(now.clone());
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "cache cleanup failed");
+            notes.push(format!("Cache cleanup failed: {error}."));
+        }
     }
-    if let Err(error) = cleanup_media_with_limit(
+    let mut media_removed = 0;
+    match cleanup_media_with_limit(
         &paths.library,
         library,
         trash,
         MEDIA_GRACE,
         policy.media_max_bytes,
     ) {
-        tracing::warn!(error = %error, "media cleanup failed");
-        notes.push(format!("Media cleanup failed: {error}."));
-    } else {
-        state.last_media_cleanup = Some(now);
+        Ok(removed) => {
+            media_removed = removed;
+            state.last_media_cleanup = Some(now);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "media cleanup failed");
+            notes.push(format!("Media cleanup failed: {error}."));
+        }
     }
     if let Err(error) = save_state(paths, &state) {
         tracing::warn!(error = %error, "couldn't save device state");
         notes.push(format!("Couldn't save device state ({error})."));
+    }
+    if cache_removed > 0 || media_removed > 0 {
+        tracing::info!(
+            cache_files_removed = cache_removed,
+            media_files_removed = media_removed,
+            "startup cleanup finished"
+        );
     }
 
     (!notes.is_empty()).then(|| notes.join(" "))
@@ -958,14 +1035,14 @@ fn cleanup_cache_with_limit(
     library: &Library,
     trash: &[TrashItem],
     max_bytes: Option<u64>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .filter_map(|bookmark| bookmark.preview_hash.as_deref())
         .collect();
     let cache_dir = &paths.cache_dir;
     if !cache_dir.exists() {
         fs::create_dir_all(cache_dir)?;
-        return Ok(());
+        return Ok(0);
     }
 
     struct CacheEntry {
@@ -977,6 +1054,7 @@ fn cleanup_cache_with_limit(
 
     let mut entries = Vec::new();
     let mut total = 0u64;
+    let mut removed = 0usize;
     for entry in fs::read_dir(cache_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -989,11 +1067,13 @@ fn cleanup_cache_with_limit(
         }
         if name.starts_with(".tmp-") {
             remove_file_if_exists(&entry.path())?;
+            removed += 1;
             continue;
         }
         let is_referenced = referenced.contains(name.as_ref());
         if max_bytes.is_none() && !is_referenced {
             remove_file_if_exists(&entry.path())?;
+            removed += 1;
             continue;
         }
         let metadata = entry.metadata()?;
@@ -1023,10 +1103,11 @@ fn cleanup_cache_with_limit(
                 break;
             }
             remove_file_if_exists(&entry.path)?;
+            removed += 1;
             total = total.saturating_sub(entry.len);
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Remove unreferenced media older than `grace` and leftover temporary files.
@@ -1039,7 +1120,7 @@ fn cleanup_media_with_limit(
     trash: &[TrashItem],
     grace: Duration,
     max_bytes: Option<u64>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let referenced: HashSet<&str> = all_bookmarks(library, trash)
         .flat_map(|bookmark| {
             bookmark
@@ -1052,7 +1133,7 @@ fn cleanup_media_with_limit(
         .collect();
     let media_dir = library_root.join("media");
     if !media_dir.exists() {
-        return Ok(());
+        return Ok(0);
     }
     let now = SystemTime::now();
 
@@ -1065,6 +1146,7 @@ fn cleanup_media_with_limit(
 
     let mut entries = Vec::new();
     let mut total = 0u64;
+    let mut removed = 0usize;
     for entry in fs::read_dir(&media_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -1074,6 +1156,7 @@ fn cleanup_media_with_limit(
         let name = name.to_string_lossy();
         if name.starts_with(".tmp-") {
             remove_file_if_exists(&entry.path())?;
+            removed += 1;
             continue;
         }
         let relative = format!("media/{name}");
@@ -1110,10 +1193,11 @@ fn cleanup_media_with_limit(
                 break;
             }
             remove_file_if_exists(&entry.path)?;
+            removed += 1;
             total = total.saturating_sub(entry.len);
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Whether a folder already holds any bookmark records (or conflict copies).
@@ -1727,6 +1811,11 @@ pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, String> {
     })?;
     let lock_path = paths.lock_file();
     let pid = std::process::id();
+    let existed = lock_path.exists();
+    let previous_pid = existed
+        .then(|| fs::read_to_string(&lock_path).ok())
+        .flatten()
+        .and_then(|contents| contents.trim().parse::<u32>().ok());
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1741,7 +1830,22 @@ pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, String> {
         })?;
 
     match file.try_lock() {
-        Ok(()) => {}
+        Ok(()) => {
+            if existed {
+                tracing::info!(
+                    pid,
+                    lock = %lock_path.display(),
+                    previous_pid = ?previous_pid,
+                    "found existing unlocked instance lock file; reclaiming it"
+                );
+            } else {
+                tracing::info!(
+                    pid,
+                    lock = %lock_path.display(),
+                    "created instance lock file"
+                );
+            }
+        }
         Err(fs::TryLockError::WouldBlock) => {
             let existing = fs::read_to_string(&lock_path).unwrap_or_default();
             let message = match existing.trim().parse::<u32>().ok() {
@@ -1838,6 +1942,31 @@ mod tests {
         let policy = CleanupPolicy::from_settings(&capped);
         assert_eq!(policy.cache_max_bytes, Some(2048));
         assert_eq!(policy.media_max_bytes, Some(4096));
+    }
+
+    #[test]
+    fn log_level_defaults_info_and_persists_choices() {
+        let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert_eq!(old_settings.log_level, LogLevel::Info);
+        assert_eq!(Settings::default().log_level, LogLevel::Info);
+
+        let debug: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","log_level":"debug"}"#).unwrap();
+        assert_eq!(debug.log_level, LogLevel::Debug);
+        assert_eq!(
+            LogLevel::Debug.level_filter(),
+            tracing::level_filters::LevelFilter::DEBUG
+        );
+        assert_eq!(
+            LogLevel::Error.level_filter(),
+            tracing::level_filters::LevelFilter::ERROR
+        );
+
+        let (_dir, paths) = temp_paths();
+        assert_eq!(load_log_level(&paths), LogLevel::Info);
+        save_settings(&paths, &debug).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().log_level, LogLevel::Debug);
+        assert_eq!(load_log_level(&paths), LogLevel::Debug);
     }
 
     #[test]
@@ -2505,7 +2634,8 @@ mod tests {
                 .unwrap();
         }
 
-        cleanup_cache_with_limit(&paths, &library, &[], Some(200)).unwrap();
+        let removed = cleanup_cache_with_limit(&paths, &library, &[], Some(200)).unwrap();
+        assert_eq!(removed, 2, "stale temp file and oldest orphan");
         assert!(kept.exists(), "referenced cache files are never evicted");
         assert!(
             !old_orphan.exists(),
@@ -2568,7 +2698,10 @@ mod tests {
                 .unwrap();
         }
 
-        cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(300)).unwrap();
+        let removed =
+            cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(300))
+                .unwrap();
+        assert_eq!(removed, 2, "stale temp file and oldest old orphan");
         assert!(kept.exists(), "referenced media is never evicted");
         assert!(!old_a.exists(), "oldest evictable orphan should go first");
         assert!(old_b.exists(), "newer old orphan fits once under the cap");
@@ -2578,7 +2711,10 @@ mod tests {
         );
         assert!(!media_dir.join(".tmp-stale").exists());
 
-        cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(200)).unwrap();
+        let removed =
+            cleanup_media_with_limit(&paths.library, &library, &[], MEDIA_GRACE, Some(200))
+                .unwrap();
+        assert_eq!(removed, 1);
         assert!(kept.exists());
         assert!(
             !old_b.exists(),

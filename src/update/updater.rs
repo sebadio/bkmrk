@@ -424,6 +424,7 @@ impl App {
         };
         *error = None;
         let version = version.clone();
+        tracing::info!(version = %version, "installing update");
         self.update_state = UpdateState::Installing { version };
         spawn_install()
     }
@@ -433,9 +434,11 @@ impl App {
             return Task::none();
         };
         *error = None;
-        if self.instance_lock.take().is_some() {
+        let lock_released = self.instance_lock.take().is_some();
+        if lock_released {
             self.restart_released_lock = true;
         }
+        tracing::info!(lock_released, "restarting bkmrk to apply update");
         spawn_restart()
     }
 
@@ -450,12 +453,14 @@ impl App {
                 }
                 match result {
                     Ok(Some(version)) => {
+                        tracing::info!(version = %version, "update available");
                         self.update_state = UpdateState::Available {
                             version,
                             error: None,
                         };
                     }
                     Ok(None) => {
+                        tracing::info!("update check complete: up to date");
                         self.update_state = UpdateState::UpToDate;
                     }
                     Err(message) => {
@@ -476,12 +481,17 @@ impl App {
                     };
                 match result {
                     Ok(InstallOutcome::Installed(version)) => {
+                        tracing::info!(
+                            version = %version,
+                            "update installed; restart required"
+                        );
                         self.update_state = UpdateState::Installed {
                             version,
                             error: None,
                         };
                     }
                     Ok(InstallOutcome::UpToDate) => {
+                        tracing::info!("update install found no newer release");
                         self.update_state = UpdateState::UpToDate;
                     }
                     Err(message) => {
@@ -500,7 +510,10 @@ impl App {
                     if self.restart_released_lock {
                         self.restart_released_lock = false;
                         match crate::storage::acquire_instance_lock(&self.paths) {
-                            Ok(lock) => self.instance_lock = Some(lock),
+                            Ok(lock) => {
+                                self.instance_lock = Some(lock);
+                                tracing::info!("reacquired instance lock after failed restart");
+                            }
                             Err(error) => {
                                 tracing::warn!(
                                     error = %error,

@@ -145,6 +145,36 @@ fn add_writes_one_item_and_rejects_duplicates() {
 }
 
 #[test]
+fn add_writes_operational_log_without_bookmark_content() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["add", "https://example.com/private-path?secret=1"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (id, _) = parse_added_line(&String::from_utf8_lossy(&output.stdout));
+
+    let log_dir = sandbox.cache_home.join("bkmrk");
+    let log_path = fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("bkmrk.log"))
+        })
+        .expect("CLI add should write a rolling log file");
+    let contents = fs::read_to_string(log_path).unwrap();
+    assert!(contents.contains("headless add command"));
+    assert!(contents.contains("bookmark added via CLI"));
+    assert!(contents.contains(&id));
+    assert!(!contents.contains("private-path"));
+    assert!(!contents.contains("https://example.com"));
+}
+
+#[test]
 fn add_moves_starter_bookmarks_to_trash() {
     let sandbox = Sandbox::new();
     let library = sandbox.default_library();

@@ -19,7 +19,7 @@ mod widgets;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use iced::font::{self, Font};
@@ -28,12 +28,14 @@ use iced::widget::image::Handle;
 use iced::{Animation, Element, Point, Size, Subscription, Task, Theme, time, window};
 use iced_fonts::LUCIDE_FONT_BYTES;
 use tokio::sync::Semaphore;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData, is_restricted_tag};
 use crate::core::query::{self, Sort, View};
 use crate::core::store::{ImportSummary, Library};
-use crate::storage::Settings;
+use crate::storage::{LogLevel, Settings};
 use crate::update::{
     AddFormMessage, ImportMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage,
     StartupData, SwitchedLibrary, UpdateMessage, UpdateState, UpdateSupport,
@@ -89,19 +91,43 @@ pub(crate) const DEFAULT_TAG_SUGGESTIONS: &[&str] = &["+18"];
 /// Maximum number of tag suggestion chips shown in the Add/Edit dialog.
 pub(crate) const TAG_SUGGESTION_LIMIT: usize = 6;
 
+type LogReloadHandle = tracing_subscriber::reload::Handle<
+    tracing::level_filters::LevelFilter,
+    tracing_subscriber::Registry,
+>;
+
+static LOG_RELOAD: OnceLock<LogReloadHandle> = OnceLock::new();
+
 /// Start the desktop application.
 pub fn run() -> iced::Result {
     let paths = storage::default_paths();
+    let log_level = storage::load_log_level(&paths);
+    let _log_guard = init_logging(&paths, log_level);
+    install_panic_hook();
+    let pid = std::process::id();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid,
+        log_level = log_level.label(),
+        config = %paths.config_dir.display(),
+        cache = %paths.cache_dir.display(),
+        library = %paths.library.display(),
+        "bkmrk starting"
+    );
+
     let instance_lock = match storage::acquire_instance_lock(&paths) {
         Ok(lock) => lock,
         Err(error) => {
+            tracing::warn!(
+                pid,
+                lock = %paths.lock_file().display(),
+                error = %error,
+                "bkmrk did not open"
+            );
             eprintln!("bkmrk: {error}");
             std::process::exit(1);
         }
     };
-    let _log_guard = init_logging(&paths);
-    install_panic_hook();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting bkmrk");
     fonts::restrict_system_fonts();
     let instance_lock = Arc::new(std::sync::Mutex::new(Some(instance_lock)));
     let boot = move || {
@@ -112,7 +138,7 @@ pub fn run() -> iced::Result {
         App::with_instance_lock(lock)
     };
 
-    iced::application(boot, App::update, App::view)
+    let result = iced::application(boot, App::update, App::view)
         .title("bkmrk — bookmarks, unpacked")
         .theme(theme)
         .window(window::Settings {
@@ -122,10 +148,18 @@ pub fn run() -> iced::Result {
         })
         .antialiasing(true)
         .subscription(App::subscription)
-        .run()
+        .run();
+    match &result {
+        Ok(_) => tracing::info!(pid, "bkmrk closed"),
+        Err(error) => tracing::error!(pid, error = %error, "bkmrk closed with error"),
+    }
+    result
 }
 
-fn init_logging(paths: &storage::Paths) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+pub(crate) fn init_logging(
+    paths: &storage::Paths,
+    level: LogLevel,
+) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     if let Err(error) = std::fs::create_dir_all(&paths.cache_dir) {
         eprintln!(
             "bkmrk: couldn't create the cache/log folder {}: {error}",
@@ -149,12 +183,29 @@ fn init_logging(paths: &storage::Paths) -> Option<tracing_appender::non_blocking
         }
     };
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let _ = tracing_subscriber::fmt()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .try_init();
+    let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(level.level_filter());
+    let initialized = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(false),
+        )
+        .try_init()
+        .is_ok();
+    if initialized {
+        let _ = LOG_RELOAD.set(reload_handle);
+    }
     Some(guard)
+}
+
+/// Update the active logging filter without restarting the app.
+pub(crate) fn apply_log_level(level: LogLevel) {
+    if let Some(handle) = LOG_RELOAD.get()
+        && let Err(error) = handle.reload(level.level_filter())
+    {
+        eprintln!("bkmrk: couldn't update the log level: {error}");
+    }
 }
 
 fn install_panic_hook() {
@@ -1919,6 +1970,40 @@ mod tests {
             !storage::load_settings(&app.paths)
                 .unwrap()
                 .sidebar_collapsed
+        );
+    }
+
+    #[test]
+    fn log_level_setting_persists_and_applies() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        app.paths = storage::Paths::new(
+            root.join("config"),
+            root.join("cache"),
+            root.join("library"),
+        );
+        std::fs::create_dir_all(&app.paths.config_dir).unwrap();
+        assert_eq!(app.settings.log_level, storage::LogLevel::Info);
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetLogLevel(
+            storage::LogLevel::Warn,
+        )));
+        assert_eq!(app.settings.log_level, storage::LogLevel::Warn);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().log_level,
+            storage::LogLevel::Warn
+        );
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetLogLevel(
+            storage::LogLevel::Trace,
+        )));
+        assert_eq!(app.settings.log_level, storage::LogLevel::Trace);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().log_level,
+            storage::LogLevel::Trace
         );
     }
 

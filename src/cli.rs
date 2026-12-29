@@ -102,11 +102,19 @@ fn add_bookmark(input: &str, allow_duplicate: bool) -> i32 {
     };
 
     let defaults = storage::default_paths();
+    let log_level = storage::load_log_level(&defaults);
+    let _log_guard = crate::init_logging(&defaults, log_level);
     let (settings, settings_note) = storage::load_settings_with_note(&defaults);
     let paths = match settings.library_path {
         Some(library_path) => defaults.with_library(library_path),
         None => defaults,
     };
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        library = %paths.library.display(),
+        allow_duplicate,
+        "headless add command"
+    );
 
     let (mut library, load_note) = storage::load_existing(&paths);
     for note in [settings_note, load_note].into_iter().flatten() {
@@ -115,12 +123,20 @@ fn add_bookmark(input: &str, allow_duplicate: bool) -> i32 {
 
     if let Some(existing) = library.duplicate_of_canonical(&parsed.url, None) {
         if !allow_duplicate {
+            tracing::info!(
+                bookmark = %existing.id,
+                "duplicate bookmark skipped"
+            );
             eprintln!(
                 "bkmrk: duplicate bookmark: {} — \"{}\" ({})",
                 existing.id, existing.title, existing.url
             );
             return EXIT_DUPLICATE;
         }
+        tracing::info!(
+            bookmark = %existing.id,
+            "adding duplicate bookmark"
+        );
         eprintln!(
             "bkmrk: adding duplicate of {} — \"{}\" ({})",
             existing.id, existing.title, existing.url
@@ -130,14 +146,25 @@ fn add_bookmark(input: &str, allow_duplicate: bool) -> i32 {
     let bookmark = match library.add_url(input) {
         Ok(bookmark) => bookmark,
         Err(error) => {
+            tracing::warn!(error = %error, "headless add rejected bookmark");
             eprintln!("bkmrk: {error}");
             return EXIT_USAGE;
         }
     };
     if let Err(error) = storage::save_bookmark(&paths.library, &bookmark) {
+        tracing::warn!(
+            bookmark = %bookmark.id,
+            error = %error,
+            "couldn't save bookmark from CLI"
+        );
         eprintln!("bkmrk: couldn't save bookmark: {error}");
         return EXIT_ERROR;
     }
+    tracing::info!(
+        bookmark = %bookmark.id,
+        kind = ?bookmark.kind,
+        "bookmark added via CLI"
+    );
     let (_, starter_note) = storage::trash_starters(&paths.library, &mut library);
     if let Some(note) = starter_note {
         eprintln!("bkmrk: warning: {note}");

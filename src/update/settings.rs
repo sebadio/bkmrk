@@ -7,7 +7,7 @@ use iced::Task;
 use uuid::Uuid;
 
 use crate::core::query::View;
-use crate::storage::SidebarStyle;
+use crate::storage::{LogLevel, SidebarStyle};
 use crate::update::ImportMessage;
 use crate::widgets::CollapsibleSection;
 use crate::{App, ImageSlot, LibrarySwitchAction, Message, Notice, loader, storage, theme};
@@ -20,6 +20,7 @@ pub(crate) enum SettingsMessage {
     ToggleAutoPreviews(bool),
     ToggleRoundedCorners(bool),
     SetSidebarStyle(SidebarStyle),
+    SetLogLevel(LogLevel),
     ToggleHideRestricted(bool),
     ToggleUpdateChecks(bool),
     CheckForUpdates,
@@ -93,6 +94,14 @@ impl App {
             SettingsMessage::SetSidebarStyle(style) => {
                 if self.settings.sidebar_style != style {
                     self.settings.sidebar_style = style;
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            SettingsMessage::SetLogLevel(level) => {
+                if self.settings.log_level != level {
+                    self.settings.log_level = level;
+                    crate::apply_log_level(level);
                     self.persist_settings();
                 }
                 Task::none()
@@ -235,6 +244,12 @@ impl App {
                 self.exporting = false;
                 match result {
                     Ok(summary) => {
+                        tracing::info!(
+                            bookmarks = summary.bookmarks,
+                            media = summary.media,
+                            destination = %path.display(),
+                            "library exported"
+                        );
                         self.notice = Some(Notice::SettingsSuccess(format!(
                             "Exported {} {} and {} {} to {}.",
                             summary.bookmarks,

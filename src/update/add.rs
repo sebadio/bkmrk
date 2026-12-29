@@ -215,6 +215,7 @@ impl App {
 
         let id = bookmark.id;
         let kind = bookmark.kind;
+        tracing::info!(bookmark = %id, kind = ?kind, "bookmark added");
         if !title.is_empty() {
             self.library.set_title(id, &title);
         }
@@ -327,6 +328,12 @@ impl App {
         {
             self.library.set_position(id, position);
         }
+        tracing::info!(
+            bookmark = %id,
+            kind = ?kind,
+            source_changed,
+            "bookmark edited"
+        );
         self.close_add_modal();
 
         if source_changed {

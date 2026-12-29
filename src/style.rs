@@ -5,7 +5,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use iced::widget::{button, checkbox, container, scrollable, text_input, toggler};
+use iced::overlay::menu;
+use iced::widget::{button, checkbox, container, pick_list, scrollable, text_input, toggler};
 use iced::{Border, Color, Shadow, Theme, Vector};
 
 use crate::core::bookmark::Kind;
@@ -355,6 +356,57 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: tones.text_faint,
         value: tones.text,
         selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Dropdown picker fields such as the logging level selector.
+pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let tones = Tones::from_theme(theme);
+    let opened = matches!(status, pick_list::Status::Opened { .. });
+    let hovered = matches!(
+        status,
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+    );
+    let disabled = matches!(status, pick_list::Status::Disabled);
+
+    pick_list::Style {
+        text_color: if disabled {
+            tones.text_faint
+        } else {
+            tones.text
+        },
+        placeholder_color: tones.text_faint,
+        handle_color: tones.text_soft,
+        background: tones.bg_field.into(),
+        border: Border {
+            color: if opened {
+                tones.accent
+            } else if hovered && !disabled {
+                tones.border_strong
+            } else {
+                tones.border
+            },
+            width: if opened { 1.5 } else { 1.0 },
+            radius: corner_radius(10.0).into(),
+        },
+    }
+}
+
+/// Dropdown menu matching the app's floating search panel.
+pub fn picker_menu(theme: &Theme) -> menu::Style {
+    let tones = Tones::from_theme(theme);
+
+    menu::Style {
+        background: tones.bg_panel.mix(tones.text, DROPDOWN_SURFACE_MIX).into(),
+        border: Border {
+            color: tones.border,
+            width: 1.0,
+            radius: corner_radius(10.0).into(),
+        },
+        text_color: tones.text,
+        selected_text_color: tones.accent,
+        selected_background: tones.accent.scale_alpha(0.12).into(),
+        shadow: shadow_with_alpha(tones, 40.0, 16.0, 0.45, 0.16),
     }
 }
 

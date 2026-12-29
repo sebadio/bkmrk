@@ -1,5 +1,7 @@
 //! Non-blocking startup loading.
 
+use std::time::Instant;
+
 use iced::Task;
 
 use crate::core::store::Library;
@@ -15,6 +17,7 @@ pub(crate) struct StartupData {
     pub(crate) trash: Vec<TrashItem>,
     pub(crate) network_enabled: bool,
     pub(crate) notes: Vec<String>,
+    pub(crate) startup_ms: u64,
 }
 
 /// Load settings, the library, Trash, cleanup, and network status off the UI
@@ -26,6 +29,7 @@ pub(crate) async fn load_startup(paths: Paths) -> Result<StartupData, String> {
 }
 
 fn load_startup_blocking(mut paths: Paths) -> StartupData {
+    let started = Instant::now();
     let mut notes = Vec::new();
     let (settings, settings_note) = storage::load_settings_with_note(&paths);
     if let Some(note) = settings_note {
@@ -59,6 +63,7 @@ fn load_startup_blocking(mut paths: Paths) -> StartupData {
         }
     };
 
+    let startup_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     StartupData {
         paths,
         settings,
@@ -66,6 +71,7 @@ fn load_startup_blocking(mut paths: Paths) -> StartupData {
         trash,
         network_enabled,
         notes,
+        startup_ms,
     }
 }
 
@@ -78,6 +84,18 @@ impl App {
         self.clear_drag();
         match result {
             Ok(data) => {
+                tracing::info!(
+                    pid = std::process::id(),
+                    config = %data.paths.config_dir.display(),
+                    cache = %data.paths.cache_dir.display(),
+                    library = %data.paths.library.display(),
+                    bookmarks = data.library.bookmarks.len(),
+                    trash = data.trash.len(),
+                    network_enabled = data.network_enabled,
+                    notes = data.notes.len(),
+                    startup_ms = data.startup_ms,
+                    "bkmrk opened"
+                );
                 self.paths = data.paths;
                 self.settings = data.settings;
                 self.library = data.library;
@@ -108,6 +126,7 @@ impl App {
             }
             Err(error) => {
                 tracing::warn!(error = %error, "startup library load failed");
+                tracing::info!(pid = std::process::id(), "bkmrk opened with startup errors");
                 self.notice = Some(Notice::Sidebar(error));
                 self.invalidate_visible();
                 Task::none()

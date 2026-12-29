@@ -24,7 +24,12 @@ impl App {
         if let Some(note) = self.read_only_error(id) {
             self.notice = Some(Notice::Sidebar(note));
             Task::none()
-        } else if self.library.toggle_favorite(id).is_some() {
+        } else if let Some(favorite) = self.library.toggle_favorite(id) {
+            tracing::info!(
+                bookmark = %id,
+                favorite,
+                "bookmark favorite toggled"
+            );
             self.invalidate_visible();
             self.persist_bookmark(id)
         } else {
@@ -48,6 +53,7 @@ impl App {
                 .unwrap_or_default();
             match storage::move_to_trash(&self.paths.library, id) {
                 Ok(()) => {
+                    tracing::info!(bookmark = %id, "bookmark moved to Trash");
                     self.library.remove(id);
                     self.clear_bookmark_state(id);
                     self.invalidate_visible();
