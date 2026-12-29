@@ -62,7 +62,7 @@ impl App {
         .spacing(12)
         .width(Length::Fill);
 
-        let shape_rows = column![
+        let toggle_rows = column![
             toggle_row(
                 "Rounded corners",
                 14.0,
@@ -83,11 +83,6 @@ impl App {
                 },
                 t,
             ),
-        ]
-        .spacing(12)
-        .width(Length::Fill);
-
-        let visibility_rows = column![
             toggle_row(
                 "Automatic previews",
                 14.0,
@@ -106,7 +101,7 @@ impl App {
         .spacing(12)
         .width(Length::Fill);
 
-        let appearance_content = column![theme_block, shape_rows, visibility_rows]
+        let appearance_content = column![theme_block, toggle_rows]
             .spacing(20)
             .width(Length::Fill);
 
