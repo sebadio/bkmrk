@@ -433,6 +433,9 @@ impl App {
             return Task::none();
         };
         *error = None;
+        if self.instance_lock.take().is_some() {
+            self.restart_released_lock = true;
+        }
         spawn_restart()
     }
 
@@ -494,6 +497,18 @@ impl App {
             UpdateMessage::Restarted(result) => {
                 if let Err(message) = result {
                     tracing::warn!(error = %message, "restart after update failed");
+                    if self.restart_released_lock {
+                        self.restart_released_lock = false;
+                        match crate::storage::acquire_instance_lock(&self.paths) {
+                            Ok(lock) => self.instance_lock = Some(lock),
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    "couldn't reacquire the instance lock after restart failed"
+                                );
+                            }
+                        }
+                    }
                     if let UpdateState::Installed { error, .. } = &mut self.update_state {
                         *error = Some(message);
                     }
@@ -731,6 +746,31 @@ mod tests {
                 error: Some(String::from("restart failed")),
             }
         );
+    }
+
+    #[test]
+    fn restart_releases_instance_lock_and_reacquires_on_failure() {
+        let (_dir, mut app) = app_with_temp_paths(UpdateSupport::Supported);
+        app.instance_lock = Some(crate::storage::acquire_instance_lock(&app.paths).unwrap());
+        app.update_state = UpdateState::Installed {
+            version: String::from("9.9.9"),
+            error: None,
+        };
+
+        let _ = app.restart_to_apply();
+        assert!(app.instance_lock.is_none());
+        assert!(app.restart_released_lock);
+        let probe = crate::storage::acquire_instance_lock(&app.paths)
+            .expect("restart should release the lock before spawning the new process");
+        drop(probe);
+
+        let _ = app.handle_update(UpdateMessage::Restarted(Err(String::from(
+            "restart failed",
+        ))));
+        assert!(!app.restart_released_lock);
+        assert!(app.instance_lock.is_some());
+        assert!(crate::storage::acquire_instance_lock(&app.paths).is_err());
+        drop(app);
     }
 
     #[test]

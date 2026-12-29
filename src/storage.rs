@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -1708,24 +1708,16 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
 }
 
 /// Guard returned while this process owns the single-instance lock.
+///
+/// The OS releases the exclusive file lock automatically when the handle is
+/// closed, including when the process crashes or is killed.
 #[derive(Debug)]
 pub struct InstanceLock {
-    path: PathBuf,
-    pid: u32,
     _file: fs::File,
 }
 
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        if let Ok(contents) = fs::read_to_string(&self.path)
-            && contents.trim().parse::<u32>().ok() == Some(self.pid)
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Acquire the per-config-folder lock, reclaiming a lock left by a dead PID.
+/// Acquire the per-config-folder OS-level lock. The PID written to the lock
+/// file is informational only; ownership is determined by the exclusive lock.
 pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, String> {
     fs::create_dir_all(&paths.config_dir).map_err(|error| {
         format!(
@@ -1735,85 +1727,52 @@ pub fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, String> {
     })?;
     let lock_path = paths.lock_file();
     let pid = std::process::id();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            format!(
+                "Couldn't open the instance lock {}: {error}",
+                lock_path.display()
+            )
+        })?;
 
-    for _ in 0..3 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let contents = format!("{pid}\n");
-                if let Err(error) = file
-                    .write_all(contents.as_bytes())
-                    .and_then(|_| file.sync_all())
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(format!(
-                        "Couldn't write the instance lock {}: {error}",
-                        lock_path.display()
-                    ));
-                }
-                return Ok(InstanceLock {
-                    path: lock_path,
-                    pid,
-                    _file: file,
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = fs::read_to_string(&lock_path).unwrap_or_default();
-                let existing_pid = existing.trim().parse::<u32>().ok();
-                if let Some(existing_pid) = existing_pid
-                    && pid_is_running(existing_pid)
-                {
-                    return Err(format!(
-                        "Another bkmrk window is already running (PID {existing_pid}). Close it first."
-                    ));
-                }
-                tracing::warn!(
-                    path = %lock_path.display(),
-                    pid = ?existing_pid,
-                    "reclaiming stale instance lock"
-                );
-                if let Err(error) = remove_file_if_exists(&lock_path) {
-                    return Err(format!(
-                        "Couldn't remove the stale instance lock {}: {error}",
-                        lock_path.display()
-                    ));
-                }
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Couldn't acquire the instance lock {}: {error}",
-                    lock_path.display()
-                ));
-            }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            let existing = fs::read_to_string(&lock_path).unwrap_or_default();
+            let message = match existing.trim().parse::<u32>().ok() {
+                Some(existing_pid) => format!(
+                    "Another bkmrk window is already running (PID {existing_pid}). Close it first."
+                ),
+                None => String::from("Another bkmrk window is already running. Close it first."),
+            };
+            return Err(message);
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(format!(
+                "Couldn't acquire the instance lock {}: {error}",
+                lock_path.display()
+            ));
         }
     }
-    Err(format!(
-        "bkmrk is already running; couldn't lock {}.",
-        lock_path.display()
-    ))
-}
 
-#[cfg(target_os = "linux")]
-fn pid_is_running(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn pid_is_running(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn pid_is_running(_pid: u32) -> bool {
-    true
+    let write_result = (|| -> io::Result<()> {
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(format!("{pid}\n").as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
+        return Err(format!(
+            "Couldn't write the instance lock {}: {error}",
+            lock_path.display()
+        ));
+    }
+    Ok(InstanceLock { _file: file })
 }
 
 fn now_timestamp() -> String {
@@ -2833,10 +2792,38 @@ mod tests {
         let error = acquire_instance_lock(&paths).unwrap_err();
         assert!(error.contains("already running"));
         drop(lock);
-        assert!(!lock_path.exists());
+        assert!(lock_path.exists());
 
-        drop(acquire_instance_lock(&paths).unwrap());
-        assert!(!lock_path.exists());
+        let lock = acquire_instance_lock(&paths).expect("released lock should be reclaimable");
+        let current_pid = fs::read_to_string(&lock_path)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert_eq!(current_pid, std::process::id());
+        assert!(acquire_instance_lock(&paths).is_err());
+        drop(lock);
+    }
+
+    #[test]
+    fn instance_lock_reclaims_stale_or_corrupt_lock_file() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let lock_path = paths.lock_file();
+
+        for contents in ["999999999\n", "", "not-a-pid"] {
+            fs::write(&lock_path, contents).unwrap();
+            let lock = acquire_instance_lock(&paths).expect("unlocked file should be reclaimed");
+            assert_eq!(
+                fs::read_to_string(&lock_path)
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap(),
+                std::process::id()
+            );
+            drop(lock);
+        }
     }
 
     #[test]

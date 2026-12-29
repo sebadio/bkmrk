@@ -92,7 +92,7 @@ pub(crate) const TAG_SUGGESTION_LIMIT: usize = 6;
 /// Start the desktop application.
 pub fn run() -> iced::Result {
     let paths = storage::default_paths();
-    let _instance_lock = match storage::acquire_instance_lock(&paths) {
+    let instance_lock = match storage::acquire_instance_lock(&paths) {
         Ok(lock) => lock,
         Err(error) => {
             eprintln!("bkmrk: {error}");
@@ -103,8 +103,16 @@ pub fn run() -> iced::Result {
     install_panic_hook();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting bkmrk");
     fonts::restrict_system_fonts();
+    let instance_lock = Arc::new(std::sync::Mutex::new(Some(instance_lock)));
+    let boot = move || {
+        let lock = instance_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        App::with_instance_lock(lock)
+    };
 
-    iced::application(App::new, App::update, App::view)
+    iced::application(boot, App::update, App::view)
         .title("bkmrk — bookmarks, unpacked")
         .theme(theme)
         .window(window::Settings {
@@ -396,10 +404,17 @@ pub(crate) struct App {
     pub(crate) feed_scroll_y: f32,
     pub(crate) feed_width: f32,
     pub(crate) feed_height: f32,
+    pub(crate) instance_lock: Option<storage::InstanceLock>,
+    pub(crate) restart_released_lock: bool,
 }
 
 impl App {
+    #[cfg(test)]
     fn new() -> (Self, Task<Message>) {
+        Self::with_instance_lock(None)
+    }
+
+    fn with_instance_lock(instance_lock: Option<storage::InstanceLock>) -> (Self, Task<Message>) {
         let paths = storage::default_paths();
         let settings = Settings::default();
         let themes = theme::catalog();
@@ -463,6 +478,8 @@ impl App {
             feed_scroll_y: 0.0,
             feed_width: 0.0,
             feed_height: MIN_WINDOW_HEIGHT,
+            instance_lock,
+            restart_released_lock: false,
         };
 
         let startup = Task::perform(update::load_startup(paths), Message::LibraryLoaded);
