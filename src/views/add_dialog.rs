@@ -13,8 +13,7 @@ use crate::views::{button_content, pad};
 use crate::widgets::{Icon, icon};
 use crate::{
     App, CONTROL_HEIGHT, FIELD_LINE_HEIGHT, FIELD_PADDING_Y, FIELD_TEXT_SIZE, MODAL_WIDTH,
-    TAG_SUGGESTION_LIMIT, TAGS_INPUT_ID, URL_INPUT_ID, active_tag_fragment, bold, shorten,
-    tag_suggestions,
+    TAG_SUGGESTION_LIMIT, TAGS_INPUT_ID, URL_INPUT_ID, bold, shorten, tag_suggestions,
 };
 
 impl App {
@@ -64,18 +63,15 @@ impl App {
 
         let link_field = column![
             text("Link").size(14).font(bold()).color(t.text),
-            text_input(
-                "Paste a link — X post, image, manga, article…",
-                &form.url_input,
-            )
-            .id(Id::new(URL_INPUT_ID))
-            .on_input(AddFormMessage::UrlChanged)
-            .on_submit(AddFormMessage::Submit)
-            .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
-            .size(FIELD_TEXT_SIZE)
-            .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
-            .width(Length::Fill)
-            .style(style::field),
+            text_input("https://", &form.url_input)
+                .id(Id::new(URL_INPUT_ID))
+                .on_input(AddFormMessage::UrlChanged)
+                .on_submit(AddFormMessage::Submit)
+                .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+                .size(FIELD_TEXT_SIZE)
+                .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+                .width(Length::Fill)
+                .style(style::field),
         ]
         .spacing(6)
         .width(Length::Fill);
@@ -167,49 +163,8 @@ impl App {
                     .boxed(),
                 );
             }
-            let hint = if active_tag_fragment(&form.tags_input).is_empty() {
-                "Suggested tags"
-            } else {
-                "Matching tags"
-            };
-            tags_field = tags_field.push(
-                column![
-                    text(hint).size(11).color(t.text_faint),
-                    chips.wrap().vertical_spacing(6),
-                ]
-                .spacing(4)
-                .width(Length::Fill)
-                .boxed(),
-            );
+            tags_field = tags_field.push(chips.wrap().vertical_spacing(6).boxed());
         }
-
-        let position_field = column![
-            text("Position").size(14).font(bold()).color(t.text),
-            text_input(
-                if editing {
-                    "Fractional index key, e.g. 80"
-                } else {
-                    "Auto — placed on top"
-                },
-                &form.position_input,
-            )
-            .on_input(AddFormMessage::PositionChanged)
-            .on_submit(AddFormMessage::Submit)
-            .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
-            .size(FIELD_TEXT_SIZE)
-            .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
-            .width(Length::Fill)
-            .style(style::field),
-            text(if editing {
-                "Lowercase hex fractional index ending in 80; smaller keys sort first in Custom order. Leave blank to keep the current position."
-            } else {
-                "Optional lowercase hex fractional index ending in 80. Leave blank to place the bookmark on top."
-            })
-            .size(11)
-            .color(t.text_faint),
-        ]
-        .spacing(6)
-        .width(Length::Fill);
 
         let favorite = container(
             checkbox(form.favorite)
@@ -326,15 +281,12 @@ impl App {
                                 .font(bold())
                                 .color(t.danger),
                             text(format!(
-                                "\"{}\" — {}",
+                                "\"{}\" ({})",
                                 shorten(&duplicate.title, 48),
                                 shorten(&duplicate.url, 72)
                             ))
                             .size(11)
                             .color(t.text_soft),
-                            text("Choose Save anyway to keep this duplicate link.")
-                                .size(11)
-                                .color(t.text_muted),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
@@ -350,7 +302,6 @@ impl App {
         }
         layout = layout.push(title_field.boxed());
         layout = layout.push(tags_field.boxed());
-        layout = layout.push(position_field.boxed());
         layout = layout.push(favorite.boxed());
         layout = layout.push(footer.boxed());
 

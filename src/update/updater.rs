@@ -40,17 +40,8 @@ impl UpdateSupport {
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Supported => "",
-            Self::MacOs => {
-                "In-app updates are unavailable on macOS. Download new releases from GitHub."
-            }
-            Self::CargoInstall => {
-                "In-app updates are disabled for Cargo builds and cargo-installed binaries. Run your build or install command, or download a release to update."
-            }
-            Self::PackageManager => {
-                "In-app updates are disabled for package-manager installs. Update bkmrk with the package manager or package that installed it."
-            }
-            Self::Unknown => {
-                "In-app updates are unavailable because bkmrk couldn't locate its executable. Update bkmrk using the method that installed it."
+            Self::MacOs | Self::CargoInstall | Self::PackageManager | Self::Unknown => {
+                "This version of the app does not support automatic updates"
             }
         }
     }
@@ -639,6 +630,21 @@ mod tests {
             Some(Path::new("/srv/tools")),
         );
         assert_eq!(support, UpdateSupport::CargoInstall);
+    }
+
+    #[test]
+    fn unsupported_update_reasons_use_short_message() {
+        for support in [
+            UpdateSupport::MacOs,
+            UpdateSupport::CargoInstall,
+            UpdateSupport::PackageManager,
+            UpdateSupport::Unknown,
+        ] {
+            assert_eq!(
+                support.reason(),
+                "This version of the app does not support automatic updates"
+            );
+        }
     }
 
     #[test]

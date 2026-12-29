@@ -1,5 +1,6 @@
 //! Settings view: themes, library folder switching, and starter clean-up.
 
+use iced::advanced::Widget as _;
 use iced::widget::{
     button, column, container, mouse_area, opaque, pick_list, row, scrollable, space, text, toggler,
 };
@@ -25,39 +26,26 @@ impl App {
             .count();
 
         let back = button(
-            row![
-                icon(Icon::ArrowLeft, 14.0, t.text_soft),
-                text("Back to bookmarks")
-                    .size(12)
-                    .font(bold())
-                    .color(t.text_soft),
-            ]
-            .spacing(6)
-            .align_y(Center),
+            text("Back to bookmarks")
+                .size(13)
+                .font(bold())
+                .color(t.text),
         )
         .on_press(SettingsMessage::Close)
         .padding([8, 12])
         .style(style::secondary_button);
 
         let header = row![
-            column![
-                text("Settings").size(30).font(bold()).color(t.text),
-                text(
-                    "Appearance, previews, visibility, updates, logging, and library housekeeping."
-                )
-                .size(13)
-                .color(t.text_muted),
-            ]
-            .spacing(3),
+            text("Settings").size(30).font(bold()).color(t.text),
             space::horizontal(),
             back,
         ]
         .align_y(Center)
         .width(Length::Fill);
 
-        let mut theme_rows = column![].spacing(10).width(Length::Fill);
+        let mut theme_rows = column![].spacing(12).width(Length::Fill);
         for (row_index, chunk) in self.themes.chunks(3).enumerate() {
-            let mut cards = row![].spacing(10).width(Length::Fill);
+            let mut cards = row![].spacing(12).width(Length::Fill);
             for (column_index, candidate) in chunk.iter().enumerate() {
                 let index = row_index * 3 + column_index;
                 cards = cards.push(self.theme_card(index, candidate));
@@ -68,255 +56,82 @@ impl App {
             theme_rows = theme_rows.push(cards);
         }
 
-        let theme_header = row![
-            icon(Icon::Swatch, 16.0, t.accent),
-            column![
-                text("Theme").size(16).font(bold()).color(t.text),
-                text("Switch between iced's built-in themes or bkmrk's midnight palette.")
-                    .size(12)
-                    .color(t.text_muted),
-            ]
-            .spacing(2),
-            space::horizontal(),
-            text(format!("{} themes", self.themes.len()))
-                .size(11)
-                .color(t.text_faint),
+        let theme_block = column![
+            text("Theme").size(14).font(bold()).color(t.text),
+            theme_rows,
         ]
-        .spacing(10)
-        .align_y(Center)
+        .spacing(12)
         .width(Length::Fill);
 
-        let theme_block = column![theme_header, theme_rows]
-            .spacing(10)
-            .width(Length::Fill);
-
-        let shape_block = column![
-            row![
-                icon(Icon::LayoutGrid, 16.0, t.accent),
-                column![
-                    text("Shape").size(16).font(bold()).color(t.text),
-                    text("Personalize the corner style of panels, cards, and controls.")
-                        .size(12)
-                        .color(t.text_muted),
-                ]
-                .spacing(2),
-                space::horizontal(),
-                text(if self.settings.rounded_corners {
-                    "Rounded"
-                } else {
-                    "Rectangle"
-                })
-                .size(12)
-                .font(bold())
-                .color(t.text_soft),
-                toggler(self.settings.rounded_corners)
-                    .on_toggle(SettingsMessage::ToggleRoundedCorners)
-                    .size(22.0)
-                    .text_size(13.0)
-                    .spacing(10.0)
-                    .style(style::toggler_style),
-            ]
-            .spacing(10)
-            .align_y(Center)
-            .width(Length::Fill),
-            text(if self.settings.rounded_corners {
-                "Rounded corners are on, using bkmrk's default soft shapes across the interface."
-            } else {
-                "Rounded corners are off. Panels, cards, media, and controls use sharp rectangles while keeping the same spacing and colors."
-            })
-            .size(12)
-            .line_height(1.4)
-            .color(t.text_soft)
-            .width(Length::Fill),
-        ]
-        .spacing(10)
-        .width(Length::Fill);
-
-        let sidebar_block = column![
-            row![
-                icon(Icon::PanelClose, 16.0, t.accent),
-                column![
-                    text("Sidebar").size(16).font(bold()).color(t.text),
-                    text("Personalize how the sidebar sits in the window.")
-                        .size(12)
-                        .color(t.text_muted),
-                ]
-                .spacing(2),
-                space::horizontal(),
-                text(match self.settings.sidebar_style {
-                    SidebarStyle::Attached => "Attached",
-                    SidebarStyle::Detached => "Detached",
-                })
-                .size(12)
-                .font(bold())
-                .color(t.text_soft),
-                toggler(self.settings.sidebar_style == SidebarStyle::Detached)
-                    .on_toggle(|detached| {
-                        SettingsMessage::SetSidebarStyle(if detached {
-                            SidebarStyle::Detached
-                        } else {
-                            SidebarStyle::Attached
-                        })
+        let shape_rows = column![
+            toggle_row(
+                "Rounded corners",
+                14.0,
+                self.settings.rounded_corners,
+                SettingsMessage::ToggleRoundedCorners,
+                t,
+            ),
+            toggle_row(
+                "Detached sidebar",
+                14.0,
+                self.settings.sidebar_style == SidebarStyle::Detached,
+                |detached| {
+                    SettingsMessage::SetSidebarStyle(if detached {
+                        SidebarStyle::Detached
+                    } else {
+                        SidebarStyle::Attached
                     })
-                    .size(22.0)
-                    .text_size(13.0)
-                    .spacing(10.0)
-                    .style(style::toggler_style),
-            ]
-            .spacing(10)
-            .align_y(Center)
-            .width(Length::Fill),
-            text(match self.settings.sidebar_style {
-                SidebarStyle::Attached => "The sidebar is attached to the window edges, using the full sidebar column.",
-                SidebarStyle::Detached => "The sidebar floats as an inset raised panel with all borders visible and a shadow, while keeping the same footprint.",
-            })
-            .size(12)
-            .line_height(1.4)
-            .color(t.text_soft)
-            .width(Length::Fill),
+                },
+                t,
+            ),
         ]
-        .spacing(10)
+        .spacing(12)
         .width(Length::Fill);
 
-        let appearance_header = row![
-            icon(Icon::Palette, 18.0, t.accent),
-            column![
-                text("Appearance").size(18).font(bold()).color(t.text),
-                text("Theme, corner shape, and sidebar style.")
-                    .size(12)
-                    .color(t.text_muted),
-            ]
-            .spacing(3),
+        let visibility_rows = column![
+            toggle_row(
+                "Automatic previews",
+                14.0,
+                self.settings.auto_previews,
+                SettingsMessage::ToggleAutoPreviews,
+                t,
+            ),
+            toggle_row(
+                "Hide +18 in All bookmarks",
+                14.0,
+                self.settings.hide_restricted_in_all,
+                SettingsMessage::ToggleHideRestricted,
+                t,
+            ),
         ]
-        .spacing(10)
-        .align_y(Center)
+        .spacing(12)
         .width(Length::Fill);
 
-        let appearance_content = column![theme_block, shape_block, sidebar_block]
-            .spacing(18)
+        let appearance_content = column![theme_block, shape_rows, visibility_rows]
+            .spacing(20)
             .width(Length::Fill);
 
-        let appearance_section = container(collapsible(
-            t,
-            appearance_header,
-            self.section_open(CollapsibleSection::Appearance),
-            SettingsMessage::ToggleSection(CollapsibleSection::Appearance),
-            pad(5.0, 10.0, 5.0, 10.0),
-            appearance_content,
-        ))
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
+        let appearance_section = settings_box(
+            collapsible(
+                t,
+                text("Appearance").size(18).font(bold()).color(t.text),
+                self.section_open(CollapsibleSection::Appearance),
+                SettingsMessage::ToggleSection(CollapsibleSection::Appearance),
+                pad(4.0, 0.0, 4.0, 0.0),
+                appearance_content,
+            )
+            .boxed(),
+        );
 
-        let preview_section = container(
+        let update_section = settings_box(
             column![
-                row![
-                    icon(Icon::Image, 18.0, t.accent),
-                    column![
-                        text("Previews").size(18).font(bold()).color(t.text),
-                        text("Background metadata enrichment and remote preview images.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                    space::horizontal(),
-                    text("Automatic previews")
-                        .size(12)
-                        .font(bold())
-                        .color(t.text_soft),
-                    toggler(self.settings.auto_previews)
-                        .on_toggle(SettingsMessage::ToggleAutoPreviews)
-                        .size(22.0)
-                        .text_size(13.0)
-                        .spacing(10.0)
-                        .style(style::toggler_style),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                text(if self.settings.auto_previews {
-                    "Automatic previews are on. bkmrk fetches page metadata and remote preview images in the background when bookmarks are added, edited, or loaded. Local images and cached previews still work offline."
-                } else {
-                    "Automatic previews are off. Background metadata enrichment and remote image downloads are paused. Local images and already-cached previews still appear; use Refresh preview in the Edit bookmark modal to fetch a fresh preview on demand."
-                })
-                .size(12)
-                .line_height(1.4)
-                .color(t.text_soft)
-                .width(Length::Fill),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
-
-        let content_section = container(
-            column![
-                row![
-                    icon(Icon::Eye, 18.0, t.accent),
-                    column![
-                        text("Content visibility").size(18).font(bold()).color(t.text),
-                        text("Control which bookmarks appear in the default view.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                    space::horizontal(),
-                    text("Hide +18 in All bookmarks")
-                        .size(12)
-                        .font(bold())
-                        .color(t.text_soft),
-                    toggler(self.settings.hide_restricted_in_all)
-                        .on_toggle(SettingsMessage::ToggleHideRestricted)
-                        .size(22.0)
-                        .text_size(13.0)
-                        .spacing(10.0)
-                        .style(style::toggler_style),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                text(if self.settings.hide_restricted_in_all {
-                    "Bookmarks tagged +18 or 18+ are hidden from All bookmarks. They still appear in Favorites, type views, and tag views, and searching for +18 shows them again."
-                } else {
-                    "Bookmarks tagged +18 or 18+ stay visible in All bookmarks behind their hover-to-reveal cover."
-                })
-                .size(12)
-                .line_height(1.4)
-                .color(t.text_soft)
-                .width(Length::Fill),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
-
-        let update_section = container(
-            column![
-                row![
-                    icon(Icon::RotateCcw, 18.0, t.accent),
-                    column![
-                        text("Updates").size(18).font(bold()).color(t.text),
-                        text("Check GitHub releases and install signed updates.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
+                text("Updates").size(18).font(bold()).color(t.text),
                 self.update_settings_body(),
             ]
             .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
+            .width(Length::Fill)
+            .boxed(),
+        );
 
         let log_level_picker = pick_list(Some(self.settings.log_level), LogLevel::ALL, |level| {
             level.label().to_string()
@@ -328,258 +143,126 @@ impl App {
         .style(style::picker)
         .menu_style(style::picker_menu);
 
-        let log_level_description = match self.settings.log_level {
-            LogLevel::Error => "Only errors are written to the log.",
-            LogLevel::Warn => "Warnings and errors are written; routine actions are omitted.",
-            LogLevel::Info => {
-                "Default: app opens and closes, library actions, imports and exports, updates, cleanup summaries, and warnings or errors are written."
-            }
-            LogLevel::Debug => {
-                "Info entries plus debug-level diagnostics from bkmrk and its libraries."
-            }
-            LogLevel::Trace => {
-                "Most verbose: includes trace-level diagnostics from bkmrk and its libraries and may produce large log files."
-            }
-        };
+        let logs_button = settings_action_button(
+            "Open logs folder",
+            Some(SettingsMessage::OpenLogsFolder),
+            false,
+            t,
+        );
 
-        let log_section = container(
+        let log_section = settings_box(
             column![
                 row![
-                    icon(Icon::FileText, 18.0, t.accent),
-                    column![
-                        text("Logging").size(18).font(bold()).color(t.text),
-                        text("Choose how much diagnostic detail bkmrk writes to local log files.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
+                    text("Logging").size(18).font(bold()).color(t.text),
+                    space::horizontal(),
+                    logs_button,
                 ]
-                .spacing(10)
+                .spacing(12)
                 .align_y(Center)
                 .width(Length::Fill),
                 row![
-                    text("Log level")
-                        .size(12)
-                        .font(bold())
-                        .color(t.text_soft),
+                    text("Log level").size(14).font(bold()).color(t.text),
                     space::horizontal(),
                     log_level_picker,
                 ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                text(log_level_description)
-                    .size(12)
-                    .line_height(1.4)
-                    .color(t.text_soft)
-                    .width(Length::Fill),
-                row![
-                    icon(Icon::HardDrive, 14.0, t.text_soft),
-                    text(format!(
-                        "{} — daily files kept for 7 days; changes apply immediately and stay on this device.",
-                        self.paths.cache_dir.display()
-                    ))
-                    .size(12)
-                    .color(t.text_soft)
-                    .width(Length::Fill),
-                ]
-                .spacing(8)
+                .spacing(12)
                 .align_y(Center)
                 .width(Length::Fill),
             ]
             .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
+            .width(Length::Fill)
+            .boxed(),
+        );
 
         let can_export = !self.exporting
             && !self.importing
             && !self.library_switching
             && self.import_dialog.is_none();
-        let export_icon: Element<'_, SettingsMessage> = if self.exporting {
-            spinner(14.0, t.text_faint).boxed()
-        } else {
-            icon(
-                Icon::Download,
-                14.0,
-                if can_export { t.accent } else { t.text_faint },
-            )
-        };
-        let export_color = if self.exporting || !can_export {
-            t.text_faint
-        } else {
-            t.accent
-        };
-        let export_button = button(
-            row![
-                export_icon,
-                text(if self.exporting {
-                    "Exporting…"
-                } else {
-                    "Export zip…"
-                })
-                .size(13)
-                .font(bold())
-                .color(export_color),
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .on_press_maybe(can_export.then_some(SettingsMessage::ExportLibrary))
-        .padding([9, 14])
-        .style(style::secondary_button);
+        let export_button = settings_action_button(
+            if self.exporting {
+                "Exporting…"
+            } else {
+                "Export zip…"
+            },
+            can_export.then_some(SettingsMessage::ExportLibrary),
+            self.exporting,
+            t,
+        );
 
         let can_import = !self.importing
             && !self.exporting
             && !self.library_switching
             && self.import_dialog.is_none();
-        let import_icon: Element<'_, SettingsMessage> = if self.importing {
-            spinner(14.0, t.text_faint).boxed()
-        } else {
-            icon(
-                Icon::Upload,
-                14.0,
-                if can_import { t.accent } else { t.text_faint },
-            )
-        };
-        let import_color = if self.importing || !can_import {
-            t.text_faint
-        } else {
-            t.accent
-        };
-        let import_button = button(
-            row![
-                import_icon,
-                text(if self.importing {
-                    "Importing…"
-                } else {
-                    "Import HTML…"
-                })
-                .size(13)
+        let import_button = settings_action_button(
+            if self.importing {
+                "Importing…"
+            } else {
+                "Import HTML…"
+            },
+            can_import.then_some(SettingsMessage::ImportBookmarks),
+            self.importing,
+            t,
+        );
+        let archive_import_button = settings_action_button(
+            if self.importing {
+                "Importing…"
+            } else {
+                "Import zip…"
+            },
+            can_import.then_some(SettingsMessage::ImportArchive),
+            self.importing,
+            t,
+        );
+        let open_button = settings_action_button(
+            "Open folder",
+            Some(SettingsMessage::OpenLibraryFolder),
+            false,
+            t,
+        );
+        let change_button = settings_action_button(
+            "Change folder…",
+            Some(SettingsMessage::PickLibraryFolder),
+            false,
+            t,
+        );
+
+        let folder_row = row![
+            text("Folder").size(14).font(bold()).color(t.text),
+            space::horizontal(),
+            row![open_button, change_button].spacing(8).align_y(Center),
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let browser_row = row![
+            text("Browser bookmarks")
+                .size(14)
                 .font(bold())
-                .color(import_color),
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .on_press_maybe(can_import.then_some(SettingsMessage::ImportBookmarks))
-        .padding([9, 14])
-        .style(style::secondary_button);
+                .color(t.text),
+            space::horizontal(),
+            import_button,
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .width(Length::Fill);
 
-        let archive_import_icon: Element<'_, SettingsMessage> = if self.importing {
-            spinner(14.0, t.text_faint).boxed()
-        } else {
-            icon(
-                Icon::Upload,
-                14.0,
-                if can_import { t.accent } else { t.text_faint },
-            )
-        };
-        let archive_import_button = button(
-            row![
-                archive_import_icon,
-                text(if self.importing {
-                    "Importing…"
-                } else {
-                    "Import zip…"
-                })
-                .size(13)
-                .font(bold())
-                .color(import_color),
-            ]
-            .spacing(7)
-            .align_y(Center),
-        )
-        .on_press_maybe(can_import.then_some(SettingsMessage::ImportArchive))
-        .padding([9, 14])
-        .style(style::secondary_button);
+        let transfer_row = row![
+            text("Import/Export").size(14).font(bold()).color(t.text),
+            space::horizontal(),
+            row![archive_import_button, export_button]
+                .spacing(8)
+                .align_y(Center),
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .width(Length::Fill);
 
-        let import_section = container(
-            column![
-                row![
-                    icon(Icon::Upload, 18.0, t.accent),
-                    column![
-                        text("Browser bookmarks").size(18).font(bold()).color(t.text),
-                        text("Import a Chrome, Chromium, Brave, Edge, or Firefox HTML export.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                text("Choose a Netscape-format bookmark HTML file to add its links to this library. Folder paths become tags, existing titles are kept, and every link uses the same validation and tracking-parameter removal as Add bookmark. Links already in the library, repeated links in the file, unsupported schemes such as file://, and invalid links are skipped and counted. A progress dialog blocks navigation until the import finishes, then shows a detailed summary.")
-                    .size(12)
-                    .line_height(1.4)
-                    .color(t.text_soft)
-                    .width(Length::Fill),
-                row![import_button]
-                    .width(Length::Fill)
-                    .align_y(Center)
-                    .boxed(),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
-
-        let mut folder_body = column![
-            text(
-                "Your bookmark records, Trash, and local images live in this folder — the unit to sync with Syncthing. Settings, device state, and image caches stay on this device."
-            )
-            .size(12)
-            .line_height(1.4)
-            .color(t.text_muted),
-            row![
-                icon(Icon::HardDrive, 14.0, t.text_soft),
-                text(self.paths.library.display().to_string())
-                    .size(12)
-                    .color(t.text_soft)
-                    .width(Length::Fill),
-            ]
-            .spacing(8)
-            .align_y(Center)
-            .width(Length::Fill),
-            row![
-                button(
-                    row![
-                        icon(Icon::ExternalLink, 14.0, t.accent),
-                        text("Open folder").size(13).font(bold()).color(t.accent),
-                    ]
-                    .spacing(7)
-                    .align_y(Center),
-                )
-                .on_press(SettingsMessage::OpenLibraryFolder)
-                .padding([9, 14])
-                .style(style::secondary_button),
-                button(
-                    row![
-                        icon(Icon::HardDrive, 14.0, t.accent),
-                        text("Change folder…").size(13).font(bold()).color(t.accent),
-                    ]
-                    .spacing(7)
-                    .align_y(Center),
-                )
-                .on_press(SettingsMessage::PickLibraryFolder)
-                .padding([9, 14])
-                .style(style::secondary_button),
-                archive_import_button,
-                export_button,
-            ]
-            .spacing(12)
-            .align_y(Center)
-            .boxed(),
-            text(
-                "Opening or moving into an existing library asks first. Export zip creates a backup of every active bookmark record and its local images; Import zip merges active records and referenced images from a bkmrk export archive. Trash, conflict copies, caches, and settings are not included."
-            )
-            .size(11)
-            .line_height(1.4)
-            .color(t.text_faint),
+        let mut library_body = column![
+            text("Library").size(18).font(bold()).color(t.text),
+            folder_row,
+            browser_row,
+            transfer_row,
         ]
         .spacing(12)
         .width(Length::Fill);
@@ -587,25 +270,13 @@ impl App {
         if let Some(notice) = self.notice_for_settings() {
             let is_error = notice.is_error();
             let color = if is_error { t.danger } else { t.success };
-            folder_body = folder_body.push(
+            library_body = library_body.push(
                 container(
-                    row![
-                        icon(
-                            if is_error {
-                                Icon::CircleAlert
-                            } else {
-                                Icon::CircleCheck
-                            },
-                            14.0,
-                            color,
-                        ),
-                        text(notice.message().to_string())
-                            .size(12)
-                            .font(bold())
-                            .color(color),
-                    ]
-                    .spacing(7)
-                    .align_y(Center),
+                    text(notice.message().to_string())
+                        .size(12)
+                        .font(bold())
+                        .color(color)
+                        .width(Length::Fill),
                 )
                 .padding([8, 10])
                 .width(Length::Fill)
@@ -614,85 +285,47 @@ impl App {
             );
         }
 
-        let folder_section = container(
-            column![
-                row![
-                    icon(Icon::HardDrive, 18.0, t.accent),
-                    column![
-                        text("Library folder").size(18).font(bold()).color(t.text),
-                        text("Synced with Syncthing; caches and settings stay device-local.")
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .spacing(3),
-                ]
-                .spacing(10)
-                .align_y(Center)
-                .width(Length::Fill),
-                folder_body,
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel);
+        let library_section = settings_box(library_body.boxed());
 
-        let starter_section = container(
+        let starter_section = settings_box(
             row![
-                icon(Icon::Sparkles, 18.0, t.accent),
                 text("Starter bookmarks")
                     .size(18)
                     .font(bold())
                     .color(t.text),
                 space::horizontal(),
                 button(
-                    row![
-                        icon(Icon::Trash, 14.0, t.danger),
-                        text(format!(
-                            "Remove {starters} sample {}",
-                            if starters == 1 {
-                                "bookmark"
-                            } else {
-                                "bookmarks"
-                            }
-                        ))
-                        .size(13)
-                        .font(bold())
-                        .color(t.danger),
-                    ]
-                    .spacing(7)
-                    .align_y(Center),
+                    text(format!(
+                        "Move {starters} sample {} to Trash",
+                        if starters == 1 {
+                            "bookmark"
+                        } else {
+                            "bookmarks"
+                        }
+                    ))
+                    .size(13)
+                    .font(bold())
+                    .color(t.danger),
                 )
                 .on_press(SettingsMessage::RemoveStarterBookmarks)
                 .padding([9, 14])
                 .style(style::danger_action_button),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Center)
-            .width(Length::Fill),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(style::panel)
-        .boxed();
+            .width(Length::Fill)
+            .boxed(),
+        );
 
-        let mut sections = column![
-            update_section,
-            log_section,
-            appearance_section,
-            preview_section,
-            content_section,
-            import_section,
-            folder_section
-        ]
-        .spacing(16)
-        .width(Length::Fill);
+        let mut sections = column![update_section, appearance_section, library_section]
+            .spacing(16)
+            .width(Length::Fill);
         if starters > 0 {
             sections = sections.push(starter_section);
         }
+        sections = sections.push(log_section);
         let body = scrollable(
-            sections
+            container(sections)
                 .padding(pad(0.0, 4.0, 24.0, 2.0))
                 .width(Length::Fill),
         )
@@ -702,8 +335,8 @@ impl App {
         .style(style::scrollable_style);
 
         container(
-            column![header, space().height(4), body]
-                .spacing(14)
+            column![header, body]
+                .spacing(16)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -718,41 +351,22 @@ impl App {
 
         let t = self.tones();
         if self.update_support != UpdateSupport::Supported {
-            return text(self.update_support.reason())
-                .size(12)
-                .line_height(1.4)
+            return text("This version of the app does not support automatic updates")
+                .size(13)
                 .color(t.text_soft)
                 .width(Length::Fill)
                 .boxed();
         }
 
-        let toggle = row![
-            text("Check for updates automatically")
-                .size(12)
-                .font(bold())
-                .color(t.text_soft),
-            space::horizontal(),
-            toggler(self.settings.check_for_updates)
-                .on_toggle(SettingsMessage::ToggleUpdateChecks)
-                .size(22.0)
-                .text_size(13.0)
-                .spacing(10.0)
-                .style(style::toggler_style),
-        ]
-        .spacing(10)
-        .align_y(Center)
-        .width(Length::Fill);
+        let toggle = toggle_row(
+            "Check for updates automatically",
+            14.0,
+            self.settings.check_for_updates,
+            SettingsMessage::ToggleUpdateChecks,
+            t,
+        );
 
-        let mut body = column![
-            text("bkmrk checks GitHub releases when it starts. Nothing is downloaded or installed until you choose to install an update.")
-                .size(12)
-                .line_height(1.4)
-                .color(t.text_soft)
-                .width(Length::Fill),
-            toggle,
-        ]
-        .spacing(12)
-        .width(Length::Fill);
+        let body = column![toggle].spacing(12).width(Length::Fill);
 
         if !self.settings.check_for_updates
             && !matches!(
@@ -760,14 +374,6 @@ impl App {
                 UpdateState::Installing { .. } | UpdateState::Installed { .. }
             )
         {
-            body = body.push(
-                text("Update checks are off. Turn them on to check GitHub for a newer release.")
-                    .size(12)
-                    .line_height(1.4)
-                    .color(t.text_soft)
-                    .width(Length::Fill)
-                    .boxed(),
-            );
             return body.boxed();
         }
 
@@ -799,24 +405,22 @@ impl App {
             .width(Length::Fill)
             .boxed(),
             UpdateState::UpToDate => row![
-                icon(Icon::CircleCheck, 14.0, t.success),
                 status_text("bkmrk is up to date.", t),
                 space::horizontal(),
                 second_button("Check again", SettingsMessage::CheckForUpdates, false),
             ]
-            .spacing(9)
+            .spacing(12)
             .align_y(Center)
             .width(Length::Fill)
             .boxed(),
             UpdateState::Available { version, error } => {
                 let mut column = column![
                     row![
-                        icon(Icon::CircleAlert, 14.0, t.accent),
                         status_text(&format!("bkmrk {version} is available."), t),
                         space::horizontal(),
                         second_button("Install update", SettingsMessage::InstallUpdate, true),
                     ]
-                    .spacing(9)
+                    .spacing(12)
                     .align_y(Center)
                     .width(Length::Fill)
                 ]
@@ -831,19 +435,18 @@ impl App {
                 spinner(16.0, t.accent),
                 status_text(&format!("Installing bkmrk {version}…"), t),
             ]
-            .spacing(9)
+            .spacing(12)
             .align_y(Center)
             .width(Length::Fill)
             .boxed(),
             UpdateState::Installed { version, error } => {
                 let mut column = column![
                     row![
-                        icon(Icon::CircleCheck, 14.0, t.success),
                         status_text(&format!("bkmrk {version} was installed."), t),
                         space::horizontal(),
                         second_button("Restart to apply", SettingsMessage::RestartToApply, true,),
                     ]
-                    .spacing(9)
+                    .spacing(12)
                     .align_y(Center)
                     .width(Length::Fill)
                 ]
@@ -855,12 +458,11 @@ impl App {
                 column.boxed()
             }
             UpdateState::CheckFailed(message) => row![
-                icon(Icon::CircleAlert, 14.0, t.danger),
                 status_text(message, t),
                 space::horizontal(),
                 second_button("Try again", SettingsMessage::CheckForUpdates, false),
             ]
-            .spacing(9)
+            .spacing(12)
             .align_y(Center)
             .width(Length::Fill)
             .boxed(),
@@ -1016,6 +618,66 @@ impl App {
         .capture_scroll(true)
         .boxed()
     }
+}
+
+fn settings_box<'a>(content: Element<'a, SettingsMessage>) -> Element<'a, SettingsMessage> {
+    container(content)
+        .padding(18)
+        .width(Length::Fill)
+        .style(style::panel)
+        .boxed()
+}
+
+fn toggle_row<'a>(
+    label: &'a str,
+    size: f32,
+    value: bool,
+    on_toggle: impl Fn(bool) -> SettingsMessage + 'a,
+    t: style::Tones,
+) -> Element<'a, SettingsMessage> {
+    row![
+        text(label).size(size).font(bold()).color(t.text),
+        space::horizontal(),
+        toggler(value)
+            .on_toggle(on_toggle)
+            .size(22.0)
+            .text_size(13.0)
+            .spacing(10.0)
+            .style(style::toggler_style),
+    ]
+    .spacing(12)
+    .align_y(Center)
+    .width(Length::Fill)
+    .boxed()
+}
+
+fn settings_action_button<'a>(
+    label: &'a str,
+    message: Option<SettingsMessage>,
+    loading: bool,
+    t: style::Tones,
+) -> Element<'a, SettingsMessage> {
+    let color = if message.is_some() {
+        t.text
+    } else {
+        t.text_faint
+    };
+    let content: Element<'a, SettingsMessage> = if loading {
+        row![
+            spinner(14.0, t.text_faint),
+            text(label).size(13).font(bold()).color(color),
+        ]
+        .spacing(8)
+        .align_y(Center)
+        .boxed()
+    } else {
+        text(label).size(13).font(bold()).color(color).boxed()
+    };
+    button(content)
+        .on_press_maybe(message)
+        .padding([9, 14])
+        .style(style::secondary_button)
+        .boxed()
 }
 
 fn status_text(value: &str, t: style::Tones) -> Element<'static, SettingsMessage> {

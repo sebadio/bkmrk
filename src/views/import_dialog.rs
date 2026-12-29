@@ -55,16 +55,10 @@ impl App {
             .boxed()
         };
 
-        let file_line = row![
-            icon(Icon::Upload, 14.0, t.text_faint),
-            text(shorten(&dialog.file_name, 54))
-                .size(12)
-                .color(t.text_muted)
-                .width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Center)
-        .width(Length::Fill);
+        let file_line = text(shorten(&dialog.file_name, 54))
+            .size(12)
+            .color(t.text_muted)
+            .width(Length::Fill);
 
         let content: Element<'_, ImportMessage> = match &dialog.phase {
             ImportPhase::Running => {
@@ -76,37 +70,16 @@ impl App {
                         "Reading bookmark records, merging changes, and restoring referenced images."
                     }
                 };
-                let progress_copy = column![
-                    text(format!("Importing from {}", shorten(&dialog.file_name, 48)))
-                        .size(14)
-                        .font(bold())
-                        .color(t.text),
-                    text(detail).size(12).line_height(1.4).color(t.text_soft),
-                ]
-                .spacing(3)
-                .width(Length::Fill);
-                column![
-                    row![spinner(22.0, t.accent), progress_copy]
-                        .spacing(12)
-                        .align_y(Center)
+                row![
+                    spinner(22.0, t.accent),
+                    text(detail)
+                        .size(13)
+                        .line_height(1.4)
+                        .color(t.text_soft)
                         .width(Length::Fill),
-                    container(
-                        row![
-                            icon(Icon::CircleAlert, 15.0, t.accent),
-                            text("Navigation and editing are disabled until the import finishes.")
-                                .size(12)
-                                .line_height(1.4)
-                                .color(t.text_soft)
-                                .width(Length::Fill),
-                        ]
-                        .spacing(8)
-                        .align_y(Center),
-                    )
-                    .padding([10, 12])
-                    .width(Length::Fill)
-                    .style(style::notice(t.accent.scale_alpha(0.10))),
                 ]
-                .spacing(16)
+                .spacing(12)
+                .align_y(Center)
                 .width(Length::Fill)
                 .boxed()
             }
@@ -166,20 +139,10 @@ impl App {
                     t.text_faint,
                     t,
                 ));
-                column![
-                    text("Import summary")
-                        .size(13)
-                        .font(bold())
-                        .color(t.text_soft),
-                    container(stats)
-                        .padding(14)
-                        .width(Length::Fill)
-                        .style(style::panel),
-                    import_footer("Done", t),
-                ]
-                .spacing(16)
-                .width(Length::Fill)
-                .boxed()
+                column![stats, import_footer("Done", t)]
+                    .spacing(16)
+                    .width(Length::Fill)
+                    .boxed()
             }
             ImportPhase::Done(Ok(ImportOutcome::Archive(summary))) => archive_summary(summary, t),
             ImportPhase::Done(Err(error)) => column![
@@ -278,18 +241,7 @@ fn archive_summary(
         t.text_faint,
         t,
     ));
-    let mut body = column![
-        text("Import summary")
-            .size(13)
-            .font(bold())
-            .color(t.text_soft),
-        container(stats)
-            .padding(14)
-            .width(Length::Fill)
-            .style(style::panel),
-    ]
-    .spacing(12)
-    .width(Length::Fill);
+    let mut body = column![stats].spacing(12).width(Length::Fill);
     if summary.skipped_read_only > 0 {
         body = body.push(
             text("Newer-schema records were left untouched so a future bkmrk version can still read them.")

@@ -100,11 +100,7 @@ impl App {
                 .style(style::round(t.danger.scale_alpha(0.14))),
             column![
                 text("Trash").size(20).font(bold()).color(t.text),
-                text(format!(
-                    "{count} {noun} · restore or delete forever; items stay until you purge them"
-                ))
-                .size(11)
-                .color(t.text_muted),
+                text(format!("{count} {noun}")).size(11).color(t.text_muted),
             ]
             .spacing(1),
             space::horizontal(),
@@ -126,12 +122,10 @@ impl App {
                         .center(72)
                         .style(style::round(t.accent.scale_alpha(0.14))),
                     text("Trash is empty").size(22).font(bold()).color(t.text),
-                    text(
-                        "Removed bookmarks wait here until you restore them or delete them forever."
-                    )
-                    .size(14)
-                    .line_height(1.4)
-                    .color(t.text_muted),
+                    text("Removed bookmarks stay here until you restore or delete them.")
+                        .size(14)
+                        .line_height(1.4)
+                        .color(t.text_muted),
                     space().height(4),
                     button(
                         text("Back to bookmarks")

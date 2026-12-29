@@ -255,7 +255,6 @@ pub(crate) struct AddForm {
     pub(crate) url_input: String,
     pub(crate) title_input: String,
     pub(crate) tags_input: String,
-    pub(crate) position_input: String,
     pub(crate) favorite: bool,
     pub(crate) image: Option<PathBuf>,
     pub(crate) duplicate: Option<DuplicateWarning>,
@@ -269,7 +268,6 @@ impl AddForm {
             url_input: String::new(),
             title_input: String::new(),
             tags_input: String::new(),
-            position_input: String::new(),
             favorite: false,
             image: None,
             duplicate: None,
@@ -1348,6 +1346,24 @@ mod tests {
     }
 
     #[test]
+    fn logs_folder_open_failure_shows_settings_error() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::LogsFolderOpened(Err(
+            String::from("no file manager available"),
+        ))));
+
+        match app.notice.as_ref() {
+            Some(Notice::SettingsError(message)) => {
+                assert!(message.contains("Couldn't open the logs folder"));
+                assert!(message.contains("no file manager available"));
+            }
+            other => panic!("expected a settings error notice, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn library_folder_open_failure_shows_settings_error() {
         let (mut app, _startup_task) = App::new();
         app.loading = false;
@@ -2059,9 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn position_edits_use_their_own_timestamp_and_invalid_keys_are_rejected() {
-        use fractional_index::FractionalIndex as Pos;
-
+    fn edits_preserve_position_and_leave_position_timestamp_unchanged() {
         let (mut app, _startup_task) = App::new();
         app.loading = false;
         app.library = Library::new();
@@ -2081,6 +2095,7 @@ mod tests {
             .clone();
         assert!(added.position < existing.position);
 
+        let original_position = existing.position.clone();
         {
             let stored = app
                 .library
@@ -2094,58 +2109,17 @@ mod tests {
         let mut edit = AddForm::new();
         edit.editing = Some(id);
         edit.url_input = existing.url.clone();
-        edit.title_input = existing.title.clone();
+        edit.title_input = String::from("Edited title");
         edit.tags_input = existing.tags.join(", ");
-        edit.position_input = String::from("7e80");
         edit.favorite = existing.favorite;
         app.add_form = Some(edit);
         let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
         assert!(app.add_form.is_none());
         let stored = app.library.find(id).unwrap();
-        assert_eq!(stored.position, Pos::from_string("7e80").unwrap());
-        assert_eq!(stored.updated_at, "2026-01-01T00:00:00.000Z");
-        assert_ne!(stored.position_updated_at, "2026-01-02T00:00:00.000Z");
-
-        let position_timestamp = stored.position_updated_at.clone();
-        {
-            let stored = app
-                .library
-                .bookmarks
-                .iter_mut()
-                .find(|bookmark| bookmark.id == id)
-                .unwrap();
-            stored.updated_at = String::from("2026-01-01T00:00:00.000Z");
-        }
-        let mut edit = AddForm::new();
-        edit.editing = Some(id);
-        edit.url_input = existing.url.clone();
-        edit.title_input = String::from("Edited title");
-        edit.tags_input = existing.tags.join(", ");
-        edit.position_input = String::from("7e80");
-        edit.favorite = existing.favorite;
-        app.add_form = Some(edit);
-        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
-        let stored = app.library.find(id).unwrap();
         assert_eq!(stored.title, "Edited title");
+        assert_eq!(stored.position, original_position);
+        assert_eq!(stored.position_updated_at, "2026-01-02T00:00:00.000Z");
         assert_ne!(stored.updated_at, "2026-01-01T00:00:00.000Z");
-        assert_eq!(stored.position_updated_at, position_timestamp);
-
-        let mut invalid = AddForm::new();
-        invalid.editing = Some(id);
-        invalid.url_input = existing.url.clone();
-        invalid.title_input = String::from("Should not save");
-        invalid.tags_input = existing.tags.join(", ");
-        invalid.position_input = String::from("xyz");
-        invalid.favorite = existing.favorite;
-        app.add_form = Some(invalid);
-        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
-        assert!(app.add_form.is_some());
-        assert!(matches!(app.notice, Some(Notice::AddForm(_))));
-        assert_eq!(app.library.find(id).unwrap().title, "Edited title");
-        assert_eq!(
-            app.library.find(id).unwrap().position,
-            Pos::from_string("7e80").unwrap()
-        );
     }
 
     #[test]

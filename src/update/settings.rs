@@ -21,6 +21,8 @@ pub(crate) enum SettingsMessage {
     ToggleRoundedCorners(bool),
     SetSidebarStyle(SidebarStyle),
     SetLogLevel(LogLevel),
+    OpenLogsFolder,
+    LogsFolderOpened(Result<(), String>),
     ToggleHideRestricted(bool),
     ToggleUpdateChecks(bool),
     CheckForUpdates,
@@ -104,6 +106,29 @@ impl App {
                     self.settings.log_level = level;
                     crate::apply_log_level(level);
                     self.persist_settings();
+                }
+                Task::none()
+            }
+            SettingsMessage::OpenLogsFolder => {
+                self.clear_settings_notice();
+                let cache_dir = self.paths.cache_dir.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || open::that(&cache_dir))
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map_err(|error| error.to_string())
+                    },
+                    SettingsMessage::LogsFolderOpened,
+                )
+                .map(Message::Settings)
+            }
+            SettingsMessage::LogsFolderOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(error = %error, "couldn't open logs folder");
+                    self.notice = Some(Notice::SettingsError(format!(
+                        "Couldn't open the logs folder: {error}"
+                    )));
                 }
                 Task::none()
             }
