@@ -1,14 +1,16 @@
 //! Settings view: themes, library folder switching, and starter clean-up.
 
 use iced::widget::{
-    button, column, container, mouse_area, opaque, pick_list, row, scrollable, space, text, toggler,
+    button, column, container, mouse_area, opaque, pick_list, row, scrollable, slider, space, text,
+    toggler,
 };
-use iced::{Center, Element, Font, Length, Theme, Widget};
+use iced::{Center, Element, Font, Length, Right, Theme, Widget};
 
 use crate::core::bookmark::Kind;
-use crate::storage::{LogLevel, SidebarStyle};
+use crate::storage::{ImageFit, LogLevel, SidebarStyle};
 use crate::style;
 use crate::theme;
+use crate::tokens;
 use crate::update::{LibrarySwitchMessage, SettingsMessage};
 use crate::views::{button_content, pad};
 use crate::widgets::{ActionGrid, CollapsibleSection, Icon, collapsible, icon, spinner};
@@ -62,14 +64,55 @@ impl App {
         .spacing(12)
         .width(Length::Fill);
 
+        let corner_radius_value = container(
+            text(format!("{}", self.settings.corner_radius))
+                .size(13)
+                .font(bold())
+                .color(t.text_soft),
+        )
+        .width(Length::Fixed(tokens::SETTING_VALUE_WIDTH))
+        .align_x(Right)
+        .boxed();
+
+        let corner_radius_row = row![
+            text("Corner radius").size(14).font(bold()).color(t.text),
+            space::horizontal(),
+            slider(
+                0.0..=f32::from(tokens::MAX_CORNER_RADIUS),
+                f32::from(self.settings.corner_radius),
+                |value| SettingsMessage::SetCornerRadius(value.round() as u8),
+            )
+            .step(1)
+            .width(Length::Fixed(tokens::SETTING_SLIDER_WIDTH))
+            .style(style::slider_style),
+            corner_radius_value,
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .width(Length::Fill);
+
+        let image_fit_picker = pick_list(Some(self.settings.image_fit), ImageFit::ALL, |fit| {
+            fit.label().to_string()
+        })
+        .on_select(SettingsMessage::SetImageFit)
+        .padding([9, 12])
+        .text_size(13)
+        .width(Length::Fixed(tokens::SETTING_PICKER_WIDTH))
+        .style(style::picker)
+        .menu_style(style::picker_menu);
+
+        let image_fit_row = row![
+            text("Image fit").size(14).font(bold()).color(t.text),
+            space::horizontal(),
+            image_fit_picker,
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .width(Length::Fill);
+
         let toggle_rows = column![
-            toggle_row(
-                "Rounded corners",
-                14.0,
-                self.settings.rounded_corners,
-                SettingsMessage::ToggleRoundedCorners,
-                t,
-            ),
+            corner_radius_row,
+            image_fit_row,
             toggle_row(
                 "Detached sidebar",
                 14.0,
@@ -133,7 +176,7 @@ impl App {
         .on_select(SettingsMessage::SetLogLevel)
         .padding([9, 12])
         .text_size(13)
-        .width(Length::Fixed(180.0))
+        .width(Length::Fixed(tokens::SETTING_PICKER_WIDTH))
         .style(style::picker)
         .menu_style(style::picker_menu);
 

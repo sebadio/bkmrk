@@ -7,7 +7,7 @@ use iced::Task;
 use uuid::Uuid;
 
 use crate::core::query::View;
-use crate::storage::{LogLevel, SidebarStyle};
+use crate::storage::{ImageFit, LogLevel, SidebarStyle};
 use crate::update::ImportMessage;
 use crate::widgets::CollapsibleSection;
 use crate::{App, ImageSlot, LibrarySwitchAction, Message, Notice, loader, storage, theme};
@@ -18,7 +18,8 @@ pub(crate) enum SettingsMessage {
     Close,
     ToggleSidebar,
     ToggleAutoPreviews(bool),
-    ToggleRoundedCorners(bool),
+    SetCornerRadius(u8),
+    SetImageFit(ImageFit),
     SetSidebarStyle(SidebarStyle),
     SetLogLevel(LogLevel),
     OpenLogsFolder,
@@ -85,13 +86,21 @@ impl App {
                     Task::none()
                 }
             }
-            SettingsMessage::ToggleRoundedCorners(enabled) => {
-                if self.settings.rounded_corners == enabled {
-                    return Task::none();
+            SettingsMessage::SetCornerRadius(radius) => {
+                let radius = radius.min(crate::tokens::MAX_CORNER_RADIUS);
+                if self.settings.corner_radius != radius {
+                    self.settings.corner_radius = radius;
+                    crate::style::set_corner_radius(radius);
+                    self.persist_settings();
                 }
-                self.settings.rounded_corners = enabled;
-                crate::style::set_rounded_corners(enabled);
-                self.persist_settings();
+                Task::none()
+            }
+            SettingsMessage::SetImageFit(fit) => {
+                if self.settings.image_fit != fit {
+                    self.settings.image_fit = fit;
+                    self.persist_settings();
+                    self.invalidate_visible();
+                }
                 Task::none()
             }
             SettingsMessage::SetSidebarStyle(style) => {

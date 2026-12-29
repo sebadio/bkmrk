@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -20,6 +20,7 @@ use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION};
 use crate::core::sample;
 use crate::core::store::{Library, merge_conflict};
 use crate::theme::{self, ThemeId};
+use crate::tokens;
 
 const SEED_ART: [(&str, &[u8]); 4] = [
     (
@@ -170,6 +171,50 @@ impl LogLevel {
     }
 }
 
+/// How card preview images fit inside their media frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFit {
+    /// Fill the media frame and crop overflow.
+    #[default]
+    Cover,
+    /// Show the full image inside the media frame.
+    Contain,
+}
+
+impl ImageFit {
+    /// Choices shown in Settings.
+    pub const ALL: &[Self] = &[Self::Cover, Self::Contain];
+
+    /// Human-readable name for the settings control.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "Cover",
+            Self::Contain => "Contain",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CornerRadiusValue {
+    Radius(u8),
+    LegacyRounded(bool),
+}
+
+fn deserialize_corner_radius<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<CornerRadiusValue>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(CornerRadiusValue::Radius(radius)) => radius.min(tokens::MAX_CORNER_RADIUS),
+        Some(CornerRadiusValue::LegacyRounded(true)) => tokens::DEFAULT_CORNER_RADIUS,
+        Some(CornerRadiusValue::LegacyRounded(false)) => 0,
+        None => tokens::DEFAULT_CORNER_RADIUS,
+    })
+}
+
 /// User preferences that are not part of the bookmark collection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -193,9 +238,16 @@ pub struct Settings {
     /// Whether bookmarks tagged `+18` or `18+` are hidden in All bookmarks.
     #[serde(default)]
     pub hide_restricted_in_all: bool,
-    /// Whether panels, cards, and controls use the rounded corner style.
-    #[serde(default = "default_rounded_corners")]
-    pub rounded_corners: bool,
+    /// Selected corner radius from 0 (square) to `tokens::MAX_CORNER_RADIUS`.
+    #[serde(
+        default = "default_corner_radius",
+        alias = "rounded_corners",
+        deserialize_with = "deserialize_corner_radius"
+    )]
+    pub corner_radius: u8,
+    /// How card preview images fit inside their media frames.
+    #[serde(default)]
+    pub image_fit: ImageFit,
     /// Whether bkmrk checks GitHub for app updates.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
@@ -217,8 +269,8 @@ fn default_auto_previews() -> bool {
     true
 }
 
-fn default_rounded_corners() -> bool {
-    true
+fn default_corner_radius() -> u8 {
+    tokens::DEFAULT_CORNER_RADIUS
 }
 
 fn default_check_for_updates() -> bool {
@@ -235,7 +287,8 @@ impl Default for Settings {
             library_path: None,
             auto_previews: true,
             hide_restricted_in_all: false,
-            rounded_corners: true,
+            corner_radius: tokens::DEFAULT_CORNER_RADIUS,
+            image_fit: ImageFit::Cover,
             check_for_updates: true,
             log_level: LogLevel::Info,
             cache_max_bytes: None,
@@ -2430,7 +2483,8 @@ mod tests {
         assert_eq!(settings.library_path, None);
         assert!(settings.auto_previews);
         assert!(!settings.hide_restricted_in_all);
-        assert!(settings.rounded_corners);
+        assert_eq!(settings.corner_radius, tokens::DEFAULT_CORNER_RADIUS);
+        assert_eq!(settings.image_fit, ImageFit::Cover);
         assert!(settings.check_for_updates);
         assert_eq!(settings.cache_max_bytes, None);
         assert_eq!(settings.media_max_bytes, None);
@@ -2492,18 +2546,53 @@ mod tests {
     }
 
     #[test]
-    fn rounded_corners_default_on_and_can_be_disabled() {
+    fn corner_radius_defaults_scales_and_migrates_legacy_bool() {
         let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
-        assert!(old_settings.rounded_corners);
+        assert_eq!(old_settings.corner_radius, tokens::DEFAULT_CORNER_RADIUS);
+        assert_eq!(
+            Settings::default().corner_radius,
+            tokens::DEFAULT_CORNER_RADIUS
+        );
 
         let square: Settings =
             serde_json::from_str(r#"{"theme":"Dark","rounded_corners":false}"#).unwrap();
-        assert!(!square.rounded_corners);
-        assert!(Settings::default().rounded_corners);
+        assert_eq!(square.corner_radius, 0);
+        let legacy_rounded: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","rounded_corners":true}"#).unwrap();
+        assert_eq!(legacy_rounded.corner_radius, tokens::DEFAULT_CORNER_RADIUS);
+
+        let partial: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","corner_radius":9}"#).unwrap();
+        assert_eq!(partial.corner_radius, 9);
+        let clamped: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","corner_radius":250}"#).unwrap();
+        assert_eq!(clamped.corner_radius, tokens::MAX_CORNER_RADIUS);
+
+        let serialized = serde_json::to_value(&partial).unwrap();
+        assert_eq!(serialized["corner_radius"], 9);
+        assert!(serialized.get("rounded_corners").is_none());
 
         let (_dir, paths) = temp_paths();
+        save_settings(&paths, &partial).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().corner_radius, 9);
         save_settings(&paths, &square).unwrap();
-        assert!(!load_settings(&paths).unwrap().rounded_corners);
+        assert_eq!(load_settings(&paths).unwrap().corner_radius, 0);
+    }
+
+    #[test]
+    fn image_fit_defaults_cover_and_persists_contain() {
+        let old_settings: Settings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+        assert_eq!(old_settings.image_fit, ImageFit::Cover);
+        assert_eq!(Settings::default().image_fit, ImageFit::Cover);
+
+        let contained: Settings =
+            serde_json::from_str(r#"{"theme":"Dark","image_fit":"contain"}"#).unwrap();
+        assert_eq!(contained.image_fit, ImageFit::Contain);
+        assert_eq!(ImageFit::Contain.label(), "Contain");
+
+        let (_dir, paths) = temp_paths();
+        save_settings(&paths, &contained).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().image_fit, ImageFit::Contain);
     }
 
     #[test]

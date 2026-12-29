@@ -9,19 +9,12 @@ use std::ops::Range;
 
 use uuid::Uuid;
 
-use crate::{CARD_GAP, CARD_HEIGHT, CARD_MAX_COLUMNS, CARD_MAX_WIDTH, CARD_MIN_WIDTH};
-
-/// Horizontal padding applied by the feed scrollable content.
-pub(crate) const FEED_PADDING_LEFT: f32 = 2.0;
-pub(crate) const FEED_PADDING_RIGHT: f32 = 4.0;
-/// Bottom breathing room included in the virtualized content height.
-pub(crate) const FEED_PADDING_BOTTOM: f32 = 24.0;
-/// Width reserved by the slim vertical scrollbar when it is visible.
-pub(crate) const SCROLLBAR_GUTTER: f32 = 13.0;
-/// Extra rows built above and below the visible viewport.
-pub(crate) const FEED_OVERSCAN_ROWS: usize = 1;
-/// Vertical distance between the tops of adjacent fixed-height card rows.
-pub(crate) const ROW_PITCH: f32 = CARD_HEIGHT + CARD_GAP;
+use crate::tokens::{
+    CARD_GAP, CARD_HEIGHT, CARD_MAX_COLUMNS, CARD_MAX_WIDTH, CARD_MIN_WIDTH, SCROLLBAR_GUTTER,
+};
+pub(crate) use crate::tokens::{
+    FEED_OVERSCAN_ROWS, FEED_PADDING_BOTTOM, FEED_PADDING_LEFT, FEED_PADDING_RIGHT, ROW_PITCH,
+};
 
 /// Width available to the card grid after the feed padding and scrollbar gutter.
 pub(crate) fn feed_grid_width(outer_width: f32) -> f32 {
@@ -172,7 +165,7 @@ mod tests {
     fn grid_at_minimum_window_fits_sidebar_and_a_card() {
         // Expanded sidebar + main padding + scrollable inner padding/scrollbar.
         let available =
-            crate::MIN_WINDOW_WIDTH - crate::SIDEBAR_WIDTH - 28.0 * 2.0 - 4.0 - 2.0 - 13.0;
+            crate::MIN_WINDOW_WIDTH - crate::tokens::SIDEBAR_WIDTH - 28.0 * 2.0 - 4.0 - 2.0 - 13.0;
         let (columns, width) = grid_metrics(available);
         assert!((1..=CARD_MAX_COLUMNS).contains(&columns));
         assert!((CARD_MIN_WIDTH..=CARD_MAX_WIDTH).contains(&width));

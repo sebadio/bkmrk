@@ -402,7 +402,7 @@ impl App {
         );
         self.paths = switched.paths;
         self.settings = switched.settings;
-        crate::style::set_rounded_corners(self.settings.rounded_corners);
+        crate::style::set_corner_radius(self.settings.corner_radius);
         self.library = switched.library;
         self.clear_drag();
         self.trash = switched.trash;

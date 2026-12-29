@@ -3,13 +3,16 @@
 //! Every style closure reads the active iced theme, so switching themes updates
 //! the whole interface — including the custom cards and sidebar.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use iced::overlay::menu;
-use iced::widget::{button, checkbox, container, pick_list, scrollable, text_input, toggler};
+use iced::widget::{
+    button, checkbox, container, pick_list, scrollable, slider, text_input, toggler,
+};
 use iced::{Border, Color, Shadow, Theme, Vector};
 
 use crate::core::bookmark::Kind;
+use crate::tokens;
 
 // Mix ratios between palette roles, grouped here so surface hierarchy stays
 // consistent across the application.
@@ -27,23 +30,24 @@ const KIND_BORDER_DARK_MIX: f32 = 0.34;
 const KIND_BORDER_LIGHT_MIX: f32 = 0.30;
 const DROPDOWN_SURFACE_MIX: f32 = 0.035;
 
-/// Whether panels, cards, controls, and media use the rounded shape language.
+/// Selected corner radius in the 0..=`MAX_CORNER_RADIUS` range.
 /// Kept in process-wide state because iced style callbacks only receive the active theme.
-static ROUNDED_CORNERS: AtomicBool = AtomicBool::new(true);
+static CORNER_RADIUS: AtomicU8 = AtomicU8::new(tokens::DEFAULT_CORNER_RADIUS);
 
-/// Update the global corner style used by all style helpers.
-pub fn set_rounded_corners(rounded: bool) {
-    ROUNDED_CORNERS.store(rounded, Ordering::Relaxed);
+/// Update the global corner radius used by all style helpers.
+pub fn set_corner_radius(radius: u8) {
+    CORNER_RADIUS.store(radius.min(tokens::MAX_CORNER_RADIUS), Ordering::Relaxed);
 }
 
-fn radius_for(rounded_corners: bool, radius: f32) -> f32 {
-    if rounded_corners { radius } else { 0.0 }
+fn radius_for(corner_radius: u8, radius: f32) -> f32 {
+    let corner_radius = corner_radius.min(tokens::MAX_CORNER_RADIUS);
+    let scale = f32::from(corner_radius) / f32::from(tokens::MAX_CORNER_RADIUS);
+    (radius * scale).round()
 }
 
-/// Resolve a rounded design radius to either the current rounded value or a
-/// sharp rectangle when the user disables rounded corners.
+/// Scale a token radius to the user's current corner-radius setting.
 pub fn corner_radius(radius: f32) -> f32 {
-    radius_for(ROUNDED_CORNERS.load(Ordering::Relaxed), radius)
+    radius_for(CORNER_RADIUS.load(Ordering::Relaxed), radius)
 }
 
 /// Concrete colors derived from the active theme, for use in view code.
@@ -61,6 +65,8 @@ pub struct Tones {
     pub bg_field: Color,
     /// Hover surface.
     pub bg_hover: Color,
+    /// Slider rail track; darker on light themes and lighter on dark themes.
+    pub bg_track: Color,
     /// Tag chip background.
     pub bg_chip: Color,
     /// Quiet separator / border.
@@ -115,6 +121,7 @@ impl Tones {
                 palette.background.base.color
             },
             bg_hover: palette.background.weak.color,
+            bg_track: palette.background.strong.color,
             bg_chip: palette.background.weak.color,
             border: text.mix(bg, BORDER_MIX),
             border_strong: text.mix(bg, BORDER_STRONG_MIX),
@@ -208,8 +215,8 @@ pub fn sidebar(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(0.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: 0.0.into(),
         },
         ..container::Style::default()
     }
@@ -223,8 +230,8 @@ pub fn detached_sidebar(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border_strong,
-            width: 1.0,
-            radius: corner_radius(14.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_PANEL).into(),
         },
         shadow: shadow(tones, 20.0, 5.0),
         ..container::Style::default()
@@ -249,8 +256,8 @@ pub fn panel(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(14.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_PANEL).into(),
         },
         shadow: shadow(tones, 14.0, 4.0),
         ..container::Style::default()
@@ -265,8 +272,8 @@ pub fn tooltip(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border_strong,
-            width: 1.0,
-            radius: corner_radius(8.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_SMALL).into(),
         },
         shadow: shadow(tones, 10.0, 3.0),
         ..container::Style::default()
@@ -287,8 +294,12 @@ pub fn card(kind: Kind, drag_over: bool) -> impl Fn(&Theme) -> container::Style 
                 } else {
                     tones.kind_border(kind)
                 },
-                width: if drag_over { 2.5 } else { 1.0 },
-                radius: corner_radius(18.0).into(),
+                width: if drag_over {
+                    tokens::STROKE_DRAG
+                } else {
+                    tokens::STROKE_HAIRLINE
+                },
+                radius: corner_radius(tokens::RADIUS_CARD).into(),
             },
             shadow: shadow(tones, if drag_over { 28.0 } else { 20.0 }, 8.0),
             ..container::Style::default()
@@ -304,7 +315,7 @@ pub fn restricted_backdrop(kind: Kind, opacity: f32) -> impl Fn(&Theme) -> conta
         container::Style {
             background: Some(tones.kind_tint(kind).scale_alpha(opacity).into()),
             border: Border {
-                radius: corner_radius(18.0).into(),
+                radius: corner_radius(tokens::RADIUS_CARD).into(),
                 ..Border::default()
             },
             ..container::Style::default()
@@ -326,7 +337,7 @@ pub fn restricted_veil(opacity: f32) -> impl Fn(&Theme) -> container::Style {
             ),
             text_color: Some(tones.text.scale_alpha(opacity)),
             border: Border {
-                radius: corner_radius(18.0).into(),
+                radius: corner_radius(tokens::RADIUS_CARD).into(),
                 ..Border::default()
             },
             ..container::Style::default()
@@ -350,8 +361,12 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
             } else {
                 tones.border
             },
-            width: if focused { 1.5 } else { 1.0 },
-            radius: corner_radius(10.0).into(),
+            width: if focused {
+                tokens::STROKE_FOCUS
+            } else {
+                tokens::STROKE_HAIRLINE
+            },
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
         placeholder: tones.text_faint,
         value: tones.text,
@@ -386,8 +401,12 @@ pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
             } else {
                 tones.border
             },
-            width: if opened { 1.5 } else { 1.0 },
-            radius: corner_radius(10.0).into(),
+            width: if opened {
+                tokens::STROKE_FOCUS
+            } else {
+                tokens::STROKE_HAIRLINE
+            },
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
     }
 }
@@ -400,8 +419,8 @@ pub fn picker_menu(theme: &Theme) -> menu::Style {
         background: tones.bg_panel.mix(tones.text, DROPDOWN_SURFACE_MIX).into(),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(10.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
         text_color: tones.text,
         selected_text_color: tones.accent,
@@ -419,8 +438,12 @@ pub fn search_box(open: bool) -> impl Fn(&Theme) -> container::Style {
             text_color: Some(tones.text),
             border: Border {
                 color: if open { tones.accent } else { tones.border },
-                width: if open { 1.5 } else { 1.0 },
-                radius: corner_radius(10.0).into(),
+                width: if open {
+                    tokens::STROKE_FOCUS
+                } else {
+                    tokens::STROKE_HAIRLINE
+                },
+                radius: corner_radius(tokens::RADIUS_CONTROL).into(),
             },
             ..container::Style::default()
         }
@@ -448,8 +471,8 @@ pub fn key_badge(theme: &Theme) -> container::Style {
         text_color: Some(tones.text_muted),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(5.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_KEY).into(),
         },
         ..container::Style::default()
     }
@@ -463,8 +486,8 @@ pub fn dropdown(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(12.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_MEDIA).into(),
         },
         shadow: shadow_with_alpha(tones, 40.0, 16.0, 0.45, 0.16),
         ..container::Style::default()
@@ -480,7 +503,7 @@ pub fn suggestion_row(theme: &Theme, status: button::Status) -> button::Style {
         background: hot.then(|| tones.bg_hover.into()),
         text_color: tones.text_soft,
         border: Border {
-            radius: corner_radius(8.0).into(),
+            radius: corner_radius(tokens::RADIUS_SMALL).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -510,8 +533,8 @@ pub fn modal_dialog(theme: &Theme) -> container::Style {
         text_color: Some(tones.text),
         border: Border {
             color: tones.border,
-            width: 1.0,
-            radius: corner_radius(16.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_DIALOG).into(),
         },
         shadow: shadow_with_alpha(tones, 48.0, 18.0, 0.50, 0.20),
         ..container::Style::default()
@@ -532,8 +555,8 @@ pub fn upload_button(theme: &Theme, status: button::Status) -> button::Style {
             } else {
                 tones.border_strong
             },
-            width: 1.0,
-            radius: corner_radius(10.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -564,8 +587,8 @@ pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Styl
             } else {
                 tones.border_strong
             },
-            width: 1.0,
-            radius: corner_radius(5.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_KEY).into(),
         },
         text_color: Some(tones.text_soft),
     }
@@ -589,7 +612,7 @@ pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
             tones.bg_field
         }
         .into(),
-        background_border_width: 1.0,
+        background_border_width: tokens::STROKE_HAIRLINE,
         background_border_color: if is_toggled {
             tones.accent
         } else if hot {
@@ -606,8 +629,38 @@ pub fn toggler_style(theme: &Theme, status: toggler::Status) -> toggler::Style {
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
         text_color: Some(tones.text),
-        border_radius: Some(corner_radius(10.0).into()),
+        border_radius: Some(corner_radius(tokens::RADIUS_CONTROL).into()),
         padding_ratio: 0.18,
+    }
+}
+
+/// Corner-radius slider styled from the active theme.
+pub fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let tones = Tones::from_theme(theme);
+    let hot = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+    let active = if hot {
+        tones.accent_hover
+    } else {
+        tones.accent
+    };
+
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (active.into(), tones.bg_track.into()),
+            width: tokens::SLIDER_RAIL_WIDTH,
+            border: Border {
+                radius: corner_radius(tokens::RADIUS_TINY).into(),
+                ..Border::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle {
+                radius: tokens::SLIDER_HANDLE_RADIUS,
+            },
+            background: active.into(),
+            border_width: tokens::STROKE_HAIRLINE,
+            border_color: tones.border_strong,
+        },
     }
 }
 
@@ -624,11 +677,38 @@ pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(background.into()),
         text_color: tones.on_accent,
         border: Border {
-            radius: corner_radius(10.0).into(),
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+/// Open action styled with the card's kind accent and theme surface.
+pub fn card_open_button(kind: Kind) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let tones = Tones::from_theme(theme);
+        let accent = tones.kind_accent(kind);
+        let (background, border) = match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                (accent.scale_alpha(0.22), accent.scale_alpha(0.65))
+            }
+            button::Status::Active => (accent.scale_alpha(0.10), accent.scale_alpha(0.35)),
+            button::Status::Disabled => (accent.scale_alpha(0.04), tones.border),
+        };
+
+        button::Style {
+            background: Some(background.into()),
+            text_color: accent,
+            border: Border {
+                color: border,
+                width: tokens::STROKE_HAIRLINE,
+                radius: corner_radius(tokens::RADIUS_CONTROL).into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
     }
 }
 
@@ -646,8 +726,8 @@ pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style 
         text_color: tones.text_soft,
         border: Border {
             color: border,
-            width: 1.0,
-            radius: corner_radius(10.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -666,7 +746,7 @@ pub fn ghost_button(theme: &Theme, status: button::Status) -> button::Style {
         background,
         text_color: tones.text_soft,
         border: Border {
-            radius: corner_radius(9.0).into(),
+            radius: corner_radius(tokens::RADIUS_ROW).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -687,7 +767,7 @@ pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
             tones.text_muted
         },
         border: Border {
-            radius: corner_radius(9.0).into(),
+            radius: corner_radius(tokens::RADIUS_ROW).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -710,8 +790,8 @@ pub fn danger_action_button(theme: &Theme, status: button::Status) -> button::St
         text_color: tones.danger,
         border: Border {
             color: tones.danger.scale_alpha(if hovered { 0.8 } else { 0.4 }),
-            width: 1.0,
-            radius: corner_radius(10.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -727,7 +807,7 @@ pub fn collapsible_header(theme: &Theme, status: button::Status) -> button::Styl
         background: hot.then(|| tones.bg_hover.into()),
         text_color: tones.text_soft,
         border: Border {
-            radius: corner_radius(8.0).into(),
+            radius: corner_radius(tokens::RADIUS_SMALL).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -764,8 +844,12 @@ pub fn nav_button(
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if selected { 1.0 } else { 0.0 },
-                radius: corner_radius(10.0).into(),
+                width: if selected {
+                    tokens::STROKE_HAIRLINE
+                } else {
+                    0.0
+                },
+                radius: corner_radius(tokens::RADIUS_CONTROL).into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -792,7 +876,7 @@ pub fn tag_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::
                 tones.text_muted
             },
             border: Border {
-                radius: corner_radius(8.0).into(),
+                radius: corner_radius(tokens::RADIUS_SMALL).into(),
                 ..Border::default()
             },
             shadow: Shadow::default(),
@@ -809,7 +893,7 @@ pub fn chip_button(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(if hot { tones.bg_hover } else { tones.bg_chip }.into()),
         text_color: tones.text_soft,
         border: Border {
-            radius: corner_radius(7.0).into(),
+            radius: corner_radius(tokens::RADIUS_CHIP).into(),
             ..Border::default()
         },
         shadow: Shadow::default(),
@@ -841,8 +925,12 @@ pub fn theme_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::
                 } else {
                     tones.border
                 },
-                width: if selected { 1.5 } else { 1.0 },
-                radius: corner_radius(12.0).into(),
+                width: if selected {
+                    tokens::STROKE_FOCUS
+                } else {
+                    tokens::STROKE_HAIRLINE
+                },
+                radius: corner_radius(tokens::RADIUS_MEDIA).into(),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -856,7 +944,7 @@ pub fn notice(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: corner_radius(10.0).into(),
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -868,7 +956,7 @@ fn rounded_badge(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: corner_radius(100.0).into(),
+            radius: corner_radius(tokens::RADIUS_PILL).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -892,8 +980,8 @@ pub fn swatch(background: Color) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
             color: Tones::from_theme(theme).border_strong,
-            width: 1.0,
-            radius: corner_radius(4.0).into(),
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_SWATCH).into(),
         },
         ..container::Style::default()
     }
@@ -905,7 +993,7 @@ pub fn media(background: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(background.into()),
         text_color: Some(Tones::from_theme(theme).text),
         border: Border {
-            radius: corner_radius(12.0).into(),
+            radius: corner_radius(tokens::RADIUS_MEDIA).into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -934,7 +1022,7 @@ pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable
         scroller: scrollable::Scroller {
             background: tones.text_muted.scale_alpha(0.5).into(),
             border: Border {
-                radius: corner_radius(2.0).into(),
+                radius: corner_radius(tokens::RADIUS_TINY).into(),
                 ..Border::default()
             },
         },
@@ -951,16 +1039,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn corner_radius_switches_between_rounded_and_rectangle() {
-        assert_eq!(radius_for(true, 14.0), 14.0);
-        assert_eq!(radius_for(false, 14.0), 0.0);
-        assert_eq!(radius_for(false, 100.0), 0.0);
+    fn corner_radius_scales_between_rounded_and_rectangle() {
+        assert_eq!(radius_for(tokens::MAX_CORNER_RADIUS, 14.0), 14.0);
+        assert_eq!(radius_for(0, 14.0), 0.0);
+        assert_eq!(radius_for(0, 100.0), 0.0);
+        assert_eq!(radius_for(9, 18.0), 9.0);
+        assert_eq!(radius_for(tokens::MAX_CORNER_RADIUS + 1, 18.0), 18.0);
+    }
+
+    #[test]
+    fn card_open_button_uses_the_card_kind_accent() {
+        let theme = Theme::Dark;
+        let style = card_open_button(Kind::Tweet)(&theme, button::Status::Active);
+        let accent = Tones::from_theme(&theme).kind_accent(Kind::Tweet);
+        assert_eq!(style.text_color, accent);
+        assert_eq!(
+            card_open_button(Kind::Image)(&theme, button::Status::Active).text_color,
+            Tones::from_theme(&theme).kind_accent(Kind::Image)
+        );
+    }
+
+    #[test]
+    fn slider_track_contrasts_with_panel_surface() {
+        for theme in [crate::theme::midnight(), Theme::Dark, Theme::Light] {
+            let tones = Tones::from_theme(&theme);
+            let style = slider_style(&theme, slider::Status::Active);
+            assert_ne!(tones.bg_track, tones.bg_panel);
+            assert_eq!(style.rail.backgrounds.1, tones.bg_track.into());
+        }
     }
 
     #[test]
     fn restricted_card_layers_match_the_card_border_radius() {
         let theme = Theme::Dark;
-        let expected = corner_radius(18.0).into();
+        let expected = corner_radius(tokens::RADIUS_CARD).into();
         assert_eq!(card(Kind::Link, false)(&theme).border.radius, expected);
         assert_eq!(
             restricted_backdrop(Kind::Link, 1.0)(&theme).border.radius,

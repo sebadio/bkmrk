@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, Kind};
 use crate::core::query::{Sort, View};
+use crate::storage::ImageFit;
 use crate::style;
+use crate::tokens;
 use crate::views::{bounded_text, kind_badge, pad, tooltip_box};
 use crate::widgets::{Icon, icon, kind_icon, spinner};
 use crate::{
@@ -36,7 +38,8 @@ pub(crate) struct CardDependency {
     enriching: bool,
     preview_failed: bool,
     auto_previews: bool,
-    rounded_corners: bool,
+    corner_radius: u8,
+    image_fit: ImageFit,
     restricted_reveal: f32,
     pending_delete: bool,
     drag_enabled: bool,
@@ -56,7 +59,8 @@ impl CardDependency {
             enriching: app.enriching.contains(&id),
             preview_failed: app.preview_failed.contains(&id),
             auto_previews: app.settings.auto_previews,
-            rounded_corners: app.settings.rounded_corners,
+            corner_radius: app.settings.corner_radius,
+            image_fit: app.settings.image_fit,
             restricted_reveal: app.restricted_reveal_progress(id),
             pending_delete: app.pending_delete == Some(id),
             drag_enabled: app.sort == Sort::Custom && !bookmark.is_read_only(),
@@ -126,7 +130,8 @@ impl Hash for CardDependency {
         self.enriching.hash(state);
         self.preview_failed.hash(state);
         self.auto_previews.hash(state);
-        self.rounded_corners.hash(state);
+        self.corner_radius.hash(state);
+        self.image_fit.hash(state);
         self.restricted_reveal.to_bits().hash(state);
         self.pending_delete.hash(state);
         self.drag_enabled.hash(state);
@@ -135,6 +140,13 @@ impl Hash for CardDependency {
 }
 
 impl CardDependency {
+    fn content_fit(&self) -> ContentFit {
+        match self.image_fit {
+            ImageFit::Cover => ContentFit::Cover,
+            ImageFit::Contain => ContentFit::Contain,
+        }
+    }
+
     fn card(&self) -> Element<'static, Message> {
         let kind = self.bookmark.kind;
         let restricted = has_restricted_tag(&self.bookmark.tags);
@@ -266,7 +278,7 @@ impl CardDependency {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .content_fit(ContentFit::Cover)
-                .border_radius(style::corner_radius(18.0))
+                .border_radius(style::corner_radius(tokens::RADIUS_CARD))
                 .opacity(opacity)
                 .boxed(),
             _ => container(
@@ -494,8 +506,8 @@ impl CardDependency {
                     image(handle.clone())
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .content_fit(ContentFit::Cover)
-                        .border_radius(style::corner_radius(10.0)),
+                        .content_fit(self.content_fit())
+                        .border_radius(style::corner_radius(tokens::RADIUS_CONTROL)),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -607,8 +619,8 @@ impl CardDependency {
             Some(ImageSlot::Ready { handle, .. }) => image(handle.clone())
                 .width(104)
                 .height(146)
-                .content_fit(ContentFit::Cover)
-                .border_radius(style::corner_radius(10.0))
+                .content_fit(self.content_fit())
+                .border_radius(style::corner_radius(tokens::RADIUS_CONTROL))
                 .boxed(),
             Some(ImageSlot::Loading) => manga_cover_placeholder(t, true, false),
             Some(ImageSlot::Failed) => {
@@ -752,8 +764,8 @@ impl CardDependency {
             Some(ImageSlot::Ready { handle, .. }) => image(handle.clone())
                 .width(Length::Fill)
                 .height(IMAGE_PREVIEW_HEIGHT)
-                .content_fit(ContentFit::Cover)
-                .border_radius(style::corner_radius(12.0))
+                .content_fit(self.content_fit())
+                .border_radius(style::corner_radius(tokens::RADIUS_MEDIA))
                 .boxed(),
             Some(ImageSlot::Failed) => retryable(
                 media_placeholder(
@@ -792,8 +804,8 @@ impl CardDependency {
                     image(handle.clone())
                         .width(Length::Fill)
                         .height(VIDEO_PREVIEW_HEIGHT)
-                        .content_fit(ContentFit::Cover)
-                        .border_radius(style::corner_radius(12.0)),
+                        .content_fit(self.content_fit())
+                        .border_radius(style::corner_radius(tokens::RADIUS_MEDIA)),
                     container(
                         container(icon(Icon::Play, 20.0, t.text))
                             .center(46)
@@ -944,17 +956,18 @@ impl CardDependency {
             delete_button.on_press(Message::Delete(id)).boxed()
         };
 
+        let open_accent = t.kind_accent(bookmark.kind);
         let open_button = button(
             row![
-                text("Open").size(12).font(bold()).color(t.text_soft),
-                icon(Icon::ExternalLink, 13.0, t.text_soft),
+                text("Open").size(12).font(bold()).color(open_accent),
+                icon(Icon::ExternalLink, 13.0, open_accent),
             ]
             .spacing(5)
             .align_y(Center),
         )
         .on_press(Message::Open(id))
         .padding([6, 11])
-        .style(style::secondary_button);
+        .style(style::card_open_button(bookmark.kind));
 
         let mut footer = row![].spacing(4).align_y(Center);
         footer = footer.push(star_item).push(edit_item).push(delete_item);
@@ -1168,6 +1181,35 @@ mod tests {
             hasher.finish()
         };
         assert_ne!(hash(&covered), hash(&middle));
+    }
+
+    #[test]
+    fn card_dependency_hash_changes_with_layout_settings() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://images.example.com/photo.png")
+            .unwrap();
+        let tones = app.tones();
+        let base = CardDependency::new(&app, &bookmark, tones);
+        let hash = |dependency: &CardDependency| {
+            let mut hasher = DefaultHasher::new();
+            dependency.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let mut contained = base.clone();
+        contained.image_fit = ImageFit::Contain;
+        let mut sharper = base.clone();
+        sharper.corner_radius = 4;
+        assert_ne!(hash(&base), hash(&contained));
+        assert_ne!(hash(&base), hash(&sharper));
+        assert_eq!(contained.content_fit(), ContentFit::Contain);
+        assert_eq!(base.content_fit(), ContentFit::Cover);
     }
 
     #[test]

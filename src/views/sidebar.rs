@@ -8,17 +8,21 @@ use crate::core::bookmark::{Kind, is_restricted_tag};
 use crate::core::query::{View, tag_counts};
 use crate::storage::SidebarStyle;
 use crate::style;
+use crate::tokens::{
+    SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_HEADER_GAP, SIDEBAR_HEADER_HEIGHT, SIDEBAR_NAV_ITEM_HEIGHT,
+    SIDEBAR_SECTION_GAP, SIDEBAR_SECTION_HEIGHT, SIDEBAR_WIDTH,
+};
 use crate::views::{pad, tooltip_box};
 use crate::widgets::{CollapsibleSection, Icon, collapsible, icon, kind_icon};
-use crate::{App, Message, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, bold, shorten};
+use crate::{App, Message, bold, shorten};
 
-/// Shared vertical slots keep sidebar controls on the same rows while the
-/// sidebar changes width.
-const HEADER_HEIGHT: f32 = 38.0;
-const HEADER_GAP: f32 = 18.0;
-const SECTION_HEIGHT: f32 = 16.0;
-const SECTION_GAP: f32 = 10.0;
-const NAV_ITEM_HEIGHT: f32 = 38.0;
+// Shared vertical slots keep sidebar controls on the same rows while the
+// sidebar changes width.
+const HEADER_HEIGHT: f32 = SIDEBAR_HEADER_HEIGHT;
+const HEADER_GAP: f32 = SIDEBAR_HEADER_GAP;
+const SECTION_HEIGHT: f32 = SIDEBAR_SECTION_HEIGHT;
+const SECTION_GAP: f32 = SIDEBAR_SECTION_GAP;
+const NAV_ITEM_HEIGHT: f32 = SIDEBAR_NAV_ITEM_HEIGHT;
 
 impl App {
     pub(crate) fn sidebar(&self) -> Element<'_, Message> {

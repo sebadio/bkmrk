@@ -13,6 +13,7 @@ mod loader;
 mod storage;
 mod style;
 mod theme;
+mod tokens;
 mod update;
 mod views;
 mod widgets;
@@ -42,32 +43,16 @@ use crate::update::{
 };
 use crate::widgets::CollapsibleSection;
 
-pub(crate) const CARD_HEIGHT: f32 = 396.0;
-pub(crate) const CARD_MIN_WIDTH: f32 = 320.0;
-pub(crate) const CARD_MAX_WIDTH: f32 = 440.0;
-pub(crate) const CARD_GAP: f32 = 18.0;
-pub(crate) const CARD_MAX_COLUMNS: usize = 3;
-pub(crate) const SIDEBAR_WIDTH: f32 = 246.0;
-pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 76.0;
+pub(crate) use tokens::{
+    CARD_GAP, CARD_HEIGHT, CONTROL_HEIGHT, DROPDOWN_OFFSET, DROPDOWN_WIDTH, FIELD_LINE_HEIGHT,
+    FIELD_PADDING_Y, FIELD_TEXT_SIZE, IMAGE_PREVIEW_HEIGHT, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    MODAL_WIDTH, TOOLBAR_TOP, VIDEO_PREVIEW_HEIGHT,
+};
 pub(crate) const SIDEBAR_ANIMATION_DURATION: StdDuration = StdDuration::from_millis(220);
 pub(crate) const RESTRICTED_REVEAL_DURATION: StdDuration = StdDuration::from_millis(180);
-/// Keeps the expanded sidebar, main padding, and at least one minimum-width
-/// card comfortably visible.
-pub(crate) const MIN_WINDOW_WIDTH: f32 = 1040.0;
-pub(crate) const MIN_WINDOW_HEIGHT: f32 = 700.0;
-pub(crate) const IMAGE_PREVIEW_HEIGHT: f32 = 170.0;
-pub(crate) const VIDEO_PREVIEW_HEIGHT: f32 = 152.0;
 pub(crate) const URL_INPUT_ID: &str = "bkmrk-url-input";
 pub(crate) const TAGS_INPUT_ID: &str = "bkmrk-tags-input";
 pub(crate) const SEARCH_INPUT_ID: &str = "bkmrk-search-input";
-pub(crate) const CONTROL_HEIGHT: f32 = 44.0;
-pub(crate) const FIELD_LINE_HEIGHT: f32 = 20.0;
-pub(crate) const FIELD_PADDING_Y: f32 = 12.0;
-pub(crate) const FIELD_TEXT_SIZE: f32 = 14.0;
-pub(crate) const TOOLBAR_TOP: f32 = 36.0;
-pub(crate) const MODAL_WIDTH: f32 = 520.0;
-pub(crate) const DROPDOWN_WIDTH: f32 = 640.0;
-pub(crate) const DROPDOWN_OFFSET: f32 = CONTROL_HEIGHT + 8.0;
 /// Maximum number of image/preview tasks allowed to run at once.
 pub(crate) const ENRICH_CONCURRENCY: usize = 6;
 /// Byte budget for decoded image handles kept offscreen for instant reuse.
@@ -487,7 +472,7 @@ impl App {
         let theme_index = theme::resolve_index(settings.theme_id, &settings.theme);
         let sidebar_collapsed = settings.sidebar_collapsed;
         let sidebar_animation = sidebar_animation(sidebar_collapsed);
-        style::set_rounded_corners(settings.rounded_corners);
+        style::set_corner_radius(settings.corner_radius);
 
         let app = Self {
             loading: true,
@@ -1834,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_corners_toggle_persists_and_updates_style_state() {
+    fn corner_radius_and_image_fit_persist_and_update_style_state() {
         let (mut app, _startup_task) = App::new();
         app.loading = false;
         app.library = Library::new();
@@ -1846,19 +1831,31 @@ mod tests {
             root.join("library"),
         );
         std::fs::create_dir_all(&app.paths.config_dir).unwrap();
-        assert!(app.settings.rounded_corners);
+        assert_eq!(
+            app.settings.corner_radius,
+            storage::Settings::default().corner_radius
+        );
+        assert_eq!(app.settings.image_fit, storage::ImageFit::Cover);
 
-        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleRoundedCorners(
-            false,
-        )));
-        assert!(!app.settings.rounded_corners);
-        assert!(!storage::load_settings(&app.paths).unwrap().rounded_corners);
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetCornerRadius(7)));
+        assert_eq!(app.settings.corner_radius, 7);
+        assert_eq!(storage::load_settings(&app.paths).unwrap().corner_radius, 7);
 
-        let _ = app.dispatch(Message::Settings(SettingsMessage::ToggleRoundedCorners(
-            true,
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetCornerRadius(250)));
+        assert_eq!(app.settings.corner_radius, tokens::MAX_CORNER_RADIUS);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().corner_radius,
+            tokens::MAX_CORNER_RADIUS
+        );
+
+        let _ = app.dispatch(Message::Settings(SettingsMessage::SetImageFit(
+            storage::ImageFit::Contain,
         )));
-        assert!(app.settings.rounded_corners);
-        assert!(storage::load_settings(&app.paths).unwrap().rounded_corners);
+        assert_eq!(app.settings.image_fit, storage::ImageFit::Contain);
+        assert_eq!(
+            storage::load_settings(&app.paths).unwrap().image_fit,
+            storage::ImageFit::Contain
+        );
     }
 
     #[test]

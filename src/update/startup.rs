@@ -112,7 +112,7 @@ impl App {
                 self.sidebar_collapsed = self.settings.sidebar_collapsed;
                 self.sidebar_animation = crate::sidebar_animation(self.sidebar_collapsed);
                 self.animation_now = iced::time::Instant::now();
-                crate::style::set_rounded_corners(self.settings.rounded_corners);
+                crate::style::set_corner_radius(self.settings.corner_radius);
                 self.notice =
                     (!data.notes.is_empty()).then(|| Notice::Sidebar(data.notes.join(" ")));
                 let repair = self.repair_loaded_positions();
