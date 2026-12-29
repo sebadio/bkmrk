@@ -1,6 +1,5 @@
 //! Settings view: themes, library folder switching, and starter clean-up.
 
-use iced::advanced::Widget as _;
 use iced::widget::{
     button, column, container, mouse_area, opaque, pick_list, row, scrollable, space, text, toggler,
 };
@@ -12,7 +11,7 @@ use crate::style;
 use crate::theme;
 use crate::update::{LibrarySwitchMessage, SettingsMessage};
 use crate::views::{button_content, pad};
-use crate::widgets::{CollapsibleSection, Icon, collapsible, icon, spinner};
+use crate::widgets::{ActionGrid, CollapsibleSection, Icon, collapsible, icon, spinner};
 use crate::{App, CONTROL_HEIGHT, MODAL_WIDTH, bold, shorten};
 
 impl App {
@@ -180,9 +179,9 @@ impl App {
             && self.import_dialog.is_none();
         let export_button = settings_action_button(
             if self.exporting {
-                "Exporting…"
+                "Exporting"
             } else {
-                "Export zip…"
+                "Export zip"
             },
             can_export.then_some(SettingsMessage::ExportLibrary),
             self.exporting,
@@ -195,9 +194,9 @@ impl App {
             && self.import_dialog.is_none();
         let import_button = settings_action_button(
             if self.importing {
-                "Importing…"
+                "Importing"
             } else {
-                "Import HTML…"
+                "Import HTML"
             },
             can_import.then_some(SettingsMessage::ImportBookmarks),
             self.importing,
@@ -205,9 +204,9 @@ impl App {
         );
         let archive_import_button = settings_action_button(
             if self.importing {
-                "Importing…"
+                "Importing"
             } else {
-                "Import zip…"
+                "Import zip"
             },
             can_import.then_some(SettingsMessage::ImportArchive),
             self.importing,
@@ -220,49 +219,41 @@ impl App {
             t,
         );
         let change_button = settings_action_button(
-            "Change folder…",
+            "Change folder",
             Some(SettingsMessage::PickLibraryFolder),
             false,
             t,
         );
 
-        let folder_row = row![
-            text("Folder").size(14).font(bold()).color(t.text),
-            space::horizontal(),
-            row![open_button, change_button].spacing(8).align_y(Center),
-        ]
-        .spacing(12)
-        .align_y(Center)
-        .width(Length::Fill);
-
-        let browser_row = row![
-            text("Browser bookmarks")
-                .size(14)
-                .font(bold())
-                .color(t.text),
-            space::horizontal(),
-            import_button,
-        ]
-        .spacing(12)
-        .align_y(Center)
-        .width(Length::Fill);
-
-        let transfer_row = row![
-            text("Import/Export").size(14).font(bold()).color(t.text),
-            space::horizontal(),
-            row![archive_import_button, export_button]
-                .spacing(8)
-                .align_y(Center),
-        ]
-        .spacing(12)
-        .align_y(Center)
-        .width(Length::Fill);
+        let library_actions = ActionGrid::new([
+            (
+                text("Folder").size(14).font(bold()).color(t.text).boxed(),
+                vec![Some(open_button), Some(change_button)],
+            ),
+            (
+                text("Browser bookmarks")
+                    .size(14)
+                    .font(bold())
+                    .color(t.text)
+                    .boxed(),
+                vec![None, Some(import_button)],
+            ),
+            (
+                text("Import/Export")
+                    .size(14)
+                    .font(bold())
+                    .color(t.text)
+                    .boxed(),
+                vec![Some(archive_import_button), Some(export_button)],
+            ),
+        ])
+        .row_spacing(12.0)
+        .column_spacing(8.0)
+        .label_spacing(12.0);
 
         let mut library_body = column![
             text("Library").size(18).font(bold()).color(t.text),
-            folder_row,
-            browser_row,
-            transfer_row,
+            library_actions,
         ]
         .spacing(12)
         .width(Length::Fill);
@@ -673,6 +664,7 @@ fn settings_action_button<'a>(
     } else {
         text(label).size(13).font(bold()).color(color).boxed()
     };
+    let content = container(content).align_x(Center).align_y(Center).boxed();
     button(content)
         .on_press_maybe(message)
         .padding([9, 14])
