@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use iced::overlay::menu;
 use iced::widget::{
-    button, checkbox, container, pick_list, scrollable, slider, text_input, toggler,
+    button, checkbox, container, pick_list, scrollable, slider, text_editor, text_input, toggler,
 };
 use iced::{Border, Color, Shadow, Theme, Vector};
 
@@ -371,6 +371,62 @@ pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: tones.text_faint,
         value: tones.text,
         selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Multiline Notes field matching the regular form fields.
+pub fn text_area(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let tones = Tones::from_theme(theme);
+    let focused = matches!(status, text_editor::Status::Focused { .. });
+    let hovered = matches!(status, text_editor::Status::Hovered);
+
+    text_editor::Style {
+        background: tones.bg_field.into(),
+        border: Border {
+            color: if focused {
+                tones.accent
+            } else if hovered {
+                tones.border_strong
+            } else {
+                tones.border
+            },
+            width: if focused {
+                tokens::STROKE_FOCUS
+            } else {
+                tokens::STROKE_HAIRLINE
+            },
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
+        },
+        placeholder: tones.text_faint,
+        value: tones.text,
+        selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Borderless draft input embedded inside the tag pill field.
+pub fn bare_text_area(theme: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    let tones = Tones::from_theme(theme);
+    text_editor::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        placeholder: tones.text_faint,
+        value: tones.text,
+        selection: tones.accent.scale_alpha(0.35),
+    }
+}
+
+/// Field surface that holds selected tag pills and the draft input.
+pub fn tags_field(theme: &Theme) -> container::Style {
+    let tones = Tones::from_theme(theme);
+    container::Style {
+        background: Some(tones.bg_field.into()),
+        text_color: Some(tones.text),
+        border: Border {
+            color: tones.border,
+            width: tokens::STROKE_HAIRLINE,
+            radius: corner_radius(tokens::RADIUS_CONTROL).into(),
+        },
+        ..container::Style::default()
     }
 }
 

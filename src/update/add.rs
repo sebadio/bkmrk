@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use iced::Task;
-use iced::widget::{Id, operation};
+use iced::widget::{Id, operation, text_editor};
 use uuid::Uuid;
 
 use crate::core::bookmark::Kind;
@@ -11,7 +11,7 @@ use crate::core::classify;
 use crate::core::query::View;
 use crate::{
     AddForm, App, DuplicateWarning, Message, Notice, TAGS_INPUT_ID, URL_INPUT_ID,
-    apply_tag_suggestion, parse_tags, read_only_message,
+    commit_tags_draft, push_tag, read_only_message,
 };
 use crate::{loader, storage};
 
@@ -19,8 +19,11 @@ use crate::{loader, storage};
 pub(crate) enum AddFormMessage {
     UrlChanged(String),
     TitleChanged(String),
-    TagsChanged(String),
+    TagsEdited(text_editor::Action),
+    CommitTagDraft,
     AddTag(String),
+    RemoveTag(String),
+    NotesEdited(text_editor::Action),
     Open,
     OpenEdit(Uuid),
     Close,
@@ -52,21 +55,37 @@ impl App {
                 self.clear_notice_for_add_form();
                 Task::none()
             }
-            AddFormMessage::TagsChanged(value) => {
+            AddFormMessage::TagsEdited(action) => self.tags_edited(action),
+            AddFormMessage::CommitTagDraft => self.commit_tag_draft(true),
+            AddFormMessage::AddTag(tag) => {
+                let Some(form) = self.add_form.as_mut() else {
+                    return Task::none();
+                };
+                form.tag_draft = text_editor::Content::with_text("");
+                let changed = push_tag(&mut form.tags, &tag);
+                if changed {
+                    self.clear_notice_for_add_form();
+                }
+                operation::focus(Id::new(TAGS_INPUT_ID))
+            }
+            AddFormMessage::RemoveTag(tag) => {
+                let mut changed = false;
                 if let Some(form) = self.add_form.as_mut() {
-                    form.tags_input = value;
+                    let before = form.tags.len();
+                    form.tags.retain(|selected| selected != &tag);
+                    changed = form.tags.len() != before;
+                }
+                if changed {
+                    self.clear_notice_for_add_form();
+                }
+                operation::focus(Id::new(TAGS_INPUT_ID))
+            }
+            AddFormMessage::NotesEdited(action) => {
+                if let Some(form) = self.add_form.as_mut() {
+                    form.notes.perform(action);
                 }
                 self.clear_notice_for_add_form();
                 Task::none()
-            }
-            AddFormMessage::AddTag(tag) => {
-                if let Some(form) = self.add_form.as_mut() {
-                    form.tags_input = apply_tag_suggestion(&form.tags_input, &tag);
-                } else {
-                    return Task::none();
-                }
-                self.clear_notice_for_add_form();
-                operation::focus(Id::new(TAGS_INPUT_ID))
             }
             AddFormMessage::Open => {
                 if self.add_form.is_none() {
@@ -95,7 +114,8 @@ impl App {
                         bookmark.url.clone()
                     };
                     form.title_input = bookmark.title.clone();
-                    form.tags_input = bookmark.tags.join(", ");
+                    form.tags = bookmark.tags.clone();
+                    form.notes = text_editor::Content::with_text(&bookmark.notes);
                     form.favorite = bookmark.favorite;
                     self.add_form = Some(form);
                     self.search_open = false;
@@ -139,7 +159,81 @@ impl App {
         self.clear_notice_for_add_form();
     }
 
+    fn tags_edited(&mut self, action: text_editor::Action) -> Task<Message> {
+        use text_editor::Edit;
+
+        if matches!(action, text_editor::Action::Edit(Edit::Enter)) {
+            let has_draft = self
+                .add_form
+                .as_ref()
+                .is_some_and(|form| !form.tag_draft.text().trim().is_empty());
+            return if has_draft {
+                self.commit_tag_draft(true)
+            } else {
+                self.submit_modal()
+            };
+        }
+
+        let backspace_on_empty = matches!(
+            action,
+            text_editor::Action::Edit(Edit::Backspace | Edit::BackspaceWord | Edit::BackspaceLine)
+        ) && self
+            .add_form
+            .as_ref()
+            .is_some_and(|form| form.tag_draft.text().is_empty());
+        if backspace_on_empty {
+            let changed = self
+                .add_form
+                .as_mut()
+                .is_some_and(|form| form.tags.pop().is_some());
+            if changed {
+                self.clear_notice_for_add_form();
+            }
+            return operation::focus(Id::new(TAGS_INPUT_ID));
+        }
+
+        let mut changed = false;
+        if let Some(form) = self.add_form.as_mut() {
+            form.tag_draft.perform(action);
+            let text = form.tag_draft.text();
+            if text.contains(',') {
+                changed = commit_tags_draft(&mut form.tags, &text);
+                form.tag_draft = text_editor::Content::with_text("");
+            }
+        }
+        if changed {
+            self.clear_notice_for_add_form();
+        }
+        Task::none()
+    }
+
+    fn commit_tag_draft(&mut self, refocus: bool) -> Task<Message> {
+        let mut changed = false;
+        if let Some(form) = self.add_form.as_mut() {
+            let draft = form.tag_draft.text();
+            if !draft.is_empty() {
+                changed = commit_tags_draft(&mut form.tags, &draft);
+                form.tag_draft = text_editor::Content::with_text("");
+            }
+        }
+        if changed {
+            self.clear_notice_for_add_form();
+        }
+        if refocus {
+            operation::focus(Id::new(TAGS_INPUT_ID))
+        } else {
+            Task::none()
+        }
+    }
+
     fn submit_modal(&mut self) -> Task<Message> {
+        if let Some(form) = self.add_form.as_mut() {
+            let draft = form.tag_draft.text();
+            if !draft.is_empty() {
+                commit_tags_draft(&mut form.tags, &draft);
+                form.tag_draft = text_editor::Content::with_text("");
+            }
+        }
         let Some(form) = self.add_form.as_ref() else {
             return Task::none();
         };
@@ -151,7 +245,8 @@ impl App {
         }
 
         let title = form.title_input.trim().to_string();
-        let tags = parse_tags(&form.tags_input);
+        let tags = form.tags.clone();
+        let notes = form.notes.text();
         let favorite = form.favorite;
         let editing = form.editing;
         let image = form.image.clone();
@@ -168,6 +263,7 @@ impl App {
                 EditInput {
                     title,
                     tags,
+                    notes,
                     favorite,
                     modal_image: image,
                     url_input,
@@ -201,6 +297,7 @@ impl App {
             self.library.set_title(id, &title);
         }
         self.library.set_tags(id, tags);
+        self.library.set_notes(id, &notes);
         self.library.set_favorite(id, favorite);
 
         let (_, starter_note) = self.trash_starter_bookmarks();
@@ -228,6 +325,7 @@ impl App {
         let EditInput {
             title,
             tags,
+            notes,
             favorite,
             modal_image,
             url_input,
@@ -299,6 +397,7 @@ impl App {
             self.library.set_title(id, &title);
         }
         self.library.set_tags(id, tags);
+        self.library.set_notes(id, &notes);
         self.library.set_favorite(id, favorite);
         tracing::info!(
             bookmark = %id,
@@ -436,6 +535,7 @@ impl App {
 struct EditInput {
     title: String,
     tags: Vec<String>,
+    notes: String,
     favorite: bool,
     modal_image: Option<PathBuf>,
     url_input: String,

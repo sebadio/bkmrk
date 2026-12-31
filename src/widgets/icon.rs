@@ -40,8 +40,9 @@ pub enum Icon {
     SearchX,
     Eye,
     Pencil,
+    StickyNote,
     RotateCcw,
-    GripVertical,
+    Grip,
     ChevronDown,
     ChevronRight,
 }
@@ -92,8 +93,9 @@ pub(crate) fn icon<M: 'static>(kind: Icon, size: f32, color: Color) -> Element<'
         Icon::SearchX => lucide::search_x::<Theme>(),
         Icon::Eye => lucide::eye::<Theme>(),
         Icon::Pencil => lucide::pencil::<Theme>(),
+        Icon::StickyNote => lucide::sticky_note::<Theme>(),
         Icon::RotateCcw => lucide::rotate_ccw::<Theme>(),
-        Icon::GripVertical => lucide::grip_vertical::<Theme>(),
+        Icon::Grip => lucide::grip::<Theme>(),
         Icon::ChevronDown => lucide::chevron_down::<Theme>(),
         Icon::ChevronRight => lucide::chevron_right::<Theme>(),
     };

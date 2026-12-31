@@ -3132,6 +3132,7 @@ mod tests {
             kind: Kind::Image,
             title: String::from("Photo"),
             description: String::new(),
+            notes: String::new(),
             site: String::from("Local file"),
             author: None,
             handle: None,
@@ -3184,6 +3185,7 @@ mod tests {
             kind: Kind::Link,
             title: String::from("Photo"),
             description: String::new(),
+            notes: String::new(),
             site: String::from("Example"),
             author: None,
             handle: None,
@@ -3252,6 +3254,7 @@ mod tests {
             kind: Kind::Image,
             title: String::from("Photo"),
             description: String::new(),
+            notes: String::new(),
             site: String::from("Local file"),
             author: None,
             handle: None,
@@ -4065,5 +4068,65 @@ mod tests {
         let error = save_imported_bookmarks(&paths.library, &[third.clone(), first]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert!(!item_path(&paths.library, third.id).exists());
+    }
+
+    #[test]
+    fn notes_round_trip_and_older_records_default_to_empty() {
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(paths.library.join("items")).unwrap();
+        let legacy_id = Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "schema_version": 2,
+            "id": legacy_id,
+            "url": "https://example.com/legacy",
+            "kind": "link",
+            "title": "Legacy",
+            "description": "Old description",
+            "site": "Example",
+            "created_at": "2026-01-01T00:00:00.000Z"
+        });
+        fs::write(
+            item_path(&paths.library, legacy_id),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let (mut library, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        let loaded = library.find(legacy_id).unwrap().clone();
+        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.notes, "");
+        assert!(!loaded.is_read_only());
+
+        let notes = "First line\nSecond line with details";
+        assert!(library.set_notes(legacy_id, notes));
+        let saved = library.find(legacy_id).unwrap().clone();
+        save_bookmark(&paths.library, &saved).unwrap();
+
+        let raw: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(item_path(&paths.library, legacy_id)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["notes"], notes);
+
+        let (reloaded, note) = load_or_seed(&paths);
+        assert!(note.is_none());
+        assert_eq!(reloaded.find(legacy_id).unwrap().notes, notes);
+
+        let read_only_id = library.add_url("https://example.com/future").unwrap().id;
+        library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == read_only_id)
+            .unwrap()
+            .schema_version = CURRENT_SCHEMA_VERSION + 1;
+        library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == read_only_id)
+            .unwrap()
+            .notes = String::from("Keep this note");
+        assert!(!library.set_notes(read_only_id, "Changed"));
+        assert_eq!(library.find(read_only_id).unwrap().notes, "Keep this note");
     }
 }

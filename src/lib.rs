@@ -26,6 +26,7 @@ use std::time::{Duration as StdDuration, Instant};
 use iced::font::{self, Font};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::image::Handle;
+use iced::widget::text_editor;
 use iced::{Animation, Element, Point, Size, Subscription, Task, Theme, time, window};
 use iced_fonts::LUCIDE_FONT_BYTES;
 use tokio::sync::Semaphore;
@@ -35,7 +36,7 @@ use uuid::Uuid;
 
 use crate::core::bookmark::{Bookmark, CURRENT_SCHEMA_VERSION, PreviewData, is_restricted_tag};
 use crate::core::query::{self, Sort, View};
-use crate::core::store::{ImportSummary, Library};
+use crate::core::store::{ImportSummary, Library, MAX_TAGS, normalize_tag};
 use crate::storage::{ArchiveImportSummary, LogLevel, Settings};
 use crate::update::{
     AddFormMessage, ImportMessage, LibrarySwitchMessage, SearchMessage, SettingsMessage,
@@ -53,6 +54,7 @@ pub(crate) const RESTRICTED_REVEAL_DURATION: StdDuration = StdDuration::from_mil
 pub(crate) const URL_INPUT_ID: &str = "bkmrk-url-input";
 pub(crate) const TAGS_INPUT_ID: &str = "bkmrk-tags-input";
 pub(crate) const SEARCH_INPUT_ID: &str = "bkmrk-search-input";
+pub(crate) const NOTES_INPUT_ID: &str = "bkmrk-notes-input";
 /// Maximum number of image/preview tasks allowed to run at once.
 pub(crate) const ENRICH_CONCURRENCY: usize = 6;
 /// Byte budget for decoded image handles kept offscreen for instant reuse.
@@ -239,7 +241,9 @@ pub(crate) struct AddForm {
     pub(crate) editing: Option<Uuid>,
     pub(crate) url_input: String,
     pub(crate) title_input: String,
-    pub(crate) tags_input: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) tag_draft: text_editor::Content,
+    pub(crate) notes: text_editor::Content,
     pub(crate) favorite: bool,
     pub(crate) image: Option<PathBuf>,
     pub(crate) duplicate: Option<DuplicateWarning>,
@@ -252,7 +256,9 @@ impl AddForm {
             editing: None,
             url_input: String::new(),
             title_input: String::new(),
-            tags_input: String::new(),
+            tags: Vec::new(),
+            tag_draft: text_editor::Content::new(),
+            notes: text_editor::Content::new(),
             favorite: false,
             image: None,
             duplicate: None,
@@ -764,49 +770,46 @@ pub(crate) fn read_only_message(bookmark: &Bookmark) -> String {
     )
 }
 
-pub(crate) fn parse_tags(input: &str) -> Vec<String> {
-    input
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Add a normalized tag to a form's selected tags, enforcing the shared
+/// eight-tag limit and deduplicating case-insensitively.
+pub(crate) fn push_tag(tags: &mut Vec<String>, raw: &str) -> bool {
+    let tag = normalize_tag(raw);
+    if tag.is_empty() || tags.len() >= MAX_TAGS || tags.iter().any(|existing| existing == &tag) {
+        return false;
+    }
+    tags.push(tag);
+    true
 }
 
-/// Normalize a tag the same way `Library::set_tags` does before comparing it.
-fn normalize_tag_for_match(tag: &str) -> String {
-    tag.trim()
-        .trim_start_matches('#')
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// The text after the last comma is the tag currently being typed.
-pub(crate) fn active_tag_fragment(input: &str) -> &str {
-    input.rsplit(',').next().unwrap_or("").trim()
+/// Commit every comma-separated piece of a tag draft, returning whether any
+/// new tag was added. Used for pasted lists and for the draft field itself.
+pub(crate) fn commit_tags_draft(tags: &mut Vec<String>, draft: &str) -> bool {
+    let mut changed = false;
+    for part in draft.split(',') {
+        changed |= push_tag(tags, part);
+    }
+    changed
 }
 
 /// Rank tag suggestions from built-in defaults and existing library tags.
 ///
-/// Tags already present in the comma-separated input are omitted. When the
-/// active fragment is non-empty, only suggestions containing it are returned.
+/// Selected tags and tags no longer matching the current draft are omitted.
 pub(crate) fn tag_suggestions(
-    input: &str,
+    draft: &str,
+    selected: &[String],
     existing: &[(String, usize)],
     limit: usize,
 ) -> Vec<String> {
-    if limit == 0 {
+    if limit == 0 || selected.len() >= MAX_TAGS {
         return Vec::new();
     }
 
-    let selected: Vec<String> = parse_tags(input)
+    let selected: Vec<String> = selected
         .iter()
-        .map(|tag| normalize_tag_for_match(tag))
+        .map(|tag| normalize_tag(tag))
         .filter(|tag| !tag.is_empty())
         .collect();
-    let fragment = normalize_tag_for_match(active_tag_fragment(input));
+    let fragment = normalize_tag(draft);
     let mut seen: Vec<String> = Vec::new();
     let mut suggestions: Vec<String> = Vec::new();
 
@@ -816,7 +819,7 @@ pub(crate) fn tag_suggestions(
         .chain(existing.iter().map(|(tag, _)| tag.clone()));
 
     for candidate in candidates {
-        let normalized = normalize_tag_for_match(&candidate);
+        let normalized = normalize_tag(&candidate);
         if normalized.is_empty()
             || selected.iter().any(|tag| tag == &normalized)
             || seen.iter().any(|tag| tag == &normalized)
@@ -826,48 +829,14 @@ pub(crate) fn tag_suggestions(
         if !fragment.is_empty() && !normalized.contains(&fragment) {
             continue;
         }
-        seen.push(normalized);
-        suggestions.push(candidate);
+        seen.push(normalized.clone());
+        suggestions.push(normalized);
         if suggestions.len() >= limit {
             break;
         }
     }
 
     suggestions
-}
-
-/// Replace the active tag fragment with a suggestion, deduplicate existing
-/// tags, and leave a trailing separator ready for the next tag.
-pub(crate) fn apply_tag_suggestion(input: &str, suggestion: &str) -> String {
-    let mut parts: Vec<&str> = input.split(',').collect();
-    parts.pop();
-    let mut tags: Vec<String> = Vec::new();
-    for tag in parts {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            continue;
-        }
-        let normalized = normalize_tag_for_match(tag);
-        if normalized.is_empty()
-            || tags
-                .iter()
-                .any(|existing| normalize_tag_for_match(existing) == normalized)
-        {
-            continue;
-        }
-        tags.push(tag.to_string());
-    }
-
-    let normalized_suggestion = normalize_tag_for_match(suggestion);
-    if !normalized_suggestion.is_empty()
-        && !tags
-            .iter()
-            .any(|existing| normalize_tag_for_match(existing) == normalized_suggestion)
-    {
-        tags.push(suggestion.to_string());
-    }
-
-    format!("{}, ", tags.join(", "))
 }
 
 pub(crate) fn has_restricted_tag(tags: &[String]) -> bool {
@@ -907,15 +876,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tags_are_split_on_commas_and_trimmed() {
-        assert_eq!(
-            parse_tags(" design, reading ,, #rust "),
-            vec![
-                String::from("design"),
-                String::from("reading"),
-                String::from("#rust")
-            ]
-        );
+    fn tags_commit_with_normalization_deduplication_and_limit() {
+        let mut tags = Vec::new();
+        assert!(commit_tags_draft(
+            &mut tags,
+            " #Design , design, Web Dev, +18 ,, "
+        ));
+        assert_eq!(tags, vec!["design", "web-dev", "+18"]);
+        assert!(!commit_tags_draft(&mut tags, "Design, WEB DEV"));
+        for index in 0..MAX_TAGS + 2 {
+            commit_tags_draft(&mut tags, &format!("tag-{index}"));
+        }
+        assert_eq!(tags.len(), MAX_TAGS);
+        assert_eq!(tags[3], "tag-0");
+        assert_eq!(tags[MAX_TAGS - 1], "tag-4");
     }
 
     #[test]
@@ -941,9 +915,10 @@ mod tests {
             (String::from("reading"), 3),
             (String::from("web-dev"), 1),
         ];
+        let none: Vec<String> = Vec::new();
 
         assert_eq!(
-            tag_suggestions("", &existing, TAG_SUGGESTION_LIMIT),
+            tag_suggestions("", &none, &existing, TAG_SUGGESTION_LIMIT),
             vec![
                 String::from("+18"),
                 String::from("design"),
@@ -952,15 +927,20 @@ mod tests {
             ]
         );
         assert_eq!(
-            tag_suggestions("des", &existing, TAG_SUGGESTION_LIMIT),
+            tag_suggestions("des", &none, &existing, TAG_SUGGESTION_LIMIT),
             vec![String::from("design")]
         );
         assert_eq!(
-            tag_suggestions("design, re", &existing, TAG_SUGGESTION_LIMIT),
-            vec![String::from("reading")]
+            tag_suggestions("#De", &none, &existing, TAG_SUGGESTION_LIMIT),
+            vec![String::from("design"), String::from("web-dev")]
         );
         assert_eq!(
-            tag_suggestions("#Design, ", &existing, TAG_SUGGESTION_LIMIT),
+            tag_suggestions(
+                "",
+                &[String::from("#Design")],
+                &existing,
+                TAG_SUGGESTION_LIMIT
+            ),
             vec![
                 String::from("+18"),
                 String::from("reading"),
@@ -968,36 +948,19 @@ mod tests {
             ]
         );
         assert_eq!(
-            tag_suggestions("", &existing, 2),
+            tag_suggestions("", &none, &existing, 2),
             vec![String::from("+18"), String::from("design")]
         );
         assert_eq!(
-            tag_suggestions("+18, ", &existing, TAG_SUGGESTION_LIMIT),
+            tag_suggestions("", &[String::from("+18")], &existing, TAG_SUGGESTION_LIMIT),
             vec![
                 String::from("design"),
                 String::from("reading"),
                 String::from("web-dev"),
             ]
         );
-    }
-
-    #[test]
-    fn tag_suggestions_update_the_active_fragment_and_dedupe() {
-        assert_eq!(apply_tag_suggestion("", "design"), "design, ");
-        assert_eq!(apply_tag_suggestion("de", "design"), "design, ");
-        assert_eq!(
-            apply_tag_suggestion("design, ", "reading"),
-            "design, reading, "
-        );
-        assert_eq!(
-            apply_tag_suggestion("design, re", "reading"),
-            "design, reading, "
-        );
-        assert_eq!(
-            apply_tag_suggestion("design, design, ", "design"),
-            "design, "
-        );
-        assert_eq!(apply_tag_suggestion("  ,  ", "+18"), "+18, ");
+        let full: Vec<String> = (0..MAX_TAGS).map(|index| format!("t{index}")).collect();
+        assert!(tag_suggestions("", &full, &existing, TAG_SUGGESTION_LIMIT).is_empty());
     }
 
     #[test]
@@ -1553,7 +1516,7 @@ mod tests {
         form.editing = Some(id);
         form.url_input = bookmark.url.clone();
         form.title_input = String::from("My own title");
-        form.tags_input = String::from("video");
+        form.tags = vec![String::from("video")];
         form.favorite = true;
         app.add_form = Some(form);
         let _ = app.dispatch(Message::AddForm(AddFormMessage::RefreshPreview));
@@ -2107,7 +2070,7 @@ mod tests {
         edit.editing = Some(id);
         edit.url_input = existing.url.clone();
         edit.title_input = String::from("Edited title");
-        edit.tags_input = existing.tags.join(", ");
+        edit.tags = existing.tags.clone();
         edit.favorite = existing.favorite;
         app.add_form = Some(edit);
         let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
@@ -2166,5 +2129,255 @@ mod tests {
         ]));
         assert!(!has_restricted_tag(&[String::from("design")]));
         assert!(!has_restricted_tag(&[]));
+    }
+
+    #[test]
+    fn tag_pill_editor_commits_adds_removes_and_submits_notes() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let mut form = AddForm::new();
+        form.url_input = String::from("https://example.com/pills");
+        app.add_form = Some(form);
+
+        for character in "Design".chars() {
+            let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+                text_editor::Action::Edit(text_editor::Edit::Insert(character)),
+            )));
+        }
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+            text_editor::Action::Edit(text_editor::Edit::Enter),
+        )));
+        let form = app.add_form.as_ref().unwrap();
+        assert_eq!(form.tags, vec!["design"]);
+        assert!(form.tag_draft.text().is_empty());
+        assert!(app.add_form.is_some(), "non-empty draft only commits a tag");
+
+        app.add_form.as_mut().unwrap().tag_draft =
+            text_editor::Content::with_text("Web Dev, reading");
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::CommitTagDraft));
+        assert_eq!(
+            app.add_form.as_ref().unwrap().tags,
+            vec!["design", "web-dev", "reading"]
+        );
+
+        app.add_form.as_mut().unwrap().tag_draft = text_editor::Content::with_text("de");
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::AddTag(String::from(
+            "design",
+        ))));
+        let form = app.add_form.as_ref().unwrap();
+        assert_eq!(form.tags, vec!["design", "web-dev", "reading"]);
+        assert!(form.tag_draft.text().is_empty());
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::AddTag(String::from(
+            "#Video",
+        ))));
+        assert_eq!(
+            app.add_form.as_ref().unwrap().tags,
+            vec!["design", "web-dev", "reading", "video"]
+        );
+        for index in 0..MAX_TAGS + 2 {
+            let _ = app.dispatch(Message::AddForm(AddFormMessage::AddTag(format!(
+                "extra-{index}"
+            ))));
+        }
+        assert_eq!(app.add_form.as_ref().unwrap().tags.len(), MAX_TAGS);
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::RemoveTag(String::from(
+            "web-dev",
+        ))));
+        assert!(
+            !app.add_form
+                .as_ref()
+                .unwrap()
+                .tags
+                .contains(&String::from("web-dev"))
+        );
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+            text_editor::Action::Edit(text_editor::Edit::Backspace),
+        )));
+        assert_eq!(app.add_form.as_ref().unwrap().tags.len(), MAX_TAGS - 2);
+
+        app.add_form.as_mut().unwrap().tag_draft = text_editor::Content::with_text("abc");
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+            text_editor::Action::Move(text_editor::Motion::DocumentEnd),
+        )));
+        let before = app.add_form.as_ref().unwrap().tags.clone();
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+            text_editor::Action::Edit(text_editor::Edit::Backspace),
+        )));
+        let form = app.add_form.as_ref().unwrap();
+        assert_eq!(form.tag_draft.text(), "ab");
+        assert_eq!(form.tags, before);
+
+        app.add_form.as_mut().unwrap().tag_draft = text_editor::Content::new();
+        app.add_form.as_mut().unwrap().notes =
+            text_editor::Content::with_text("Line one\nLine two");
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::TagsEdited(
+            text_editor::Action::Edit(text_editor::Edit::Enter),
+        )));
+        assert!(app.add_form.is_none(), "Enter on an empty draft submits");
+        let saved = app
+            .library
+            .bookmarks
+            .iter()
+            .find(|bookmark| bookmark.url == "https://example.com/pills")
+            .expect("saved bookmark");
+        assert_eq!(saved.notes, "Line one\nLine two");
+        assert_eq!(saved.tags, before);
+    }
+
+    #[test]
+    fn edit_modal_round_trips_tags_and_notes_and_blocks_read_only_items() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app.library.add_url("https://example.com/editable").unwrap();
+        let id = bookmark.id;
+        app.library.set_tags(id, vec![String::from("old")]);
+        app.library.set_notes(id, "Existing\nnote");
+        app.library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == id)
+            .unwrap()
+            .extra
+            .insert(String::from("future"), serde_json::json!({"keep": true}));
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::OpenEdit(id)));
+        let form = app.add_form.as_ref().unwrap();
+        assert_eq!(form.tags, vec!["old"]);
+        assert_eq!(form.notes.text(), "Existing\nnote");
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::RemoveTag(String::from(
+            "old",
+        ))));
+        app.add_form.as_mut().unwrap().tag_draft = text_editor::Content::with_text("New Tag");
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::CommitTagDraft));
+        assert_eq!(app.add_form.as_ref().unwrap().tags, vec!["new-tag"]);
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::NotesEdited(
+            text_editor::Action::SelectAll,
+        )));
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::NotesEdited(
+            text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(String::from(
+                "Updated\nnotes",
+            )))),
+        )));
+        assert_eq!(
+            app.add_form.as_ref().unwrap().notes.text(),
+            "Updated\nnotes"
+        );
+
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::Submit));
+        assert!(app.add_form.is_none());
+        let saved = app.library.find(id).unwrap();
+        assert_eq!(saved.tags, vec!["new-tag"]);
+        assert_eq!(saved.notes, "Updated\nnotes");
+        assert_eq!(
+            saved.extra.get("future"),
+            Some(&serde_json::json!({"keep": true}))
+        );
+
+        let read_only_id = app
+            .library
+            .add_url("https://example.com/future")
+            .unwrap()
+            .id;
+        app.library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == read_only_id)
+            .unwrap()
+            .schema_version = CURRENT_SCHEMA_VERSION + 1;
+        let _ = app.dispatch(Message::AddForm(AddFormMessage::OpenEdit(read_only_id)));
+        assert!(app.add_form.is_none());
+        assert!(matches!(app.notice, Some(Notice::Sidebar(_))));
+        assert_eq!(app.library.find(read_only_id).unwrap().notes, "");
+    }
+
+    #[test]
+    fn search_suggestions_apply_partial_tokens_and_keep_restricted_override() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let quiet = app.library.add_url("https://example.com/quiet").unwrap();
+        app.library.set_title(quiet.id, "Quiet Software");
+        app.library.set_tags(quiet.id, vec![String::from("design")]);
+        app.library
+            .set_notes(quiet.id, "Chapter notes about design");
+        let restricted = app
+            .library
+            .add_url("https://example.com/restricted")
+            .unwrap();
+        app.library.set_tags(
+            restricted.id,
+            vec![String::from("+18"), String::from("design")],
+        );
+        app.settings.hide_restricted_in_all = true;
+        app.invalidate_visible();
+        app.sync_visible();
+        assert_eq!(app.visible_ids, vec![quiet.id]);
+
+        let suggestions = crate::core::query::search_suggestions(
+            &app.library.bookmarks,
+            &app.view,
+            "",
+            app.settings.hide_restricted_in_all,
+            8,
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.value == "notes:chapter")
+        );
+        assert!(
+            !suggestions
+                .iter()
+                .any(|suggestion| suggestion.value == "#+18")
+        );
+
+        let _ = app.dispatch(Message::Search(SearchMessage::Changed(String::from(
+            "quiet tag:de",
+        ))));
+        let _ = app.dispatch(Message::Search(SearchMessage::ApplySuggestion(
+            String::from("tag:design"),
+        )));
+        assert_eq!(app.search, "quiet tag:design");
+        assert!(!app.search_open);
+        assert_eq!(app.visible_ids, vec![quiet.id]);
+
+        let _ = app.dispatch(Message::Search(SearchMessage::Changed(String::from("+18"))));
+        assert_eq!(app.visible_ids.len(), 1);
+        assert_eq!(app.visible_ids[0], restricted.id);
+    }
+
+    #[test]
+    fn views_build_with_notes_tag_pills_and_overflowing_modal_content() {
+        let (mut app, _startup_task) = App::new();
+        app.loading = false;
+        app.library = Library::new();
+        let bookmark = app
+            .library
+            .add_url("https://example.com/view-notes")
+            .unwrap();
+        app.library
+            .set_notes(bookmark.id, "A private note\nwith two lines");
+        app.library.set_tags(
+            bookmark.id,
+            (0..MAX_TAGS).map(|index| format!("tag-{index}")).collect(),
+        );
+        app.invalidate_visible();
+        app.sync_visible();
+
+        let mut form = AddForm::new();
+        form.tags = bookmark.tags.clone();
+        form.tag_draft = text_editor::Content::with_text("dra");
+        form.notes = text_editor::Content::with_text("Line one\nLine two");
+        app.add_form = Some(form);
+        let _ = app.view();
+
+        app.add_form = None;
+        let _ = app.view();
     }
 }

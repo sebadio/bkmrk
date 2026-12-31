@@ -222,3 +222,36 @@ Browser bookmark HTML is handled through a separate Netscape-format import.
 - [ ] Update README for schema versioning, read-only newer items, trash location, automatic preview setting, refresh preview, duplicate warnings, virtualization, CLI, library export, and browser bookmark import.
 - [ ] Run `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build`.
 - [ ] Leave all changes uncommitted.
+
+## 18. Bookmark notes, tag pills, and smarter search
+
+### 18.1 Bookmark notes and schema v3
+
+- [x] Add a `notes: String` field to `Bookmark` with an empty-string default for older records.
+- [x] Bump `CURRENT_SCHEMA_VERSION` from `2` to `3`; older writable records load normally, while newer schema records remain read-only and untouched.
+- [x] Preserve unknown top-level JSON fields and existing schema/conflict behavior; notes follow the newer-content winner in deterministic conflict merges.
+- [x] Add a multiline **Notes** input to the Add/Edit bookmark modal, load existing notes in edit mode, and save notes only for writable bookmarks.
+- [x] Avoid timestamp churn when notes are unchanged, and block notes edits on read-only newer-schema items.
+- [x] Make notes searchable alongside titles, descriptions, tags, and other metadata, including exact phrases.
+- [x] Decide whether notes are shown on cards or only in Add/Edit and search results.
+- [x] Add core/storage/UI tests for schema migration, serialization round-trips, conflict merging, read-only protection, persistence, and note search matching.
+- [x] Document the schema bump and notes field in `README.md`.
+
+### 18.2 Tag pills and tag entry
+
+- [x] Replace the comma-separated visual Tags input with a pill editor: selected tags render as removable pills inside the field, and the typed draft tag is the only plain text.
+- [x] Commit draft tags through keyboard actions (Enter/Tab/comma/blur as appropriate) without showing commas to the user; preserve the existing normalization rules (`#` stripping, lowercasing, whitespace-to-hyphen, deduplication, and the eight-tag limit).
+- [x] Clicking an outside suggestion adds it as a pill; suggestions filter by the current draft tag and omit already-selected tags.
+- [x] Provide an explicit way to remove a pill (e.g. click its X and/or Backspace on an empty draft) and handle focus/overflow cleanly.
+- [x] Apply the same pill layout to existing tags in Edit mode and keep tag state in the form model rather than serialized comma strings.
+- [x] Add update/widget tests for typing, committing, clicking suggestions, removing, deduplicating, editing existing bookmarks, and submitting.
+- [x] Document the non-comma tag entry behavior in `README.md`.
+
+### 18.3 Smarter search and recommendations
+
+- [x] Replace the fixed search examples with context-aware suggestions based on the current query, active view, library tags, sites, kinds, and favorites.
+- [x] Add quote/operator guidance and suggestions that show what a filter will match; allow applying partial suggestions without losing the current query.
+- [x] Expand structured filtering to support notes and improve tag/site/kind/favorite matching while keeping deterministic AND semantics in `bkmrk-core`.
+- [x] Keep restricted-content hiding and the explicit `+18`/`18+` search override working correctly.
+- [x] Add core query tests and UI/update tests for dynamic recommendations, operator parsing, partial suggestions, and filtering.
+- [x] Update the README search syntax and examples.

@@ -12,13 +12,7 @@ use crate::{
     App, CONTROL_HEIGHT, DROPDOWN_WIDTH, FIELD_LINE_HEIGHT, FIELD_TEXT_SIZE, Message,
     SEARCH_INPUT_ID, bold,
 };
-const SEARCH_SUGGESTIONS: [(&str, &str); 5] = [
-    ("tag:design", "Filter by tag"),
-    ("site:x.com", "Filter by website"),
-    ("type:manga", "Filter by kind"),
-    ("is:favorite", "Only favorites"),
-    ("\"exact phrase\"", "Match words in order"),
-];
+const SEARCH_SUGGESTION_LIMIT: usize = 8;
 
 impl App {
     pub(crate) fn toolbar(&self) -> Element<'_, Message> {
@@ -41,7 +35,7 @@ impl App {
                 press_to_open(
                     row![
                         icon(Icon::Search, 16.0, t.text_muted),
-                        text_input("Search title, tag, site…", &self.search)
+                        text_input("Search title, notes, tag, site…", &self.search)
                             .id(Id::new(SEARCH_INPUT_ID))
                             .on_input(|value| Message::Search(
                                 crate::update::SearchMessage::Changed(value)
@@ -132,20 +126,28 @@ impl App {
         .padding(pad(0.0, 16.0, 0.0, 16.0))
         .width(Length::Fill);
 
+        let suggestions = crate::core::query::search_suggestions(
+            &self.library.bookmarks,
+            &self.view,
+            &self.search,
+            self.settings.hide_restricted_in_all,
+            SEARCH_SUGGESTION_LIMIT,
+        );
         let mut rows = column![header.boxed()].width(Length::Fill);
-        for (example, explanation) in SEARCH_SUGGESTIONS {
+        for suggestion in suggestions {
+            let crate::core::query::SearchSuggestion { value, detail } = suggestion;
             rows = rows.push(
                 button(button_content(
                     row![
-                        text(example).size(14).font(bold()).color(t.accent),
+                        text(value.clone()).size(14).font(bold()).color(t.accent),
                         space::horizontal(),
-                        text(explanation).size(14).color(t.text_muted),
+                        text(detail).size(14).color(t.text_muted),
                     ]
                     .align_y(Center)
                     .width(Length::Fill),
                     CONTROL_HEIGHT,
                 ))
-                .on_press(SearchMessage::ApplySuggestion(example))
+                .on_press(SearchMessage::ApplySuggestion(value))
                 .width(Length::Fill)
                 .height(CONTROL_HEIGHT)
                 .padding([0, 16])
@@ -153,6 +155,18 @@ impl App {
                 .boxed(),
             );
         }
+        rows = rows.push(
+            container(
+                text("Use \"quotes\" for exact phrases, - to exclude, and notes: or has:notes for notes.")
+                    .size(11)
+                    .line_height(1.35)
+                    .color(t.text_faint)
+                    .width(Length::Fill),
+            )
+            .padding(pad(8.0, 16.0, 4.0, 16.0))
+            .width(Length::Fill)
+            .boxed(),
+        );
 
         container(rows)
             .width(DROPDOWN_WIDTH)

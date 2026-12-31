@@ -83,6 +83,7 @@ impl Hash for CardDependency {
         bookmark.kind.hash(state);
         bookmark.title.hash(state);
         bookmark.description.hash(state);
+        bookmark.notes.hash(state);
         bookmark.site.hash(state);
         bookmark.author.hash(state);
         bookmark.handle.hash(state);
@@ -969,8 +970,22 @@ impl CardDependency {
         .padding([6, 11])
         .style(style::card_open_button(bookmark.kind));
 
+        let notes_item: Option<Element<'static, Message>> = (!bookmark.notes.trim().is_empty())
+            .then(|| {
+                tooltip(
+                    container(icon(Icon::StickyNote, 16.0, t.text_muted)).padding([4, 8]),
+                    notes_tooltip(&bookmark.notes, t),
+                )
+                .position(TooltipPosition::Top)
+                .gap(6)
+                .boxed()
+            });
+
         let mut footer = row![].spacing(4).align_y(Center);
         footer = footer.push(star_item).push(edit_item).push(delete_item);
+        if let Some(notes_item) = notes_item {
+            footer = footer.push(notes_item);
+        }
         if bookmark.kind == Kind::Tweet {
             let stats = self
                 .tweet_stats()
@@ -996,7 +1011,7 @@ impl CardDependency {
 
     fn drag_handle(&self, overlay: bool) -> Element<'static, Message> {
         let t = self.tones;
-        let grip = container(icon(Icon::GripVertical, 16.0, t.text_muted)).padding([4, 6]);
+        let grip = container(icon(Icon::Grip, 16.0, t.text_muted)).padding([4, 6]);
         let grip: Element<'static, Message> = if overlay {
             grip.style(style::pill(t.bg.scale_alpha(0.82))).boxed()
         } else {
@@ -1047,6 +1062,20 @@ impl CardDependency {
         }
         found.then(|| items.boxed())
     }
+}
+
+fn notes_tooltip(notes: &str, t: style::Tones) -> Element<'static, Message> {
+    container(
+        text(shorten(notes.trim(), 600))
+            .size(11)
+            .line_height(1.35)
+            .color(t.text_soft)
+            .width(Length::Fixed(260.0))
+            .wrapping(Wrapping::WordOrGlyph),
+    )
+    .padding([7, 10])
+    .style(style::tooltip)
+    .boxed()
 }
 
 fn divider(kind: Kind) -> Element<'static, Message> {

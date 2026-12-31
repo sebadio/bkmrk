@@ -10,7 +10,7 @@ pub(crate) enum SearchMessage {
     Changed(String),
     Focused,
     Close,
-    ApplySuggestion(&'static str),
+    ApplySuggestion(String),
     Clear,
 }
 
@@ -38,7 +38,8 @@ impl App {
             }
             SearchMessage::ApplySuggestion(suggestion) => {
                 self.clear_drag();
-                self.search = suggestion.to_string();
+                self.search =
+                    crate::core::query::apply_search_suggestion(&self.search, &suggestion);
                 self.search_open = false;
                 self.clear_notice_for_add_form();
                 self.invalidate_visible();

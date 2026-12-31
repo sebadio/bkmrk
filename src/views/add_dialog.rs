@@ -1,8 +1,10 @@
 //! Add/Edit bookmark modal.
 
-use iced::widget::text::LineHeight;
+use iced::keyboard::{Key, key::Named};
+use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
-    Id, button, checkbox, column, container, mouse_area, opaque, row, space, text, text_input,
+    Id, button, checkbox, column, container, mouse_area, opaque, row, scrollable, space, text,
+    text_editor, text_input,
 };
 use iced::{Center, Element, Length, Pixels, Widget};
 
@@ -13,7 +15,8 @@ use crate::views::{button_content, pad};
 use crate::widgets::{Icon, icon};
 use crate::{
     App, CONTROL_HEIGHT, FIELD_LINE_HEIGHT, FIELD_PADDING_Y, FIELD_TEXT_SIZE, MODAL_WIDTH,
-    TAG_SUGGESTION_LIMIT, TAGS_INPUT_ID, URL_INPUT_ID, bold, shorten, tag_suggestions,
+    NOTES_INPUT_ID, TAG_SUGGESTION_LIMIT, TAGS_INPUT_ID, URL_INPUT_ID, bold, shorten,
+    tag_suggestions,
 };
 
 impl App {
@@ -104,13 +107,13 @@ impl App {
                 .align_y(Center),
             )
             .width(Length::Fill)
-            .height(80.0)
+            .height(72.0)
             .align_x(Center)
             .align_y(Center),
         )
         .on_press(AddFormMessage::PickImageFile)
         .width(Length::Fill)
-        .height(80.0)
+        .height(72.0)
         .padding([0, 14])
         .style(style::upload_button);
 
@@ -128,22 +131,77 @@ impl App {
         .spacing(6)
         .width(Length::Fill);
 
+        let draft = form.tag_draft.text();
+        let tags_full = form.tags.len() >= crate::core::store::MAX_TAGS;
+        let tag_input = text_editor(&form.tag_draft)
+            .id(Id::new(TAGS_INPUT_ID))
+            .placeholder(if tags_full {
+                "8 tags maximum"
+            } else {
+                "Type a tag and press Enter"
+            })
+            .on_action(AddFormMessage::TagsEdited)
+            .size(FIELD_TEXT_SIZE)
+            .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+            .padding(0)
+            .height(Length::Fit)
+            .style(style::bare_text_area)
+            .key_binding(move |key_press| {
+                if !key_press.is_focused {
+                    return None;
+                }
+                match key_press.key.as_ref() {
+                    Key::Named(Named::Tab) => {
+                        Some(text_editor::Binding::Custom(AddFormMessage::CommitTagDraft))
+                    }
+                    Key::Character(",")
+                        if !key_press.modifiers.command() && !key_press.modifiers.alt() =>
+                    {
+                        Some(text_editor::Binding::Custom(AddFormMessage::CommitTagDraft))
+                    }
+                    _ => text_editor::Binding::from_key_press(key_press),
+                }
+            });
+
+        let mut tag_pills = row![].spacing(6).align_y(Center).width(Length::Fill);
+        for tag in &form.tags {
+            tag_pills = tag_pills.push(
+                button(
+                    row![
+                        icon(Icon::Hash, 10.0, t.text_soft),
+                        text(shorten(tag, 18)).size(11).color(t.text_soft),
+                    ]
+                    .spacing(3)
+                    .align_y(Center),
+                )
+                .on_press(AddFormMessage::RemoveTag(tag.clone()))
+                .padding([3, 7])
+                .style(style::chip_button)
+                .boxed(),
+            );
+        }
+
+        let tags_content: Element<'_, AddFormMessage> = if form.tags.is_empty() {
+            tag_input.boxed()
+        } else {
+            column![
+                tag_pills.wrap().vertical_spacing(6).boxed(),
+                tag_input.boxed()
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .boxed()
+        };
+        let tags_box = container(tags_content)
+            .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0))
+            .width(Length::Fill)
+            .style(style::tags_field);
+
         let existing_tags = tag_counts(&self.library.bookmarks);
-        let suggestions = tag_suggestions(&form.tags_input, &existing_tags, TAG_SUGGESTION_LIMIT);
-        let mut tags_field = column![
-            text("Tags").size(14).font(bold()).color(t.text),
-            text_input("design, reading", &form.tags_input)
-                .id(Id::new(TAGS_INPUT_ID))
-                .on_input(AddFormMessage::TagsChanged)
-                .on_submit(AddFormMessage::Submit)
-                .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
-                .size(FIELD_TEXT_SIZE)
-                .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
-                .width(Length::Fill)
-                .style(style::field),
-        ]
-        .spacing(6)
-        .width(Length::Fill);
+        let suggestions = tag_suggestions(&draft, &form.tags, &existing_tags, TAG_SUGGESTION_LIMIT);
+        let mut tags_field = column![text("Tags").size(14).font(bold()).color(t.text), tags_box,]
+            .spacing(6)
+            .width(Length::Fill);
 
         if !suggestions.is_empty() {
             let mut chips = row![].spacing(6).width(Length::Fill);
@@ -165,6 +223,22 @@ impl App {
             }
             tags_field = tags_field.push(chips.wrap().vertical_spacing(6).boxed());
         }
+
+        let notes_field = column![
+            text("Notes").size(14).font(bold()).color(t.text),
+            text_editor(&form.notes)
+                .id(Id::new(NOTES_INPUT_ID))
+                .placeholder("Private notes, context, or reminders")
+                .on_action(AddFormMessage::NotesEdited)
+                .padding(pad(FIELD_PADDING_Y, 14.0, FIELD_PADDING_Y, 14.0,))
+                .size(FIELD_TEXT_SIZE)
+                .line_height(LineHeight::Absolute(Pixels(FIELD_LINE_HEIGHT)))
+                .height(Length::Fixed(72.0))
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(style::text_area),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
 
         let favorite = container(
             checkbox(form.favorite)
@@ -257,7 +331,7 @@ impl App {
             );
 
         let mut layout =
-            column![header.boxed(), link_field.boxed(), upload_button.boxed()].spacing(16);
+            column![header.boxed(), link_field.boxed(), upload_button.boxed()].spacing(12);
         if let Some(notice) = self.notice_for_add_form() {
             let color = if notice.is_error() {
                 t.danger
@@ -302,12 +376,18 @@ impl App {
         }
         layout = layout.push(title_field.boxed());
         layout = layout.push(tags_field.boxed());
+        layout = layout.push(notes_field.boxed());
         layout = layout.push(favorite.boxed());
         layout = layout.push(footer.boxed());
 
-        container(layout.width(Length::Fill))
+        let body = scrollable(layout.width(Length::Fill))
+            .width(Length::Fill)
+            .direction(style::scroll_direction())
+            .style(style::scrollable_style);
+
+        container(body)
             .width(MODAL_WIDTH)
-            .padding(24)
+            .padding(20)
             .style(style::modal_dialog)
             .boxed()
     }

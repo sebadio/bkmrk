@@ -8,7 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 /// Item schema version written by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Placeholder description saved for X posts until a tweet preview fills it in.
 pub const TWEET_FALLBACK_DESCRIPTION: &str = "Open on X to view this post.";
@@ -131,6 +131,9 @@ pub struct Bookmark {
     pub title: String,
     /// Tweet body, article summary, or a short fallback line.
     pub description: String,
+    /// Optional plain-text notes, including line breaks. Older files default to empty.
+    #[serde(default)]
+    pub notes: String,
     /// Human-readable source, such as "WEBTOON" or "GitHub".
     pub site: String,
     /// Author or creator, when the source exposes one.
@@ -258,5 +261,48 @@ impl PreviewData {
             && self.published_at.is_none()
             && self.meta.is_none()
             && self.stats.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_default_to_empty_and_round_trip_with_unknown_fields() {
+        let id = Uuid::new_v4();
+        let raw = serde_json::json!({
+            "schema_version": 2,
+            "id": id,
+            "url": "https://example.com/note",
+            "kind": "link",
+            "title": "Legacy",
+            "description": "Older record",
+            "site": "Example",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "future_field": {"nested": [1, 2, 3]}
+        });
+        let mut bookmark: Bookmark = serde_json::from_value(raw).unwrap();
+        assert_eq!(bookmark.notes, "");
+        assert_eq!(bookmark.schema_version, 2);
+        assert!(!bookmark.is_read_only());
+        assert_eq!(
+            bookmark.extra.get("future_field"),
+            Some(&serde_json::json!({"nested": [1, 2, 3]}))
+        );
+
+        bookmark.notes = String::from("First line\nSecond line");
+        bookmark.schema_version = CURRENT_SCHEMA_VERSION;
+        let saved = serde_json::to_value(&bookmark).unwrap();
+        assert_eq!(saved["schema_version"], 3);
+        assert_eq!(saved["notes"], "First line\nSecond line");
+        assert_eq!(
+            saved["future_field"],
+            serde_json::json!({"nested": [1, 2, 3]})
+        );
+
+        let reloaded: Bookmark = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.notes, "First line\nSecond line");
+        assert_eq!(reloaded.extra, bookmark.extra);
     }
 }

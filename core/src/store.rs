@@ -41,6 +41,20 @@ pub struct Library {
     pub bookmarks: Vec<Bookmark>,
 }
 
+/// Maximum number of tags stored per bookmark.
+pub const MAX_TAGS: usize = 8;
+
+/// Normalize a tag the same way everywhere: trim, drop a leading `#`, lower-case,
+/// turn whitespace into hyphens, and collapse to an empty string when invalid.
+pub fn normalize_tag(tag: &str) -> String {
+    tag.trim()
+        .trim_start_matches('#')
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 impl Library {
     /// Create an empty library.
     pub fn new() -> Self {
@@ -62,6 +76,7 @@ impl Library {
             kind: parsed.kind,
             title: parsed.title,
             description: parsed.description,
+            notes: String::new(),
             site: parsed.site,
             author: parsed.author,
             handle: parsed.handle,
@@ -187,6 +202,7 @@ impl Library {
             kind: Kind::Image,
             title,
             description: String::from("Photo from your device."),
+            notes: String::new(),
             site: String::from("Local file"),
             author: None,
             handle: None,
@@ -385,17 +401,11 @@ impl Library {
 
         let mut normalized: Vec<String> = Vec::new();
         for tag in tags {
-            let tag = tag
-                .trim()
-                .trim_start_matches('#')
-                .to_lowercase()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join("-");
+            let tag = normalize_tag(&tag);
             if !tag.is_empty() && !normalized.contains(&tag) {
                 normalized.push(tag);
             }
-            if normalized.len() >= 8 {
+            if normalized.len() >= MAX_TAGS {
                 break;
             }
         }
@@ -403,6 +413,23 @@ impl Library {
             return true;
         }
         bookmark.tags = normalized;
+        touch(bookmark);
+        true
+    }
+
+    /// Replace a bookmark's plain-text notes, preserving multiline content.
+    /// Unchanged notes and read-only bookmarks do not touch timestamps.
+    pub fn set_notes(&mut self, id: Uuid, notes: &str) -> bool {
+        let Some(bookmark) = self.bookmarks.iter_mut().find(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        if bookmark.is_read_only() {
+            return false;
+        }
+        if bookmark.notes == notes {
+            return true;
+        }
+        bookmark.notes = notes.to_string();
         touch(bookmark);
         true
     }
@@ -1884,5 +1911,67 @@ mod tests {
             merge_conflict(&merge_conflict(&left, &right), &third),
             merge_conflict(&left, &merge_conflict(&right, &third))
         );
+    }
+
+    #[test]
+    fn notes_are_plain_text_timestamped_and_protected_when_read_only() {
+        let mut library = Library::new();
+        let bookmark = library.add_url("https://example.com/notes").unwrap();
+        assert_eq!(bookmark.notes, "");
+        {
+            let stored = library
+                .bookmarks
+                .iter_mut()
+                .find(|candidate| candidate.id == bookmark.id)
+                .unwrap();
+            stored.updated_at = String::from("2000-01-01T00:00:00.000Z");
+        }
+
+        let changed = "Line one\nLine two with details";
+        assert!(library.set_notes(bookmark.id, changed));
+        let stored = library.find(bookmark.id).unwrap();
+        assert_eq!(stored.notes, changed);
+        let updated_at = stored.updated_at.clone();
+        assert_ne!(updated_at, "2000-01-01T00:00:00.000Z");
+
+        assert!(library.set_notes(bookmark.id, changed));
+        assert_eq!(library.find(bookmark.id).unwrap().updated_at, updated_at);
+
+        library
+            .bookmarks
+            .iter_mut()
+            .find(|candidate| candidate.id == bookmark.id)
+            .unwrap()
+            .schema_version = CURRENT_SCHEMA_VERSION + 1;
+        assert!(!library.set_notes(bookmark.id, "Should not change"));
+        assert_eq!(library.find(bookmark.id).unwrap().notes, changed);
+        assert_eq!(library.find(bookmark.id).unwrap().updated_at, updated_at);
+    }
+
+    #[test]
+    fn conflict_merge_takes_notes_from_the_newer_content_winner() {
+        let mut library = Library::new();
+        let base = library.add_url("https://example.com/notes").unwrap();
+        let mut older = base.clone();
+        older.notes = String::from("Older note");
+        older.updated_at = String::from("2026-01-01T00:00:00.000Z");
+        let mut newer = base.clone();
+        newer.notes = String::from("Newer note\nSecond line");
+        newer.updated_at = String::from("2026-02-01T00:00:00.000Z");
+
+        let merged = merge_conflict(&older, &newer);
+        assert_eq!(merged.notes, "Newer note\nSecond line");
+        assert_eq!(merge_conflict(&newer, &older), merged);
+
+        let mut tied_left = base.clone();
+        tied_left.notes = String::from("Left note");
+        tied_left.updated_at = String::from("2026-03-01T00:00:00.000Z");
+        let mut tied_right = base;
+        tied_right.notes = String::from("Right note");
+        tied_right.updated_at = String::from("2026-03-01T00:00:00.000Z");
+        let a = merge_conflict(&tied_left, &tied_right);
+        let b = merge_conflict(&tied_right, &tied_left);
+        assert_eq!(a, b);
+        assert!(a.notes == "Left note" || a.notes == "Right note");
     }
 }

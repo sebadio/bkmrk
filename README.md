@@ -90,21 +90,24 @@ Selecting any view clears the current search. Changing views or search does not 
 
 ### Search
 
-The toolbar's full-width search filters the current view live as you type. Focusing or clicking the field opens the **Narrow your search** panel with clickable examples; clicking an example inserts it as the query. Click the X to clear the query, click outside/Close to dismiss the panel, or press `Esc`.
+The toolbar's full-width search filters the current view live as you type. Focusing or clicking the field opens the **Narrow your search** panel with context-aware suggestions based on the current query, active view, tags, sites, kinds, favorites, and notes in the library. Each suggestion shows what it will match in that context. Clicking one replaces only the partial token at the end of the query, so earlier terms are preserved; the panel also shows a short reminder for quotes, exclusions, and notes filters. Click the X to clear the query, click outside/Close to dismiss the panel, or press `Esc`.
 
-Search is case-insensitive. Terms are combined with AND (every term must match), and a query looks in title, description, site, URL, author, handle, tags, meta/badges, and stats.
+Search is case-insensitive. Terms are combined with AND (every term must match), and a query looks in title, description, notes, site, URL, author, handle, tags, meta/badges, and stats.
 
 | Syntax | Meaning |
 | --- | --- |
-| `quiet software` | Plain words: each must appear somewhere in the searchable text |
-| `"quiet software"` | Exact phrase in order |
+| `quiet software` | Plain words: each must appear somewhere in the searchable text, including notes |
+| `"quiet software"` | Exact phrase in order (including across notes line breaks) |
+| `notes:chapter` | Only a bookmark's notes contain `chapter`; prefixing other words still searches all fields |
+| `has:notes` | Only bookmarks with non-empty notes; `-has:notes` finds bookmarks without notes |
 | `#design` or `tag:design` | Has the tag `design`; `tag:#design` also works |
 | `site:x.com` | URL host matches `x.com` (including subdomains), or the source label equals the value or has a word starting with it (e.g. `site:git` matches GitHub); a leading `www.` is ignored |
 | `type:manga` | Only that kind. Accepts singular or plural: `tweet`, `image`/`photo`, `manga`, `video`, `article`, `link` |
 | `is:favorite` | Only starred bookmarks; `is:favourite` and `is:fav` also work |
-| `is:favorite type:video "rust"` | Operators and plain terms can be mixed in one query |
+| `-tag:history`, `-site:x.com`, `-"exact phrase"` | Exclude matches; `-` works with plain words, phrases, and operators |
+| `is:favorite type:video "rust" -tag:old` | Operators, exclusions, and plain terms can be mixed in one query |
 
-An unknown value after `type:` or `is:` is treated as an impossible filter and shows no results. `#tag` shorthand, operators, and tag matching are case-insensitive. There is no OR operator; use separate searches or sidebar views.
+An unknown value after `type:`, `is:`, or `has:` is treated as an impossible filter and shows no results. `#tag` shorthand, operators, and tag matching are case-insensitive. There is no OR operator; use separate searches or sidebar views.
 
 ### Sorting
 
@@ -125,9 +128,10 @@ The view, search, and sort choice reset when the app restarts; the theme, corner
 - **Link** — paste an `http`/`https` link; scheme-less input works.
 - **Add image from your device** — opens the native file picker and shows the selected filename. Choosing an image clears the Link field; typing a non-empty link clears the selected image. A bookmark uses either a link or a local image, not both.
 - **Title** — optional. Leave blank to use the page title (or the readable filename for a local image). A title you enter is treated as custom and is protected from later preview updates.
-- **Tags** — comma-separated, e.g. `design, reading, to-read`. Tags are trimmed, lower-cased, have a leading `#` removed, turn whitespace into hyphens (`Web Dev` → `web-dev`), drop duplicates, and are limited to **8 per bookmark**. Below the field, clickable suggestions show the built-in `+18` tag plus existing library tags ordered by usage; typing after the last comma filters the suggestions, and clicking one adds it without retyping.
+- **Tags** — type a tag and press `Enter`, `Tab`, or `,` to turn it into a pill inside the field; pasting a comma-separated list commits every tag at once. Commas are never shown in the field. Selected tags render as pills: click a pill to remove it, or press `Backspace` with an empty draft to remove the last pill. Tags are trimmed, lower-cased, have a leading `#` removed, turn whitespace into hyphens (`Web Dev` → `web-dev`), drop duplicates, and are limited to **8 per bookmark**. Clickable suggestions below the field show the built-in `+18` tag plus existing library tags ordered by usage; typing filters the suggestions, already-selected tags are omitted, and clicking one adds it as a pill.
+- **Notes** — optional multiline plain-text notes (line breaks are preserved). Notes stay local with the rest of the library and are searchable. They are not normally shown on cards: a small note icon appears in the footer when notes exist, and hovering it reveals the note text.
 - **Add to favorites** — starts the bookmark starred.
-- **Add bookmark** or `Enter` in the Link, Title, or Tags field submits. **Cancel**, the X button, clicking the dimmed backdrop, or `Esc` closes the modal.
+- **Add bookmark** submits the form; `Enter` in the Link or Title field submits, while `Enter` in the Tags field commits a non-empty draft or submits when the draft is empty. **Cancel**, the X button, clicking the dimmed backdrop, or `Esc` closes the modal.
 
 If both the Link is blank and no image is selected, the dialog reports “Paste a link or add an image first.” Invalid links also show their error inside the dialog without closing it. If the canonical link matches an existing bookmark, the modal shows that bookmark and asks for confirmation; the primary button changes to **Save anyway** and requires a second submit to keep the duplicate. Editing a bookmark excludes itself from the duplicate check. After adding, the bookmark is saved and, when automatic previews are enabled, enriched asynchronously: an already-known image or video thumbnail starts loading when its card is in the visible or near-visible feed window, and page/tweet metadata is fetched in the background (except for image cards). Adding while a filtered view is active clears search and switches to All, unless the view is a type view matching the new bookmark's kind.
 
@@ -137,13 +141,14 @@ Each card has a **Grip** drag handle in its top-left corner, and its footer has,
 
 - **Grip** — drag handle shown in Custom sort (hidden on read-only cards): press and drag onto another card to reorder, then release the mouse button; releasing outside a card or pressing Esc cancels the move. A floating copy of the card follows the pointer while the original stays in place, and the card under the pointer is highlighted as the drop target. Dragging works within the currently built feed window, so there is no auto-scroll.
 - **Star** — toggle favorite immediately.
-- **Pencil** — open the **Edit bookmark** modal, prefilled with the current link (or selected local image), title, tags, and favorite state. The same modal is reused; the primary button reads **Save changes**. Editing never changes a bookmark's position; move cards with the drag handle instead.
+- **Pencil** — open the **Edit bookmark** modal, prefilled with the current link (or selected local image), title, tags, notes, and favorite state. The same modal is reused; the primary button reads **Save changes**. Editing never changes a bookmark's position; move cards with the drag handle instead.
 - **Trash** — removing takes two clicks: the first turns the button into **Remove?**, the second moves the item JSON into the synced `trash/` folder. Clicking anywhere else cancels the confirmation. A brief **Undo** banner appears after moving an item and lets you restore it without opening Trash; the banner disappears after a few seconds.
+- **Notes icon** — appears when the bookmark has non-empty notes; hovering over it reveals the note text without opening the Edit modal.
 - **Open** — open the bookmark in the system default handler: a web link in the default browser, or a local image with the default image viewer.
 
-Editing keeps the bookmark's ID, tags, and favorite state. A source change (new link or new image) reclassifies the card, clears its old preview/image cache, and, when automatic previews are enabled, fetches fresh metadata and media; with automatic previews off, the new source waits until you refresh it manually. If the source is unchanged, only the user fields are updated. Leaving **Title** blank in edit mode keeps the current title. A custom title is preserved when the source changes; if the bookmark had only an automatic title, it is replaced when the new source loads. Changing a source resets any filtered view to All unless the view is All or a type view matching the bookmark's kind. Local images can be replaced with another file from the modal.
+Editing keeps the bookmark's ID and position, while tags, notes, and favorite state are saved from the form; unchanged notes do not touch timestamps. A source change (new link or new image) reclassifies the card, clears its old preview/image cache, and, when automatic previews are enabled, fetches fresh metadata and media; with automatic previews off, the new source waits until you refresh it manually. If the source is unchanged, only the user fields are updated. Leaving **Title** blank in edit mode keeps the current title. A custom title is preserved when the source changes; if the bookmark had only an automatic title, it is replaced when the new source loads. Changing a source resets any filtered view to All unless the view is All or a type view matching the bookmark's kind. Local images can be replaced with another file from the modal.
 
-The Edit modal also has a **Refresh preview** button. It forces fresh metadata and a fresh preview image (or reloads local image dimensions), clears failed and stale preview/cache state, and works even while automatic previews are switched off. Refreshing preserves a custom title, tags, and favorite state, shows progress and success/error status in the modal, and is unavailable for read-only newer-schema bookmarks.
+The Edit modal also has a **Refresh preview** button. It forces fresh metadata and a fresh preview image (or reloads local image dimensions), clears failed and stale preview/cache state, and works even while automatic previews are switched off. Refreshing preserves a custom title, tags, notes, and favorite state, shows progress and success/error status in the modal, and is unavailable for read-only newer-schema bookmarks.
 
 Card tags show the first three tags plus a `+N` indicator when there are more. Long titles and descriptions are shortened with an ellipsis on cards; the full stored values remain in the library JSON.
 
@@ -189,7 +194,7 @@ Settings and sidebar errors, and autosave failures, appear in the sidebar footer
 | `/` | Open the search panel and focus the search field (not while a modal or Settings is open) |
 | `Ctrl/Cmd + F` | Same as `/` (not while a modal or Settings is open) |
 | `Ctrl/Cmd + L` | Open the Add bookmark modal from anywhere; if it is already open, focuses the Link field (disabled while another modal is open) |
-| `Enter` | In the add/edit modal's Link, Title, or Tags field: submit the form |
+| `Enter` | In the add/edit modal's Link or Title field: submit the form; in the Tags field: commit the draft tag, or submit when the draft is empty |
 | `Esc` | Close the add/edit modal or a finished import summary; while an import is running, `Esc` does nothing. Otherwise close the search panel, leave Settings, or clear the search, errors, and any pending delete/trash confirmation |
 
 ## Data, storage, and privacy
@@ -214,9 +219,9 @@ On macOS and Windows, `dirs` uses the platform equivalents (Application Support 
 - **Config `state.json`** — a generated `device_id` and the last cache/media cleanup timestamps.
 - **Legacy `library.json`** — the old single-library file is ignored and left untouched; it is not imported automatically.
 
-Each bookmark JSON stores `schema_version`, `id`, `url` (or the relative media path for local images), `kind` (`tweet`, `image`, `manga`, `video`, `article`, `link`), `title`, `description`, `site`, `author`, `handle`, `image_url`, `local_image`, `preview_hash`, `tags`, `favorite`, `position`, `created_at`, `updated_at`, `position_updated_at`, `published_at`, `meta`, `stats`, `enriched`, `enrich_status`, `title_is_custom`, and `starter`. `published_at` is normalized to RFC 3339 when known, and `enrich_status` is `done` after a successful metadata fetch or `failed` after a failed one; failed previews are retried on a later launch, while older files without `enrich_status` keep their existing `enriched` behavior. It is plain JSON, so you can inspect or hand-edit it while the app is closed. Keep IDs unique and use only the listed `kind` values. Malformed item files are skipped and reported in the sidebar instead of replacing the whole library; on launch they are quarantined by renaming to `<uuid>.json.invalid`, and cache/media cleanup is skipped for that launch.
+Each bookmark JSON stores `schema_version`, `id`, `url` (or the relative media path for local images), `kind` (`tweet`, `image`, `manga`, `video`, `article`, `link`), `title`, `description`, `notes`, `site`, `author`, `handle`, `image_url`, `local_image`, `preview_hash`, `tags`, `favorite`, `position`, `created_at`, `updated_at`, `position_updated_at`, `published_at`, `meta`, `stats`, `enriched`, `enrich_status`, `title_is_custom`, and `starter`. `notes` is plain text (including line breaks) and defaults to an empty string when missing. `published_at` is normalized to RFC 3339 when known, and `enrich_status` is `done` after a successful metadata fetch or `failed` after a failed one; failed previews are retried on a later launch, while older files without `enrich_status` keep their existing `enriched` behavior. It is plain JSON, so you can inspect or hand-edit it while the app is closed. Keep IDs unique and use only the listed `kind` values. Malformed item files are skipped and reported in the sidebar instead of replacing the whole library; on launch they are quarantined by renaming to `<uuid>.json.invalid`, and cache/media cleanup is skipped for that launch.
 
-The current item schema version is **2**. Existing files without `schema_version` are treated as version 1; bookmarks from older files default to position `80`, and missing `position_updated_at` falls back to `updated_at`. Top-level fields that this build does not recognize are preserved through load, save, edits, folder copies/merges, and Syncthing conflict merges, so an item written by a newer bkmrk keeps its extra data when handled by this version. Items whose `schema_version` is newer than this app supports still load and display, but are marked **Read-only** on the card: editing, preview refresh, starring, deleting/trashing, and automatic metadata updates are blocked until bkmrk is updated. This protection only works when every device runs an app version that preserves unknown fields; older builds can still strip fields they do not know about.
+The current item schema version is **3**. Version 3 adds `notes`. Existing files without `schema_version` are treated as version 1; older writable records without `notes` load with empty notes, bookmarks from older files default to position `80`, and missing `position_updated_at` falls back to `updated_at`. Top-level fields that this build does not recognize are preserved through load, save, edits, folder copies/merges, and Syncthing conflict merges, so an item written by a newer bkmrk keeps its extra data when handled by this version. Items whose `schema_version` is newer than this app supports still load and display, but are marked **Read-only** on the card: editing (including notes), preview refresh, starring, deleting/trashing, and automatic metadata updates are blocked until bkmrk is updated. This protection only works when every device runs an app version that preserves unknown fields; older builds can still strip fields they do not know about.
 
 #### Syncthing conflicts and cleanup
 
